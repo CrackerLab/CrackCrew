@@ -1,0 +1,30 @@
+# Build artifacts & macOS App Bundle
+.build/
+.swiftpm/
+CrackCrew.app/
+GlassCrew.app/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+*.xcuserdatad
+
+# macOS & Editor junk
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+*.swp
+*~
+
+# Local runtime state, databases & secrets (never commit!)
+state.json
+usage.json
+galaxy.db
+galaxy.db-shm
+galaxy.db-wal
+MEMORY.md
+.env
+.env.*
+*.log
+*.key
+*.pem

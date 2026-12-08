@@ -1,0 +1,1221 @@
+import Foundation
+
+/// Live handle for an active CLI or API run, exposing kill control and rolling telemetry for Watchdog.
+final class ActiveRunHandle: @unchecked Sendable {
+    let agentId: String
+    let roomId: UUID
+    let startedAt: Date = Date()
+
+    private let lock = NSLock()
+    private var process: Process?
+    private var urlTask: URLSessionDataTask?
+    private var _isCancelled = false
+    private var _killedByWatchdog = false
+    private var _lastOutputAt: Date = Date()
+    private var _recentActivities: [String] = []
+    private var _outputTail: String = ""
+    private var _stderrTail: String = ""
+
+    init(agentId: String, roomId: UUID) {
+        self.agentId = agentId
+        self.roomId = roomId
+    }
+
+    func attach(process: Process) {
+        lock.lock()
+        self.process = process
+        let cancelled = _isCancelled
+        lock.unlock()
+        if cancelled {
+            terminateProcess(process)
+        }
+    }
+
+    func recordActivity(_ text: String) {
+        lock.lock()
+        _lastOutputAt = Date()
+        _recentActivities.append(text)
+        if _recentActivities.count > 40 {
+            _recentActivities.removeFirst(_recentActivities.count - 40)
+        }
+        lock.unlock()
+    }
+
+    func appendOutput(_ chunk: String) {
+        lock.lock()
+        _lastOutputAt = Date()
+        _outputTail += chunk
+        if _outputTail.count > 4000 {
+            _outputTail = String(_outputTail.suffix(4000))
+        }
+        lock.unlock()
+    }
+
+    func appendStderr(_ chunk: String) {
+        lock.lock()
+        _stderrTail += chunk
+        if _stderrTail.count > 2000 {
+            _stderrTail = String(_stderrTail.suffix(2000))
+        }
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isCancelled
+    }
+
+    var killedByWatchdog: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _killedByWatchdog
+    }
+
+    func cancel(byWatchdog: Bool = false) {
+        lock.lock()
+        _isCancelled = true
+        if byWatchdog { _killedByWatchdog = true }
+        let proc = process
+        let task = urlTask
+        lock.unlock()
+
+        task?.cancel()
+        if let proc = proc {
+            terminateProcess(proc)
+        }
+    }
+
+    func telemetrySnapshot() -> (elapsedSeconds: Int, idleSeconds: Int, activities: [String], outputTail: String, stderrTail: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        return (
+            Int(now.timeIntervalSince(startedAt)),
+            Int(now.timeIntervalSince(_lastOutputAt)),
+            _recentActivities,
+            _outputTail,
+            _stderrTail
+        )
+    }
+
+    private func terminateProcess(_ proc: Process) {
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
+            if proc.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+}
+
+/// Executes agy, codex, opencode, custom CLI, and OpenAI-compatible API calls with live streaming.
+final class CLIRunner {
+    static let shared = CLIRunner()
+
+    private init() {}
+
+    func run(
+        agent: AgentConfig,
+        prompt: String,
+        workingDirectory: URL,
+        sessionId: String?,
+        readOnly: Bool = false,
+        permissionMode: ExecutionPermissionMode = .auto,
+        handle: ActiveRunHandle,
+        onStreamDelta: @escaping @Sendable (String) -> Void,
+        onActivity: @escaping @Sendable (String) -> Void
+    ) async -> RunnerResult {
+        switch agent.driver {
+        case .openAIAPI:
+            return await runOpenAIAPI(
+                agent: agent,
+                prompt: prompt,
+                handle: handle,
+                onStreamDelta: onStreamDelta,
+                onActivity: onActivity
+            )
+        case .agyCLI, .codexCLI, .opencodeCLI, .customCLI:
+            return await runLocalCLI(
+                agent: agent,
+                prompt: prompt,
+                workingDirectory: workingDirectory,
+                sessionId: sessionId,
+                readOnly: readOnly,
+                permissionMode: permissionMode,
+                handle: handle,
+                onStreamDelta: onStreamDelta,
+                onActivity: onActivity
+            )
+        }
+    }
+
+    // MARK: - Local CLI Driver (QuotaView-native: preserves real CLI home & hooks)
+
+    private func runLocalCLI(
+        agent: AgentConfig,
+        prompt: String,
+        workingDirectory: URL,
+        sessionId: String?,
+        readOnly: Bool,
+        permissionMode: ExecutionPermissionMode,
+        handle: ActiveRunHandle,
+        onStreamDelta: @escaping @Sendable (String) -> Void,
+        onActivity: @escaping @Sendable (String) -> Void
+    ) async -> RunnerResult {
+        let start = Date()
+        let effectiveMode: ExecutionPermissionMode = readOnly ? .safe : permissionMode
+
+        let executablePath: String
+        var arguments: [String] = []
+        var stdinPrompt: String? = nil
+        var codexLastMsgURL: URL? = nil
+        let trimmedModel = agent.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEffort = (agent.reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        switch agent.driver {
+        case .agyCLI:
+            guard let bin = EnvironmentResolver.shared.resolveBinary(for: .agyCLI, overridePath: agent.binaryPath) else {
+                return missingBinaryResult("未找到本机 agy CLI，请先安装或检查路径。", start: start)
+            }
+            executablePath = bin
+            switch effectiveMode {
+            case .safe:
+                arguments = ["--output-format", "stream-json", "--mode", "plan", "--sandbox"]
+            case .auto:
+                // Workspace sandboxed auto execution (terminal restrictions active via --sandbox)
+                arguments = ["--output-format", "stream-json", "--mode", "accept-edits", "--sandbox", "--dangerously-skip-permissions"]
+            case .turbo:
+                // Full unsandboxed execution
+                arguments = ["--output-format", "stream-json", "--mode", "accept-edits", "--dangerously-skip-permissions"]
+            }
+            if !trimmedModel.isEmpty {
+                arguments += ["--model", trimmedModel]
+            }
+            if !trimmedEffort.isEmpty {
+                arguments += ["--effort", trimmedEffort]
+            }
+            if let sid = sessionId, !sid.isEmpty {
+                arguments += ["--resume", sid]
+            }
+            arguments.append("-p=\(prompt)")
+
+        case .codexCLI:
+            guard let bin = EnvironmentResolver.shared.resolveBinary(for: .codexCLI, overridePath: agent.binaryPath) else {
+                return missingBinaryResult("未找到本机 codex CLI，请先安装或检查路径。", start: start)
+            }
+            executablePath = bin
+            let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("gc-codex-\(UUID().uuidString).txt")
+            codexLastMsgURL = tmpFile
+
+            let sandboxMode: String
+            switch effectiveMode {
+            case .safe: sandboxMode = "read-only"
+            case .auto: sandboxMode = "workspace-write"
+            case .turbo: sandboxMode = "danger-full-access"
+            }
+
+            if let sid = sessionId, !sid.isEmpty {
+                arguments = ["--search", "exec", "resume", "--json"]
+                if effectiveMode == .turbo {
+                    arguments.append("--dangerously-bypass-approvals-and-sandbox")
+                } else {
+                    arguments += ["-c", "approval_policy=\"never\"", "-c", "sandbox_mode=\"\(sandboxMode)\""]
+                }
+                if !trimmedEffort.isEmpty {
+                    arguments += ["-c", "model_reasoning_effort=\"\(trimmedEffort)\""]
+                }
+                arguments += ["--skip-git-repo-check", "--trust", "-o", tmpFile.path]
+                if !trimmedModel.isEmpty {
+                    arguments += ["-m", trimmedModel]
+                }
+                arguments += [sid, "-"]
+                stdinPrompt = prompt
+            } else {
+                arguments = ["--search", "exec", "--json", "-C", workingDirectory.path]
+                if effectiveMode == .turbo {
+                    arguments.append("--dangerously-bypass-approvals-and-sandbox")
+                } else {
+                    arguments += ["-s", sandboxMode, "-c", "approval_policy=\"never\""]
+                }
+                if !trimmedEffort.isEmpty {
+                    arguments += ["-c", "model_reasoning_effort=\"\(trimmedEffort)\""]
+                }
+                arguments += ["--skip-git-repo-check", "--trust", "--color", "never", "-o", tmpFile.path]
+                if !trimmedModel.isEmpty {
+                    arguments += ["-m", trimmedModel]
+                }
+                arguments.append("-")
+                stdinPrompt = prompt
+            }
+
+        case .opencodeCLI:
+            guard let bin = EnvironmentResolver.shared.resolveBinary(for: .opencodeCLI, overridePath: agent.binaryPath) else {
+                return missingBinaryResult("未找到本机 opencode CLI，请先安装或检查路径。", start: start)
+            }
+            executablePath = bin
+            // Verified against opencode 1.19.6
+            arguments = ["run", "--format", "json"]
+            if !trimmedModel.isEmpty {
+                arguments += ["--model", trimmedModel]
+            }
+            if !trimmedEffort.isEmpty {
+                arguments += ["--variant", trimmedEffort]
+            }
+            if let sid = sessionId, !sid.isEmpty {
+                arguments += ["--session", sid]
+            }
+            arguments.append(prompt)
+
+        case .customCLI:
+            executablePath = "/bin/zsh"
+            let template = agent.customCommandTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !template.isEmpty else {
+                return missingBinaryResult("自定义 CLI 命令模板为空，请在成员设置中填写。", start: start)
+            }
+            let escaped = prompt.replacingOccurrences(of: "'", with: "'\\''")
+            let cmd = template.replacingOccurrences(of: "{{prompt}}", with: "'\(escaped)'")
+            arguments = ["-lc", cmd]
+
+        case .openAIAPI:
+            return missingBinaryResult("内部驱动路由错误。", start: start)
+        }
+
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executablePath)
+                process.arguments = arguments
+                process.currentDirectoryURL = workingDirectory
+                process.environment = EnvironmentResolver.shared.resolvedEnvironment()
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                let stdinPipe = Pipe()
+                if stdinPrompt != nil {
+                    process.standardInput = stdinPipe
+                } else {
+                    process.standardInput = FileHandle.nullDevice
+                }
+
+                let parser = StreamEventParser(driver: agent.driver)
+                let stateLock = NSLock()
+                var capturedActivities: [ToolActivity] = []
+                var rawStderr = ""
+                var stdoutLineBuffer = Data()
+
+                stdoutPipe.fileHandleForReading.readabilityHandler = { fh in
+                    let data = fh.availableData
+                    if data.isEmpty {
+                        fh.readabilityHandler = nil
+                        return
+                    }
+                    stateLock.lock()
+                    stdoutLineBuffer.append(data)
+                    let lines = Self.drainLines(from: &stdoutLineBuffer)
+                    stateLock.unlock()
+
+                    for line in lines {
+                        let parsed = parser.consume(line: line)
+                        if let delta = parsed.textDelta, !delta.isEmpty {
+                            handle.appendOutput(delta)
+                            onStreamDelta(delta)
+                        }
+                        if let act = parsed.activity, !act.isEmpty {
+                            handle.recordActivity(act)
+                            stateLock.lock()
+                            capturedActivities.append(ToolActivity(label: act))
+                            stateLock.unlock()
+                            onActivity(act)
+                        }
+                    }
+                }
+
+                stderrPipe.fileHandleForReading.readabilityHandler = { fh in
+                    let data = fh.availableData
+                    if data.isEmpty {
+                        fh.readabilityHandler = nil
+                        return
+                    }
+                    if let text = String(data: data, encoding: .utf8), !text.isEmpty {
+                        handle.appendStderr(text)
+                        stateLock.lock()
+                        rawStderr += text
+                        stateLock.unlock()
+                    }
+                }
+
+                do {
+                    try process.run()
+                    handle.attach(process: process)
+
+                    if let promptStr = stdinPrompt, let data = promptStr.data(using: .utf8) {
+                        stdinPipe.fileHandleForWriting.write(data)
+                        try? stdinPipe.fileHandleForWriting.close()
+                    }
+
+                    process.waitUntilExit()
+                } catch {
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    let elapsed = Date().timeIntervalSince(start)
+                    continuation.resume(returning: RunnerResult(
+                        finalText: "",
+                        sessionId: sessionId,
+                        activities: capturedActivities,
+                        errorKind: .generic,
+                        errorMessage: "启动 CLI 失败：\(error.localizedDescription)",
+                        durationSeconds: elapsed
+                    ))
+                    return
+                }
+
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+
+                // Drain any remaining stdout/stderr bytes after process exit
+                let remOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                stateLock.lock()
+                if !remOut.isEmpty {
+                    stdoutLineBuffer.append(remOut)
+                }
+                let remainingData = stdoutLineBuffer
+                stdoutLineBuffer.removeAll()
+                stateLock.unlock()
+
+                if !remainingData.isEmpty, let tail = String(data: remainingData, encoding: .utf8) {
+                    for line in tail.split(separator: "\n", omittingEmptySubsequences: true) {
+                        let parsed = parser.consume(line: String(line))
+                        if let delta = parsed.textDelta, !delta.isEmpty {
+                            handle.appendOutput(delta)
+                            onStreamDelta(delta)
+                        }
+                        if let act = parsed.activity, !act.isEmpty {
+                            stateLock.lock()
+                            capturedActivities.append(ToolActivity(label: act))
+                            stateLock.unlock()
+                            onActivity(act)
+                        }
+                    }
+                }
+
+                let remErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                if let text = String(data: remErr, encoding: .utf8), !text.isEmpty {
+                    stateLock.lock()
+                    rawStderr += text
+                    stateLock.unlock()
+                }
+
+                var finalText = parser.finalAccumulatedText()
+                if let tmpURL = codexLastMsgURL {
+                    if let saved = try? String(contentsOf: tmpURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                       !saved.isEmpty {
+                        finalText = saved
+                    }
+                    try? FileManager.default.removeItem(at: tmpURL)
+                }
+
+                let elapsed = Date().timeIntervalSince(start)
+                let exitCode = process.terminationStatus
+                let resolvedModelId: String? = {
+                    if let captured = parser.capturedModel, !captured.isEmpty {
+                        return captured
+                    }
+                    if !trimmedModel.isEmpty {
+                        return trimmedModel
+                    }
+                    let eff = ModelCatalogService.shared.effectiveModelId(for: agent).modelId
+                    return eff.isEmpty ? nil : eff
+                }()
+                let resolvedEffort: String? = {
+                    if !trimmedEffort.isEmpty { return trimmedEffort }
+                    let eff = ModelCatalogService.shared.effectiveReasoningEffort(for: agent).level
+                    return eff.isEmpty ? nil : eff
+                }()
+
+                let capturedUsage = parser.capturedUsage
+
+                if handle.isCancelled {
+                    continuation.resume(returning: RunnerResult(
+                        finalText: finalText,
+                        sessionId: parser.capturedSessionId ?? sessionId,
+                        activities: capturedActivities,
+                        errorKind: .cancelled,
+                        errorMessage: handle.killedByWatchdog ? "已被定时监工切断" : "已手动停止",
+                        durationSeconds: elapsed,
+                        resolvedModel: resolvedModelId,
+                        resolvedReasoningEffort: resolvedEffort,
+                        usage: capturedUsage
+                    ))
+                    return
+                }
+
+                let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parserErr = parser.capturedError
+
+                if trimmedFinal.isEmpty && (exitCode != 0 || parserErr != nil) {
+                    let combinedErr = [parserErr, rawStderr.trimmingCharacters(in: .whitespacesAndNewlines)]
+                        .compactMap { $0 }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    let kind = Self.classifyError(combinedErr)
+                    continuation.resume(returning: RunnerResult(
+                        finalText: "",
+                        sessionId: parser.capturedSessionId ?? sessionId,
+                        activities: capturedActivities,
+                        errorKind: kind,
+                        errorMessage: Self.humanReadableError(kind: kind, raw: combinedErr, exitCode: exitCode),
+                        durationSeconds: elapsed,
+                        resolvedModel: resolvedModelId,
+                        resolvedReasoningEffort: resolvedEffort,
+                        usage: capturedUsage
+                    ))
+                    return
+                }
+
+                continuation.resume(returning: RunnerResult(
+                    finalText: trimmedFinal,
+                    sessionId: parser.capturedSessionId ?? sessionId,
+                    activities: capturedActivities,
+                    errorKind: .none,
+                    errorMessage: nil,
+                    durationSeconds: elapsed,
+                    resolvedModel: resolvedModelId,
+                    resolvedReasoningEffort: resolvedEffort,
+                    usage: capturedUsage
+                ))
+            }
+        }
+    }
+
+    // MARK: - OpenAI-Compatible Streaming API Driver
+
+    private func runOpenAIAPI(
+        agent: AgentConfig,
+        prompt: String,
+        handle: ActiveRunHandle,
+        onStreamDelta: @escaping @Sendable (String) -> Void,
+        onActivity: @escaping @Sendable (String) -> Void
+    ) async -> RunnerResult {
+        let start = Date()
+        var base = agent.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty { base = "https://api.openai.com/v1" }
+        while base.hasSuffix("/") { base.removeLast() }
+        let endpoint = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
+
+        guard let url = URL(string: endpoint) else {
+            return missingBinaryResult("API Base URL 无效：\(endpoint)", start: start)
+        }
+        guard !agent.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return missingBinaryResult("请先在成员设置中填写 \(agent.name) 的 API Key。", start: start)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(agent.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+
+        let requestedModel = agent.modelId.isEmpty ? "gpt-4o-mini" : agent.modelId
+        let payload: [String: Any] = [
+            "model": requestedModel,
+            "stream": true,
+            "stream_options": ["include_usage": true],
+            "messages": [
+                ["role": "system", "content": "你是 CrackCrew 协作群中的成员 \(agent.name)（@\(agent.handle)）。请用简洁自然的中文回答；只有在明确需要其他同事接手时，才在回复最后一行写 [[NEXT: @handle | 任务说明]]。"],
+                ["role": "user", "content": prompt]
+            ]
+        ]
+
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            return missingBinaryResult("构建 API 请求失败。", start: start)
+        }
+        request.httpBody = body
+        onActivity("正在连接 API...")
+
+        var accumulated = ""
+        var reportedModel: String? = nil
+        var apiUsage: TokenUsageSnapshot? = nil
+        do {
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                var errBody = ""
+                for try await line in bytes.lines { errBody += line }
+                let kind: RunnerErrorKind = http.statusCode == 429 ? .rateLimited : (http.statusCode == 401 || http.statusCode == 403 ? .authExpired : .generic)
+                return RunnerResult(
+                    finalText: "",
+                    sessionId: nil,
+                    activities: [ToolActivity(label: "HTTP \(http.statusCode)")],
+                    errorKind: kind,
+                    errorMessage: Self.humanReadableError(kind: kind, raw: errBody, exitCode: Int32(http.statusCode)),
+                    durationSeconds: Date().timeIntervalSince(start),
+                    resolvedModel: requestedModel
+                )
+            }
+
+            for try await line in bytes.lines {
+                if handle.isCancelled {
+                    return RunnerResult(
+                        finalText: accumulated,
+                        sessionId: nil,
+                        activities: [],
+                        errorKind: .cancelled,
+                        errorMessage: "已停止",
+                        durationSeconds: Date().timeIntervalSince(start),
+                        resolvedModel: reportedModel ?? requestedModel,
+                        usage: apiUsage
+                    )
+                }
+                guard line.hasPrefix("data:") else { continue }
+                let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payloadStr == "[DONE]" { break }
+                guard let data = payloadStr.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if reportedModel == nil, let m = json["model"] as? String, !m.isEmpty {
+                    reportedModel = m
+                }
+                if let u = json["usage"] as? [String: Any] {
+                    let inp = (u["prompt_tokens"] as? Int) ?? (u["input_tokens"] as? Int) ?? 0
+                    let out = (u["completion_tokens"] as? Int) ?? (u["output_tokens"] as? Int) ?? 0
+                    let tot = (u["total_tokens"] as? Int) ?? (inp + out)
+                    let details = u["prompt_tokens_details"] as? [String: Any]
+                    let cached = (details?["cached_tokens"] as? Int)
+                        ?? (u["prompt_cache_hit_tokens"] as? Int)
+                        ?? (u["cached_input_tokens"] as? Int)
+                        ?? 0
+                    let compDetails = u["completion_tokens_details"] as? [String: Any]
+                    let think = (compDetails?["reasoning_tokens"] as? Int) ?? 0
+                    let snap = TokenUsageSnapshot(
+                        inputTokens: max(inp, cached),
+                        outputTokens: out,
+                        thinkingTokens: think,
+                        cacheReadTokens: cached,
+                        cacheWriteTokens: 0,
+                        totalTokens: tot
+                    )
+                    if snap.hasData { apiUsage = snap }
+                }
+                guard let choices = json["choices"] as? [[String: Any]],
+                      let delta = choices.first?["delta"] as? [String: Any],
+                      let content = delta["content"] as? String else { continue }
+                accumulated += content
+                handle.appendOutput(content)
+                onStreamDelta(content)
+            }
+
+            return RunnerResult(
+                finalText: accumulated.trimmingCharacters(in: .whitespacesAndNewlines),
+                sessionId: nil,
+                activities: [],
+                errorKind: .none,
+                errorMessage: nil,
+                durationSeconds: Date().timeIntervalSince(start),
+                resolvedModel: reportedModel ?? requestedModel,
+                usage: apiUsage
+            )
+        } catch {
+            let kind: RunnerErrorKind = handle.isCancelled ? .cancelled : .network
+            return RunnerResult(
+                finalText: accumulated,
+                sessionId: nil,
+                activities: [],
+                errorKind: kind,
+                errorMessage: handle.isCancelled ? "已停止" : "网络连接失败：\(error.localizedDescription)",
+                durationSeconds: Date().timeIntervalSince(start)
+            )
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func missingBinaryResult(_ message: String, start: Date) -> RunnerResult {
+        RunnerResult(
+            finalText: "",
+            sessionId: nil,
+            activities: [],
+            errorKind: .generic,
+            errorMessage: message,
+            durationSeconds: Date().timeIntervalSince(start)
+        )
+    }
+
+    private static func drainLines(from buffer: inout Data) -> [String] {
+        var result: [String] = []
+        let newline = UInt8(ascii: "\n")
+        while let idx = buffer.firstIndex(of: newline) {
+            let lineData = buffer[..<idx]
+            buffer.removeSubrange(...idx)
+            if let str = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !str.isEmpty {
+                result.append(str)
+            }
+        }
+        return result
+    }
+
+    static func classifyError(_ raw: String) -> RunnerErrorKind {
+        let lower = raw.lowercased()
+        if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("quota") || lower.contains("exhausted") {
+            return .rateLimited
+        }
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("not logged in") || lower.contains("invalid api key") || lower.contains("authentication") {
+            return .authExpired
+        }
+        if lower.contains("could not resolve") || lower.contains("econnrefused") || lower.contains("timed out") || lower.contains("network") || lower.contains("connection reset") {
+            return .network
+        }
+        return .generic
+    }
+
+    static func humanReadableError(kind: RunnerErrorKind, raw: String, exitCode: Int32) -> String {
+        let snippet = String(raw.prefix(280))
+        switch kind {
+        case .rateLimited:
+            return "触发频率限制或额度暂满（不会盲目重跑，建议稍候或切换其他同事）。\n详情：\(snippet)"
+        case .authExpired:
+            return "登录态已过期或 API Key 无效，请在终端重新登录或更新 Key。\n详情：\(snippet)"
+        case .network:
+            return "网络连接异常，请检查网络或代理设置。\n详情：\(snippet)"
+        case .cancelled:
+            return "已停止"
+        case .generic, .none:
+            return snippet.isEmpty ? "CLI 异常退出（退出码 \(exitCode)）" : "执行出错（退出码 \(exitCode)）：\(snippet)"
+        }
+    }
+}
+
+// MARK: - Unified NDJSON Stream Parser (Verified for agy 1.5.26, codex 0.174.0, opencode 1.19.6)
+
+private final class StreamEventParser {
+    let driver: DriverType
+    private let lock = NSLock()
+    private var accumulatedText = ""
+    private var lastFullMessage = ""
+    private var seenActivityKeys: Set<String> = []
+    private var _capturedSessionId: String?
+    private var _capturedError: String?
+    private var _capturedModel: String?
+    private var _capturedUsage: TokenUsageSnapshot?
+    private var _openCodeAccumulatedUsage = TokenUsageSnapshot()
+    private var _openCodeCurrentStepText = ""
+    private var _openCodeFinalStopText = ""
+
+    var capturedSessionId: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _capturedSessionId
+    }
+
+    var capturedError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _capturedError
+    }
+
+    var capturedModel: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _capturedModel
+    }
+
+    var capturedUsage: TokenUsageSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let u = _capturedUsage, u.hasData {
+            return u
+        }
+        return _openCodeAccumulatedUsage.hasData ? _openCodeAccumulatedUsage : nil
+    }
+
+    init(driver: DriverType) {
+        self.driver = driver
+    }
+
+    func consume(line: String) -> (textDelta: String?, activity: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard line.first == "{",
+              let data = line.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            if driver == .customCLI {
+                let chunk = accumulatedText.isEmpty ? line : "\n\(line)"
+                accumulatedText += chunk
+                return (chunk, nil)
+            }
+            return (nil, nil)
+        }
+
+        // Capture session / conversation / thread ID, actual runtime model & exact token/cache telemetry
+        captureSessionId(from: json)
+        captureRuntimeModel(from: json)
+        captureTokenUsage(from: json)
+
+        switch driver {
+        case .agyCLI:
+            return consumeAgyEvent(json)
+        case .codexCLI:
+            return consumeCodexEvent(json)
+        case .opencodeCLI:
+            return consumeOpenCodeEvent(json)
+        case .customCLI, .openAIAPI:
+            return consumeGenericEvent(json)
+        }
+    }
+
+    func finalAccumulatedText() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        if driver == .opencodeCLI {
+            let cleanFinal = _openCodeFinalStopText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanFinal.isEmpty {
+                return cleanFinal
+            }
+            let currentStep = _openCodeCurrentStepText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !currentStep.isEmpty {
+                return currentStep
+            }
+        }
+        return lastFullMessage.count > accumulatedText.count ? lastFullMessage : accumulatedText
+    }
+
+    // MARK: - 1. Antigravity CLI (`agy 1.5.26` --output-format stream-json)
+
+    private func consumeAgyEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+        let agyEvent = (json["event"] as? String ?? "").lowercased()
+
+        if agyEvent == "step_update", let step = json["step_update"] as? [String: Any] {
+            if let cid = step["conversation_id"] as? String, !cid.isEmpty {
+                _capturedSessionId = cid
+            }
+            let stepType = (step["step_type"] as? String ?? "").lowercased()
+            let state = (step["state"] as? String ?? "").uppercased()
+
+            if stepType == "agent_response" {
+                if let delta = step["text_delta"] as? String, !delta.isEmpty {
+                    accumulatedText += delta
+                    return (delta, nil)
+                }
+                return (nil, nil)
+            }
+
+            if stepType == "tool" && state == "ACTIVE" {
+                let stepIdx = (step["step_index"] as? Int).map(String.init) ?? ""
+                let toolInfo = step["tool_info"] as? [String: Any]
+                let toolName = (step["tool_name"] as? String)
+                    ?? (toolInfo?["name"] as? String)
+                    ?? "工具"
+                let dedupeKey = "agy-tool-\(stepIdx)-\(toolName)"
+                guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+                seenActivityKeys.insert(dedupeKey)
+
+                if let params = toolInfo?["parameters"] as? [String: Any] {
+                    if let cmd = (params["CommandLine"] as? String) ?? (params["command"] as? String), !cmd.isEmpty {
+                        return (nil, "执行：\(compactCommand(cmd))")
+                    }
+                    if let path = (params["Path"] as? String) ?? (params["TargetFile"] as? String) ?? (params["AbsolutePath"] as? String), !path.isEmpty {
+                        let base = (path as NSString).lastPathComponent
+                        return (nil, "\(friendlyToolVerb(toolName)) \(base)")
+                    }
+                }
+                return (nil, "调用 \(toolName)")
+            }
+
+            return (nil, nil)
+        }
+
+        if agyEvent == "result", let res = json["result"] as? [String: Any] {
+            if let cid = res["conversation_id"] as? String, !cid.isEmpty {
+                _capturedSessionId = cid
+            }
+
+            let response = (res["response"] as? String) ?? ""
+            if accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                accumulatedText = response
+                return (response, nil)
+            }
+
+            if let denied = res["denied_actions"] as? [[String: Any]], !denied.isEmpty,
+               accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let names = denied.compactMap { ($0["display_name"] as? String) ?? ($0["action"] as? String) }.joined(separator: "、")
+                _capturedError = "无头模式下权限被拒（\(names.isEmpty ? "工具调用" : names)），当前只读/受限模式不允许执行该操作。"
+            }
+
+            let status = (res["status"] as? String ?? "").uppercased()
+            if (status == "ERROR" || status == "FAILED"),
+               let errMsg = (res["error"] as? String) ?? (res["message"] as? String), !errMsg.isEmpty {
+                _capturedError = errMsg
+            }
+            return (nil, nil)
+        }
+
+        if agyEvent == "error" {
+            if let errMsg = (json["error"] as? String) ?? (json["message"] as? String), !errMsg.isEmpty {
+                _capturedError = errMsg
+            }
+            return (nil, nil)
+        }
+
+        return consumeGenericEvent(json)
+    }
+
+    // MARK: - 2. Codex CLI (`codex-cli 0.174.0` exec --json)
+
+    private func consumeCodexEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+        let eventType = (json["type"] as? String ?? "").lowercased()
+
+        if eventType == "error" || eventType == "turn.failed" {
+            let errObj = json["error"] as? [String: Any]
+            let msg = (json["message"] as? String)
+                ?? (errObj?["message"] as? String)
+                ?? (json["error"] as? String)
+            if let msg, !msg.isEmpty {
+                _capturedError = msg
+            }
+            return (nil, nil)
+        }
+
+        guard let item = json["item"] as? [String: Any] else {
+            return (nil, nil)
+        }
+
+        let itemType = (item["type"] as? String ?? "").lowercased()
+        let itemId = (item["id"] as? String) ?? ""
+
+        if itemType == "agent_message" || itemType == "message" {
+            if let text = item["text"] as? String, !text.isEmpty {
+                return (computeDelta(newText: text), nil)
+            }
+            if let contentArr = item["content"] as? [[String: Any]] {
+                let joined = contentArr.compactMap { $0["text"] as? String }.joined()
+                if !joined.isEmpty {
+                    return (computeDelta(newText: joined), nil)
+                }
+            }
+            return (nil, nil)
+        }
+
+        // Deduplicate started/completed activity items by item.id
+        let dedupeKey = itemId.isEmpty ? "codex-\(itemType)-\(eventType)" : "codex-\(itemId)"
+        if itemType == "command_execution" {
+            guard eventType == "item.started" || !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            seenActivityKeys.insert(dedupeKey)
+            let cmd = (item["command"] as? String) ?? "终端命令"
+            return (nil, "执行：\(compactCommand(cmd))")
+        }
+
+        if itemType == "file_change" {
+            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            seenActivityKeys.insert(dedupeKey)
+            return (nil, "更新了工作区文件")
+        }
+
+        if itemType == "reasoning" {
+            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            if let text = item["text"] as? String, !text.isEmpty {
+                seenActivityKeys.insert(dedupeKey)
+                let short = String(text.prefix(56)).replacingOccurrences(of: "\n", with: " ")
+                return (nil, "思考：\(short)")
+            }
+            return (nil, nil)
+        }
+
+        return (nil, nil)
+    }
+
+    // MARK: - 3. OpenCode CLI (`opencode 1.19.6` run --format json)
+
+    private func consumeOpenCodeEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+        let eventType = (json["type"] as? String ?? "").lowercased()
+
+        if eventType == "step_start" {
+            _openCodeCurrentStepText = ""
+            return (nil, nil)
+        }
+
+        if eventType == "step_finish" {
+            let part = json["part"] as? [String: Any]
+            let reason = (part?["reason"] as? String ?? "").lowercased()
+            let stepText = _openCodeCurrentStepText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if reason == "stop" && !stepText.isEmpty {
+                _openCodeFinalStopText = stepText
+            }
+            // If reason == "tool-calls", any short English narration emitted before calling tools
+            // stays out of `_openCodeFinalStopText` so the final bubble contains ONLY the clean final answer!
+            _openCodeCurrentStepText = ""
+            return (nil, nil)
+        }
+
+        if eventType == "error" {
+            if let err = (json["error"] as? String) ?? ((json["error"] as? [String: Any])?["message"] as? String) ?? (json["message"] as? String),
+               !err.isEmpty {
+                _capturedError = err
+            }
+            return (nil, nil)
+        }
+
+        if let part = json["part"] as? [String: Any] {
+            let partType = (part["type"] as? String ?? eventType).lowercased()
+            if partType == "text", let text = part["text"] as? String, !text.isEmpty {
+                _openCodeCurrentStepText = text
+                // Only stream non-English-narration text live, or stream normally and let finalAccumulatedText replace with clean stop text
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let looksLikeEnglishToolNarration = trimmed.count < 260
+                    && (trimmed.hasPrefix("I'll ") || trimmed.hasPrefix("Let me ") || trimmed.hasPrefix("Now I'll ") || trimmed.hasPrefix("I have the full picture") || trimmed.hasPrefix("Skills reviewed"))
+                if looksLikeEnglishToolNarration {
+                    return (nil, "正在检索工作区与技能…")
+                }
+                return (computeDelta(newText: text), nil)
+            }
+            if partType == "tool" || eventType == "tool_use" {
+                let toolName = (part["tool"] as? String) ?? (part["name"] as? String) ?? "工具"
+                let state = part["state"] as? [String: Any]
+                let title = (state?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label: String
+                if let title, !title.isEmpty {
+                    label = "调用 \(toolName) · \(String(title.prefix(36)))"
+                } else {
+                    label = "调用 \(toolName)"
+                }
+                return (nil, label)
+            }
+        }
+
+        if let text = json["text"] as? String, !text.isEmpty {
+            return (computeDelta(newText: text), nil)
+        }
+
+        return (nil, nil)
+    }
+
+    // MARK: - Generic Fallback
+
+    private func consumeGenericEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+        let eventType = (json["type"] as? String ?? "").lowercased()
+
+        if let deltaObj = json["delta"] as? [String: Any], let text = deltaObj["text"] as? String, !text.isEmpty {
+            accumulatedText += text
+            return (text, nil)
+        }
+        if let deltaStr = json["delta"] as? String, !deltaStr.isEmpty {
+            accumulatedText += deltaStr
+            return (deltaStr, nil)
+        }
+
+        if eventType == "assistant" || eventType == "message" || eventType == "result" || eventType == "text" {
+            if let resultStr = json["result"] as? String, !resultStr.isEmpty {
+                return (computeDelta(newText: resultStr), nil)
+            }
+            if let text = json["text"] as? String, !text.isEmpty {
+                return (computeDelta(newText: text), nil)
+            }
+            if let msg = json["message"] as? [String: Any] {
+                if let contentStr = msg["content"] as? String, !contentStr.isEmpty {
+                    return (computeDelta(newText: contentStr), nil)
+                }
+                if let blocks = msg["content"] as? [[String: Any]] {
+                    var extractedText = ""
+                    var toolLabel: String? = nil
+                    for block in blocks {
+                        let btype = (block["type"] as? String ?? "").lowercased()
+                        if btype == "text", let t = block["text"] as? String {
+                            extractedText += t
+                        } else if btype == "tool_use", let n = block["name"] as? String {
+                            toolLabel = "调用 \(n)"
+                        }
+                    }
+                    let d = extractedText.isEmpty ? nil : computeDelta(newText: extractedText)
+                    return (d, toolLabel)
+                }
+            }
+        }
+
+        return (nil, nil)
+    }
+
+    // MARK: - Helpers
+
+    private func captureSessionId(from json: [String: Any]) {
+        for key in ["conversation_id", "conversationId", "thread_id", "threadId", "session_id", "sessionID"] {
+            if let sid = json[key] as? String, !sid.isEmpty {
+                _capturedSessionId = sid
+            }
+        }
+        if let part = json["part"] as? [String: Any], let sid = part["sessionID"] as? String, !sid.isEmpty {
+            _capturedSessionId = sid
+        }
+        if let step = json["step_update"] as? [String: Any], let sid = step["conversation_id"] as? String, !sid.isEmpty {
+            _capturedSessionId = sid
+        }
+        if let res = json["result"] as? [String: Any], let sid = res["conversation_id"] as? String, !sid.isEmpty {
+            _capturedSessionId = sid
+        }
+    }
+
+    private func captureRuntimeModel(from json: [String: Any]) {
+        for key in ["model", "modelID", "model_id"] {
+            if let m = json[key] as? String, !m.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                _capturedModel = m.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let nestedKeys = ["init", "result", "step_update", "part", "session", "turn", "item", "metadata"]
+        for containerKey in nestedKeys {
+            if let obj = json[containerKey] as? [String: Any] {
+                for key in ["model", "modelID", "model_id"] {
+                    if let m = obj[key] as? String, !m.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        _capturedModel = m.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Extracts exact token & prompt-cache telemetry normalized across agy, codex, and opencode JSON streams.
+    private func captureTokenUsage(from json: [String: Any]) {
+        func intVal(_ obj: [String: Any]?, _ key: String) -> Int {
+            if let v = obj?[key] as? Int { return v }
+            if let v = obj?[key] as? Double { return Int(v) }
+            return 0
+        }
+
+        switch driver {
+        case .agyCLI:
+            let usageObj = (json["result"] as? [String: Any])?["usage"] as? [String: Any]
+                ?? (json["step_update"] as? [String: Any])?["usage"] as? [String: Any]
+                ?? json["usage"] as? [String: Any]
+            if let u = usageObj {
+                let inp = intVal(u, "input_tokens")
+                let out = intVal(u, "output_tokens")
+                let think = intVal(u, "thinking_tokens")
+                let cacheRead = intVal(u, "cache_read_tokens")
+                let cacheWrite = intVal(u, "cache_write_tokens")
+                let tot = intVal(u, "total_tokens")
+                let snap = TokenUsageSnapshot(
+                    inputTokens: max(inp, cacheRead),
+                    outputTokens: out,
+                    thinkingTokens: think,
+                    cacheReadTokens: cacheRead,
+                    cacheWriteTokens: cacheWrite,
+                    totalTokens: tot > 0 ? tot : (inp + out)
+                )
+                if snap.hasData { _capturedUsage = snap }
+            }
+
+        case .codexCLI:
+            let usageObj = json["usage"] as? [String: Any]
+                ?? (json["payload"] as? [String: Any])?["usage"] as? [String: Any]
+                ?? (json["turn"] as? [String: Any])?["usage"] as? [String: Any]
+            if let u = usageObj {
+                let inp = intVal(u, "input_tokens")
+                let cached = intVal(u, "cached_input_tokens") > 0 ? intVal(u, "cached_input_tokens") : intVal(u, "cache_read_tokens")
+                let out = intVal(u, "output_tokens")
+                let think = intVal(u, "reasoning_output_tokens") > 0 ? intVal(u, "reasoning_output_tokens") : intVal(u, "thinking_tokens")
+                let tot = intVal(u, "total_tokens")
+                let snap = TokenUsageSnapshot(
+                    inputTokens: max(inp, cached),
+                    outputTokens: out,
+                    thinkingTokens: think,
+                    cacheReadTokens: cached,
+                    cacheWriteTokens: 0,
+                    totalTokens: tot > 0 ? tot : (inp + out)
+                )
+                if snap.hasData { _capturedUsage = snap }
+            }
+
+        case .opencodeCLI:
+            // OpenCode emits per-step token stats on `step_finish` (`part.tokens` + `part.cost`), where
+            // `tokens.input` excludes `cache.read` & `cache.write`. Accumulate across all tool steps!
+            let part = json["part"] as? [String: Any]
+            if let tokens = (part?["tokens"] as? [String: Any]) ?? (json["tokens"] as? [String: Any]) {
+                let rawInput = intVal(tokens, "input")
+                let out = intVal(tokens, "output")
+                let reasoning = intVal(tokens, "reasoning")
+                let cacheObj = tokens["cache"] as? [String: Any]
+                let cacheRead = intVal(cacheObj, "read")
+                let cacheWrite = intVal(cacheObj, "write")
+                let normalizedInput = rawInput + cacheRead + cacheWrite
+                let tot = intVal(tokens, "total")
+                let stepTotal = tot > 0 ? tot : (normalizedInput + out + reasoning)
+                let stepCost = (part?["cost"] as? Double) ?? (json["cost"] as? Double)
+
+                if stepTotal > 0 || normalizedInput > 0 || out > 0 {
+                    _openCodeAccumulatedUsage.inputTokens += normalizedInput
+                    _openCodeAccumulatedUsage.outputTokens += out
+                    _openCodeAccumulatedUsage.thinkingTokens += reasoning
+                    _openCodeAccumulatedUsage.cacheReadTokens += cacheRead
+                    _openCodeAccumulatedUsage.cacheWriteTokens += cacheWrite
+                    _openCodeAccumulatedUsage.totalTokens += stepTotal
+                    if let c = stepCost {
+                        _openCodeAccumulatedUsage.costUSD = (_openCodeAccumulatedUsage.costUSD ?? 0) + c
+                    }
+                }
+            }
+
+        case .customCLI, .openAIAPI:
+            if let u = json["usage"] as? [String: Any] {
+                let inp = intVal(u, "input_tokens") > 0 ? intVal(u, "input_tokens") : intVal(u, "prompt_tokens")
+                let out = intVal(u, "output_tokens") > 0 ? intVal(u, "output_tokens") : intVal(u, "completion_tokens")
+                let cached = intVal(u, "cache_read_tokens") > 0 ? intVal(u, "cache_read_tokens") : intVal(u, "cached_input_tokens")
+                let tot = intVal(u, "total_tokens")
+                let snap = TokenUsageSnapshot(
+                    inputTokens: max(inp, cached),
+                    outputTokens: out,
+                    thinkingTokens: intVal(u, "thinking_tokens"),
+                    cacheReadTokens: cached,
+                    cacheWriteTokens: 0,
+                    totalTokens: tot > 0 ? tot : (inp + out)
+                )
+                if snap.hasData { _capturedUsage = snap }
+            }
+        }
+    }
+
+    private func compactCommand(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "] {
+            if cleaned.hasPrefix(prefix) {
+                cleaned = String(cleaned.dropFirst(prefix.count))
+                if cleaned.hasPrefix("'") && cleaned.hasSuffix("'") && cleaned.count >= 2 {
+                    cleaned = String(cleaned.dropFirst().dropLast())
+                }
+                break
+            }
+        }
+        cleaned = cleaned.replacingOccurrences(of: "\n", with: " ")
+        return String(cleaned.prefix(46))
+    }
+
+    private func friendlyToolVerb(_ toolName: String) -> String {
+        let lower = toolName.lowercased()
+        if lower.contains("read") || lower.contains("view") { return "读取" }
+        if lower.contains("write") || lower.contains("edit") || lower.contains("replace") { return "编辑" }
+        if lower.contains("grep") || lower.contains("find") || lower.contains("search") { return "搜索" }
+        return "调用 \(toolName)"
+    }
+
+    private func computeDelta(newText: String) -> String? {
+        if newText.hasPrefix(lastFullMessage) && !lastFullMessage.isEmpty {
+            let delta = String(newText.dropFirst(lastFullMessage.count))
+            lastFullMessage = newText
+            accumulatedText += delta
+            return delta.isEmpty ? nil : delta
+        }
+        if newText == lastFullMessage {
+            return nil
+        }
+        if accumulatedText.isEmpty {
+            lastFullMessage = newText
+            accumulatedText = newText
+            return newText
+        }
+        let sep = accumulatedText.hasSuffix("\n") ? "\n" : "\n\n"
+        lastFullMessage = newText
+        accumulatedText += sep + newText
+        return sep + newText
+    }
+}

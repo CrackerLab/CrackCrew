@@ -1,0 +1,1489 @@
+import SwiftUI
+import Charts
+
+enum UsageDashboardTab: String, CaseIterable, Identifiable {
+    case byModel
+    case byRoom
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .byModel: return "按模型统计"
+        case .byRoom: return "按对话统计"
+        }
+    }
+}
+
+enum UsageTimeRange: String, CaseIterable, Identifiable {
+    case today
+    case last7Days
+    case all
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .today: return "今日"
+        case .last7Days: return "近 7 天"
+        case .all: return "全部"
+        }
+    }
+
+    var cutoffDate: Date? {
+        let cal = Calendar.current
+        switch self {
+        case .today:
+            return cal.startOfDay(for: Date())
+        case .last7Days:
+            return cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: Date()))
+        case .all:
+            return nil
+        }
+    }
+}
+
+/// Transparent per-1M-token USD reference rates (used only when CLI doesn't report exact cost; free models always $0).
+enum ModelPricingEstimator {
+    struct Rates {
+        let inputPer1M: Double
+        let cacheReadPer1M: Double
+        let outputPer1M: Double
+    }
+
+    static func rates(for modelId: String, driver: DriverType, isFreePool: Bool) -> Rates {
+        if isFreePool || modelId.lowercased().hasPrefix("opencode/") || modelId.lowercased().contains("-free") {
+            return Rates(inputPer1M: 0, cacheReadPer1M: 0, outputPer1M: 0)
+        }
+        let lower = modelId.lowercased()
+        if lower.contains("deepseek") {
+            // DeepSeek V3/V4 reference API pricing (~$0.28 in / $0.028 cache / $0.42–1.10 out)
+            return lower.contains("pro") || lower.contains("reasoner")
+                ? Rates(inputPer1M: 0.55, cacheReadPer1M: 0.07, outputPer1M: 2.19)
+                : Rates(inputPer1M: 0.27, cacheReadPer1M: 0.03, outputPer1M: 1.10)
+        }
+        if lower.contains("claude-opus") {
+            return Rates(inputPer1M: 15.0, cacheReadPer1M: 1.50, outputPer1M: 75.0)
+        }
+        if lower.contains("claude-sonnet") || lower.contains("claude") {
+            return Rates(inputPer1M: 3.0, cacheReadPer1M: 0.30, outputPer1M: 15.0)
+        }
+        if lower.contains("hydrogen") || lower.contains("flash") || lower.contains("mini") || lower.contains("luna") {
+            return Rates(inputPer1M: 0.30, cacheReadPer1M: 0.075, outputPer1M: 1.20)
+        }
+        if lower.contains("carbon") || lower.contains("astra") || lower.contains("terra") {
+            return Rates(inputPer1M: 1.25, cacheReadPer1M: 0.31, outputPer1M: 5.0)
+        }
+        if lower.contains("neon") || lower.contains("gemini") {
+            return Rates(inputPer1M: 2.00, cacheReadPer1M: 0.20, outputPer1M: 12.0)
+        }
+        if lower.contains("gpt") || driver == .codexCLI {
+            return Rates(inputPer1M: 2.50, cacheReadPer1M: 0.25, outputPer1M: 10.0)
+        }
+        if lower.contains("minimax") {
+            return Rates(inputPer1M: 0.30, cacheReadPer1M: 0.03, outputPer1M: 1.20)
+        }
+        return Rates(inputPer1M: 1.00, cacheReadPer1M: 0.10, outputPer1M: 4.00)
+    }
+
+    static func estimateCostUSD(for entry: UsageLedgerEntry) -> (actualUSD: Double, savedByCacheUSD: Double) {
+        if entry.isFreePool || entry.modelId.lowercased().hasPrefix("opencode/") {
+            return (0, 0)
+        }
+        let r = rates(for: entry.modelId, driver: entry.driver, isFreePool: entry.isFreePool)
+        let uncached = Double(entry.usage.uncachedInputTokens) / 1_000_000.0
+        let cached = Double(entry.usage.cacheReadTokens) / 1_000_000.0
+        let out = Double(entry.usage.outputTokens) / 1_000_000.0
+
+        let estActual: Double
+        if let reported = entry.usage.costUSD, reported > 0 {
+            estActual = reported
+        } else {
+            estActual = uncached * r.inputPer1M + cached * r.cacheReadPer1M + out * r.outputPer1M
+        }
+        let saved = max(0, cached * (r.inputPer1M - r.cacheReadPer1M))
+        return (estActual, saved)
+    }
+
+    static func formatUSD(_ amount: Double, isFreeOnly: Bool = false) -> String {
+        if isFreeOnly || amount <= 0.00001 { return "$0.00" }
+        if amount < 0.01 { return String(format: "$%.4f", amount) }
+        if amount < 10.0 { return String(format: "$%.3f", amount) }
+        return String(format: "$%.2f", amount)
+    }
+}
+
+/// QuotaView-inspired native Apple Charts Token, Cost, Cache Hit Rate & Activity Heatmap Dashboard.
+struct UsageDashboardView: View {
+    @ObservedObject var store: OrchestratorStore
+    let onClose: () -> Void
+    let onJumpToRoom: (UUID) -> Void
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var activeTab: UsageDashboardTab = .byModel
+    @State private var timeRange: UsageTimeRange = .last7Days
+    @State private var selectedModelKey: String? = nil // nil = 全部模型; non-nil = single model drill-down
+    @State private var hoveredHeatmapDay: HeatmapDayCell? = nil
+    @State private var showClearConfirm = false
+
+    // MARK: - Filtered & Aggregated Data
+
+    private var timeFilteredEntries: [UsageLedgerEntry] {
+        guard let cutoff = timeRange.cutoffDate else { return store.usageEntries }
+        return store.usageEntries.filter { $0.timestamp >= cutoff }
+    }
+
+    /// Entries scoped to BOTH timeRange and selectedModelKey (when in By-Model tab).
+    private var scopedEntries: [UsageLedgerEntry] {
+        guard activeTab == .byModel, let key = selectedModelKey else {
+            return timeFilteredEntries
+        }
+        return timeFilteredEntries.filter { Self.modelKey(for: $0) == key }
+    }
+
+    /// All-time entries scoped ONLY by selectedModelKey (for the multi-week Activity Heatmap!).
+    private var heatmapEntries: [UsageLedgerEntry] {
+        guard activeTab == .byModel, let key = selectedModelKey else {
+            return store.usageEntries
+        }
+        return store.usageEntries.filter { Self.modelKey(for: $0) == key }
+    }
+
+    private var summary: AggregateMetrics {
+        AggregateMetrics(entries: scopedEntries)
+    }
+
+    /// All models present in the current time window (for the model filter bar & comparison list).
+    private var allModelBucketsInRange: [ModelBucket] {
+        buildModelBuckets(from: timeFilteredEntries)
+    }
+
+    /// All models ever recorded (so a selected model chip remains selectable across time ranges).
+    private var allModelBucketsEver: [ModelBucket] {
+        buildModelBuckets(from: store.usageEntries)
+    }
+
+    private var displayedModelBuckets: [ModelBucket] {
+        if let key = selectedModelKey {
+            return allModelBucketsInRange.filter { $0.id == key }
+        }
+        return allModelBucketsInRange
+    }
+
+    private var roomBuckets: [RoomBucket] {
+        let grouped = Dictionary(grouping: timeFilteredEntries, by: \.roomId)
+        return grouped.compactMap { (roomId, list) -> RoomBucket? in
+            guard let latest = list.max(by: { $0.timestamp < $1.timestamp }) else { return nil }
+            let liveRoom = store.rooms.first(where: { $0.id == roomId })
+            let m = AggregateMetrics(entries: list)
+            return RoomBucket(
+                id: roomId,
+                title: liveRoom?.title ?? latest.roomTitle,
+                roomExists: liveRoom != nil,
+                lastActiveAt: latest.timestamp,
+                metrics: m
+            )
+        }
+        .sorted { $0.metrics.totalTokens > $1.metrics.totalTokens }
+    }
+
+    /// Pre-populated full X-axis slots so even 1 single hour/day renders with crisp proportional bar width!
+    private var timelineData: (slots: [String], points: [TimelineSeriesPoint], barWidth: CGFloat, axisStride: Int) {
+        let cal = Calendar.current
+        let now = Date()
+
+        if timeRange == .today {
+            let startOfDay = cal.startOfDay(for: now)
+            let grouped = Dictionary(grouping: scopedEntries) { entry -> Int in
+                cal.component(.hour, from: entry.timestamp)
+            }
+            var slots: [String] = []
+            var points: [TimelineSeriesPoint] = []
+            for h in 0..<24 {
+                let label = String(format: "%02d", h)
+                slots.append(label)
+                let dt = cal.date(byAdding: .hour, value: h, to: startOfDay) ?? startOfDay
+                let m = AggregateMetrics(entries: grouped[h] ?? [])
+                points.append(TimelineSeriesPoint(date: dt, label: label, category: "缓存命中", tokens: m.cacheReadTokens))
+                points.append(TimelineSeriesPoint(date: dt, label: label, category: "常规输入", tokens: m.uncachedInputTokens))
+                points.append(TimelineSeriesPoint(date: dt, label: label, category: "输出与思考", tokens: m.outputTokens))
+            }
+            return (slots, points, 12, 3)
+        }
+
+        let todayStart = cal.startOfDay(for: now)
+        let startDay: Date
+        if timeRange == .last7Days {
+            startDay = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+        } else {
+            let earliest = scopedEntries.map { cal.startOfDay(for: $0.timestamp) }.min() ?? todayStart
+            let minSpanStart = cal.date(byAdding: .day, value: -13, to: todayStart) ?? todayStart
+            startDay = min(earliest, minSpanStart)
+        }
+
+        let grouped = Dictionary(grouping: scopedEntries) { entry in
+            cal.startOfDay(for: entry.timestamp)
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d"
+
+        var slots: [String] = []
+        var points: [TimelineSeriesPoint] = []
+        var cursor = startDay
+        var guardCount = 0
+        while cursor <= todayStart && guardCount < 90 {
+            let label = formatter.string(from: cursor)
+            slots.append(label)
+            let m = AggregateMetrics(entries: grouped[cursor] ?? [])
+            points.append(TimelineSeriesPoint(date: cursor, label: label, category: "缓存命中", tokens: m.cacheReadTokens))
+            points.append(TimelineSeriesPoint(date: cursor, label: label, category: "常规输入", tokens: m.uncachedInputTokens))
+            points.append(TimelineSeriesPoint(date: cursor, label: label, category: "输出与思考", tokens: m.outputTokens))
+            guard let next = cal.date(byAdding: .day, value: 1, to: cursor) else { break }
+            cursor = next
+            guardCount += 1
+        }
+
+        let barW: CGFloat = slots.count <= 7 ? 24 : (slots.count <= 16 ? 16 : 10)
+        let strideStep = slots.count <= 10 ? 1 : (slots.count <= 20 ? 2 : max(3, slots.count / 10))
+        return (slots, points, barW, strideStep)
+    }
+
+    /// 52-week (full 1-year) GitHub / QuotaView-style daily Token Activity Heatmap matrix.
+    private var heatmapMatrix: HeatmapData {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: Date())
+        let weeksCount = 52
+
+        // Align end of grid to the Sunday of the current week (Monday = 0 .. Sunday = 6)
+        let weekdaySun1 = cal.component(.weekday, from: today) // 1=Sun, 2=Mon...7=Sat
+        let monBasedIndex = (weekdaySun1 + 5) % 7 // 0=Mon ... 6=Sun
+        let currentMonday = cal.date(byAdding: .day, value: -monBasedIndex, to: today) ?? today
+        let firstMonday = cal.date(byAdding: .day, value: -(weeksCount - 1) * 7, to: currentMonday) ?? currentMonday
+
+        let groupedByDay = Dictionary(grouping: heatmapEntries) { entry in
+            cal.startOfDay(for: entry.timestamp)
+        }
+
+        var dayTotals: [Date: AggregateMetrics] = [:]
+        var maxTokens = 0
+        var activeDays = 0
+        for (dt, list) in groupedByDay {
+            let m = AggregateMetrics(entries: list)
+            dayTotals[dt] = m
+            if m.totalTokens > maxTokens { maxTokens = m.totalTokens }
+            if m.totalTokens > 0 && dt >= firstMonday && dt <= today { activeDays += 1 }
+        }
+
+        var columns: [[HeatmapDayCell]] = []
+        var monthLabels: [(col: Int, title: String)] = []
+        let monthFmt = DateFormatter()
+        monthFmt.dateFormat = "M月"
+        let fullFmt = DateFormatter()
+        fullFmt.dateFormat = "yyyy-MM-dd"
+        var lastMonth = -1
+        var lastLabelCol = -10
+
+        for w in 0..<weeksCount {
+            guard let weekStart = cal.date(byAdding: .day, value: w * 7, to: firstMonday) else { continue }
+            let mComp = cal.component(.month, from: weekStart)
+            if mComp != lastMonth {
+                // Skip cramped month label right next to a previous one
+                if w - lastLabelCol >= 3 {
+                    monthLabels.append((w, monthFmt.string(from: weekStart)))
+                    lastLabelCol = w
+                }
+                lastMonth = mComp
+            }
+
+            var col: [HeatmapDayCell] = []
+            for d in 0..<7 {
+                guard let day = cal.date(byAdding: .day, value: d, to: weekStart) else { continue }
+                let isFuture = day > today
+                let metrics = dayTotals[day] ?? AggregateMetrics(entries: [])
+                let level: Int
+                if isFuture || metrics.totalTokens == 0 {
+                    level = 0
+                } else if maxTokens <= 0 {
+                    level = 1
+                } else {
+                    let ratio = Double(metrics.totalTokens) / Double(maxTokens)
+                    if ratio < 0.20 { level = 1 }
+                    else if ratio < 0.45 { level = 2 }
+                    else if ratio < 0.75 { level = 3 }
+                    else { level = 4 }
+                }
+                col.append(HeatmapDayCell(
+                    date: day,
+                    dateString: fullFmt.string(from: day),
+                    isFuture: isFuture,
+                    level: level,
+                    metrics: metrics
+                ))
+            }
+            columns.append(col)
+        }
+
+        return HeatmapData(columns: columns, monthLabels: monthLabels, activeDays: activeDays, totalWeeks: weeksCount)
+    }
+
+    private func buildModelBuckets(from entries: [UsageLedgerEntry]) -> [ModelBucket] {
+        let grouped = Dictionary(grouping: entries) { Self.modelKey(for: $0) }
+        return grouped.values.compactMap { list -> ModelBucket? in
+            guard let first = list.first else { return nil }
+            let m = AggregateMetrics(entries: list)
+            let agent = store.agents.first(where: { $0.id == first.agentId })
+            let friendlyModel = store.friendlyModelLabel(for: first.modelId, driver: first.driver)
+            return ModelBucket(
+                id: Self.modelKey(for: first),
+                agent: agent,
+                agentName: agent?.name ?? first.agentName,
+                modelId: first.modelId,
+                modelDisplayName: friendlyModel,
+                driver: first.driver,
+                isFreePool: first.isFreePool,
+                metrics: m
+            )
+        }
+        .sorted { $0.metrics.totalTokens > $1.metrics.totalTokens }
+    }
+
+    private static func modelKey(for entry: UsageLedgerEntry) -> String {
+        "\(entry.agentId)|\(entry.modelId)"
+    }
+
+    // MARK: - Body
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            GlassTheme.detailCanvasBackground(scheme)
+                .ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 16) {
+                    if store.usageEntries.isEmpty {
+                        emptyStateCard
+                            .padding(.top, 56)
+                    } else {
+                        if activeTab == .byModel && !allModelBucketsEver.isEmpty {
+                            modelScopeFilterBar
+                        }
+
+                        if scopedEntries.isEmpty {
+                            filteredEmptyBanner
+                        } else {
+                            kpiSummaryGrid
+
+                            if activeTab == .byModel {
+                                trendChartCard
+                                activityHeatmapCard
+                                modelComparisonCard
+                            } else {
+                                roomRankingChartCard
+                                roomBreakdownListCard
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: 900)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 24)
+                .padding(.top, 64)
+                .padding(.bottom, 28)
+            }
+
+            topUsageHUD
+                .padding(.horizontal, 18)
+                .padding(.top, 11)
+        }
+        .alert("清空全部用量记录？", isPresented: $showClearConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) {
+                selectedModelKey = nil
+                store.clearUsageLedger()
+            }
+        } message: {
+            Text("仅清空统计账本（usage.json），不会删除你的任务群聊和工作区文件。")
+        }
+    }
+
+    // MARK: - Top Floating Liquid Glass HUD
+
+    private var topUsageHUD: some View {
+        GlassGroup(spacing: 10) {
+            HStack(spacing: 10) {
+                Button(action: onClose) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("返回群聊")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(GlassTheme.textPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .liquidGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                // Center Segmented Switch: By Model | By Room
+                HStack(spacing: 3) {
+                    ForEach(UsageDashboardTab.allCases) { tab in
+                        let selected = activeTab == tab
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                activeTab = tab
+                            }
+                        } label: {
+                            Text(tab.title)
+                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                .foregroundColor(selected ? GlassTheme.textPrimary : GlassTheme.textSecondary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 24)
+                                .background(
+                                    Capsule().fill(selected ? GlassTheme.sidebarRowSelectedFill(scheme) : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .frame(height: 32)
+                .liquidGlassCapsule(interactive: false)
+
+                Spacer(minLength: 8)
+
+                // Right: Time Range Filter Capsule
+                HStack(spacing: 2) {
+                    ForEach(UsageTimeRange.allCases) { range in
+                        let selected = timeRange == range
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                timeRange = range
+                            }
+                        } label: {
+                            Text(range.title)
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                .foregroundColor(selected ? GlassTheme.textPrimary : GlassTheme.textSecondary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(
+                                    Capsule().fill(selected ? GlassTheme.sidebarRowSelectedFill(scheme) : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .frame(height: 32)
+                .liquidGlassCapsule(interactive: false)
+
+                if !store.usageEntries.isEmpty {
+                    Button {
+                        showClearConfirm = true
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .liquidGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清空用量统计账本")
+                }
+            }
+        }
+    }
+
+    // MARK: - Model Filter Bar (Total Overview vs Single-Model Drill-Down)
+
+    private var modelScopeFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                modelFilterChip(
+                    title: "全部模型",
+                    subtitle: "\(allModelBucketsEver.count)",
+                    agent: nil,
+                    isSelected: selectedModelKey == nil
+                ) {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        selectedModelKey = nil
+                    }
+                }
+
+                ForEach(allModelBucketsEver) { bucket in
+                    let isSelected = selectedModelKey == bucket.id
+                    modelFilterChip(
+                        title: bucket.agentName,
+                        subtitle: bucket.isFreePool ? "免费" : bucket.shortModelTag,
+                        agent: bucket.agent,
+                        isSelected: isSelected
+                    ) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            selectedModelKey = isSelected ? nil : bucket.id
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func modelFilterChip(
+        title: String,
+        subtitle: String,
+        agent: AgentConfig?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let agent {
+                    ModelBrandAvatarView(agent: agent, fallbackName: title, size: 16, isBusy: false)
+                } else {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(isSelected ? .white : GlassTheme.textSecondary)
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundColor(isSelected ? .white : GlassTheme.textPrimary)
+                    .lineLimit(1)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundColor(isSelected ? Color(white: 1.0, opacity: 0.82) : GlassTheme.textTertiary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                Capsule().fill(
+                    isSelected
+                        ? GlassTheme.userBubbleBlue(scheme)
+                        : GlassTheme.incomingBubbleFill(scheme)
+                )
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    isSelected ? Color.clear : GlassTheme.hairlineSubtle(scheme),
+                    lineWidth: 0.6
+                )
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 4 QuotaView-Style KPI Summary Cards (Including Cache Hit Rate & Estimated Cost)
+
+    private var kpiSummaryGrid: some View {
+        let hitPct = summary.cacheHitRate * 100.0
+        let cacheTint = cacheRateColor(summary.cacheHitRate)
+        let allFree = summary.callCount > 0 && summary.freeCallCount == summary.callCount
+
+        return LazyVGrid(
+            columns: [
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: 12)
+            ],
+            spacing: 12
+        ) {
+            // Card 1: Total Tokens
+            kpiCard(
+                title: "总 Token 消耗",
+                icon: "chart.bar.fill",
+                iconColor: GlassTheme.appleBlue,
+                value: formatCompactTokens(summary.totalTokens),
+                footnote: "输入 \(formatCompactTokens(summary.inputTokens)) · 输出 \(formatCompactTokens(summary.outputTokens))"
+            )
+
+            // Card 2: Prompt Cache Hit Rate (with QuotaView-style circular gauge ring!)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("缓存命中率", systemImage: "bolt.circle.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(GlassTheme.textSecondary)
+                    Spacer()
+                    ZStack {
+                        Circle()
+                            .stroke(GlassTheme.subtlePillFill(scheme), lineWidth: 3)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(min(1.0, max(0.0, summary.cacheHitRate))))
+                            .stroke(cacheTint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: 22, height: 22)
+                }
+
+                Text(String(format: "%.1f%%", hitPct))
+                    .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundColor(cacheTint)
+
+                Text(
+                    summary.savedByCacheUSD > 0.0001
+                        ? "命中 \(formatCompactTokens(summary.cacheReadTokens)) · 省 \(ModelPricingEstimator.formatUSD(summary.savedByCacheUSD))"
+                        : "已命中 \(formatCompactTokens(summary.cacheReadTokens)) · 减少重复输入"
+                )
+                .font(.system(size: 10.5))
+                .foregroundColor(GlassTheme.textTertiary)
+                .lineLimit(1)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .adaptiveChatSurface(cornerRadius: 16)
+
+            // Card 3: Estimated Cost (Reference Pricing, $0 for Free Pool)
+            kpiCard(
+                title: "估算费用 (USD)",
+                icon: "dollarsign.circle.fill",
+                iconColor: allFree ? GlassTheme.appleGreen : GlassTheme.appleOrange,
+                value: ModelPricingEstimator.formatUSD(summary.estimatedCostUSD, isFreeOnly: allFree),
+                footnote: allFree
+                    ? "当前全部为 OpenCode 免费池 · 零成本"
+                    : (summary.savedByCacheUSD > 0.0001
+                        ? "按官方参考价 · 缓存约省 \(ModelPricingEstimator.formatUSD(summary.savedByCacheUSD))"
+                        : "按各模型官方公开单价估算 · 仅供参考")
+            )
+
+            // Card 4: Calls & Thinking Breakdown
+            kpiCard(
+                title: "调用轮次",
+                icon: "arrow.triangle.2.circlepath",
+                iconColor: Color(red: 0.68, green: 0.36, blue: 0.96),
+                value: "\(summary.callCount)",
+                footnote: summary.thinkingTokens > 0
+                    ? String(format: "均耗 %.1fs · 思考 %@", summary.avgDurationSeconds, formatCompactTokens(summary.thinkingTokens))
+                    : String(format: "均耗 %.1fs · 免费分担 %d 次", summary.avgDurationSeconds, summary.freeCallCount)
+            )
+        }
+    }
+
+    private func kpiCard(title: String, icon: String, iconColor: Color, value: String, footnote: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(title, systemImage: icon)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(GlassTheme.textSecondary)
+                Spacer()
+                Circle()
+                    .fill(iconColor.opacity(0.18))
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().fill(iconColor).frame(width: 5, height: 5))
+            }
+
+            Text(value)
+                .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundColor(GlassTheme.textPrimary)
+
+            Text(footnote)
+                .font(.system(size: 10.5))
+                .foregroundColor(GlassTheme.textTertiary)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    // MARK: - Chart 1: Full-Axis Proportional Token & Cache Bar Chart (Never Stretched!)
+
+    private var trendChartCard: some View {
+        let data = timelineData
+        let selectedLabel = selectedModelKey.flatMap { key in
+            allModelBucketsEver.first(where: { $0.id == key })?.agentName
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        (selectedLabel.map { "\($0) · " } ?? "")
+                            + (timeRange == .today ? "今日 24 小时 Token 与缓存分布" : "每日 Token 消耗与缓存命中趋势")
+                    )
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(GlassTheme.textPrimary)
+
+                    Text("完整时间轴按比例分布 · 绿色为前缀缓存命中，越高越省额度")
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassTheme.textSecondary)
+                }
+                Spacer()
+                chartLegendStrip
+            }
+
+            Chart(data.points) { point in
+                BarMark(
+                    x: .value("时段", point.label),
+                    y: .value("Tokens", point.tokens),
+                    width: .fixed(data.barWidth)
+                )
+                .foregroundStyle(by: .value("类型", point.category))
+                .cornerRadius(3)
+            }
+            .chartXScale(domain: data.slots)
+            .chartForegroundStyleScale([
+                "缓存命中": GlassTheme.appleGreen,
+                "常规输入": GlassTheme.appleBlue,
+                "输出与思考": Color(red: 0.66, green: 0.40, blue: 0.96)
+            ])
+            .chartLegend(.hidden)
+            .chartYAxis {
+                AxisMarks(position: .leading) { val in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(GlassTheme.hairline(scheme))
+                    if let n = val.as(Int.self) {
+                        AxisValueLabel(formatCompactTokens(n))
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(GlassTheme.textTertiary)
+                    }
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: strideAxisValues(from: data.slots, step: data.axisStride)) { val in
+                    AxisValueLabel {
+                        if let s = val.as(String.self) {
+                            Text(timeRange == .today ? "\(s):00" : s)
+                                .font(.system(size: 9.5).monospacedDigit())
+                                .foregroundStyle(GlassTheme.textSecondary)
+                        }
+                    }
+                }
+            }
+            .frame(height: 178)
+        }
+        .padding(16)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private func strideAxisValues(from slots: [String], step: Int) -> [String] {
+        guard step > 1 else { return slots }
+        var out: [String] = []
+        for idx in stride(from: 0, to: slots.count, by: step) {
+            out.append(slots[idx])
+        }
+        if let last = slots.last, out.last != last, slots.count - 1 - (out.count - 1) * step >= step / 2 {
+            out.append(last)
+        }
+        return out
+    }
+
+    // MARK: - Chart 2: Full-Year (52-Week) Adaptive Edge-to-Edge Activity Heatmap Matrix
+
+    private var activityHeatmapCard: some View {
+        let matrix = heatmapMatrix
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("全年 Token 活动点阵图（近 \(matrix.totalWeeks) 周）")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(GlassTheme.textPrimary)
+                    if let hovered = hoveredHeatmapDay {
+                        Text("\(hovered.dateString) · 消耗 \(formatCompactTokens(hovered.metrics.totalTokens))（\(hovered.metrics.callCount) 轮 · 缓存 \(String(format: "%.0f%%", hovered.metrics.cacheHitRate * 100)) · 估 \(ModelPricingEstimator.formatUSD(hovered.metrics.estimatedCostUSD))）")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundColor(GlassTheme.appleBlue)
+                    } else {
+                        Text("过去一年活跃 \(matrix.activeDays) 天 · 悬停任意方格查看当日精确 Token、缓存率与估算费用")
+                            .font(.system(size: 11))
+                            .foregroundColor(GlassTheme.textSecondary)
+                    }
+                }
+
+                Spacer()
+
+                // Intensity Legend: 少 □□□□□ 多
+                HStack(spacing: 4) {
+                    Text("少")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassTheme.textTertiary)
+                    ForEach(0...4, id: \.self) { lvl in
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(heatmapCellColor(level: lvl, isFuture: false))
+                            .frame(width: 10, height: 10)
+                    }
+                    Text("多")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassTheme.textTertiary)
+                }
+            }
+
+            // Full-width adaptive 52-week matrix (fills 100% of card width with zero awkward right void!)
+            GeometryReader { geo in
+                let weekCols = max(1, matrix.columns.count)
+                let axisW: CGFloat = 18
+                let axisGap: CGFloat = 6
+                let cellGap: CGFloat = 3.0
+                let usableW = max(200, geo.size.width - axisW - axisGap)
+                let cellSize = max(7.0, min(14.0, (usableW - CGFloat(weekCols - 1) * cellGap) / CGFloat(weekCols)))
+                let cornerR = max(2.0, cellSize * 0.24)
+                let gridW = CGFloat(weekCols) * cellSize + CGFloat(weekCols - 1) * cellGap
+
+                VStack(alignment: .leading, spacing: 5) {
+                    // Month headers aligned cleanly above their week columns
+                    ZStack(alignment: .leading) {
+                        Color.clear.frame(width: axisW + axisGap + gridW, height: 13)
+                        ForEach(matrix.monthLabels, id: \.col) { item in
+                            Text(item.title)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(GlassTheme.textTertiary)
+                                .offset(x: axisW + axisGap + CGFloat(item.col) * (cellSize + cellGap))
+                        }
+                    }
+
+                    HStack(alignment: .top, spacing: axisGap) {
+                        // Weekday axis (一 / 三 / 五 / 日)
+                        VStack(alignment: .trailing, spacing: cellGap) {
+                            ForEach(0..<7, id: \.self) { row in
+                                let lbl = row == 0 ? "一" : (row == 2 ? "三" : (row == 4 ? "五" : (row == 6 ? "日" : "")))
+                                Text(lbl)
+                                    .font(.system(size: 9))
+                                    .foregroundColor(GlassTheme.textTertiary)
+                                    .frame(width: axisW, height: cellSize, alignment: .trailing)
+                            }
+                        }
+
+                        // 52 Week columns × 7 days filling the entire horizontal width seamlessly
+                        HStack(spacing: cellGap) {
+                            ForEach(matrix.columns.indices, id: \.self) { colIdx in
+                                VStack(spacing: cellGap) {
+                                    ForEach(matrix.columns[colIdx]) { cell in
+                                        let isHovered = hoveredHeatmapDay?.id == cell.id
+                                        RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                                            .fill(heatmapCellColor(level: cell.level, isFuture: cell.isFuture))
+                                            .frame(width: cellSize, height: cellSize)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                                                    .strokeBorder(
+                                                        isHovered ? GlassTheme.textPrimary.opacity(0.65) : Color.clear,
+                                                        lineWidth: 1.0
+                                                    )
+                                            )
+                                            .onHover { inside in
+                                                if inside && !cell.isFuture {
+                                                    hoveredHeatmapDay = cell
+                                                } else if !inside && hoveredHeatmapDay?.id == cell.id {
+                                                    hoveredHeatmapDay = nil
+                                                }
+                                            }
+                                            .help(cell.isFuture ? "" : "\(cell.dateString)：\(formatCompactTokens(cell.metrics.totalTokens)) tokens")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(height: 122)
+        }
+        .padding(16)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private func heatmapCellColor(level: Int, isFuture: Bool) -> Color {
+        if isFuture {
+            return scheme == .dark ? Color(white: 1.0, opacity: 0.025) : Color(white: 0.0, opacity: 0.025)
+        }
+        switch level {
+        case 0:
+            return scheme == .dark ? Color(white: 1.0, opacity: 0.07) : Color(white: 0.0, opacity: 0.06)
+        case 1:
+            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.30 : 0.28)
+        case 2:
+            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.52 : 0.50)
+        case 3:
+            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.76 : 0.74)
+        default:
+            return GlassTheme.appleGreen
+        }
+    }
+
+    // MARK: - Chart 3 & Breakdown: Per-Model Token, Cost & Cache Hit Rate
+
+    private var modelComparisonCard: some View {
+        let buckets = displayedModelBuckets
+        let topModels = Array(buckets.prefix(8))
+        let maxTokens = max(1, topModels.map(\.metrics.totalTokens).max() ?? 1)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedModelKey == nil ? "各模型用量、估算费用与缓存命中率" : "单模型详细账单")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(GlassTheme.textPrimary)
+                    Text(selectedModelKey == nil ? "悬停左侧模型头像查看全称 · 点击任意柱条或明细行可单独透视" : "再次点击顶部「全部模型」可返回总览")
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassTheme.textSecondary)
+                }
+                Spacer()
+                Text("共 \(buckets.count) 个型号")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundColor(GlassTheme.textTertiary)
+            }
+
+            if !topModels.isEmpty && selectedModelKey == nil {
+                VStack(spacing: 14) {
+                    ForEach(topModels) { bucket in
+                        modelAvatarBarRow(bucket: bucket, maxTokens: maxTokens)
+                    }
+
+                    // Clean horizontal scale ticks aligned with bar track
+                    HStack(spacing: 12) {
+                        Color.clear.frame(width: 28, height: 1)
+                        HStack {
+                            Text("0")
+                            Spacer()
+                            Text(formatCompactTokens(maxTokens / 2))
+                            Spacer()
+                            Text(formatCompactTokens(maxTokens))
+                        }
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundColor(GlassTheme.textTertiary)
+                        Color.clear.frame(width: 54, height: 1)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(.vertical, 6)
+            }
+
+            Divider()
+
+            VStack(spacing: 8) {
+                ForEach(buckets) { bucket in
+                    modelDetailRow(bucket)
+                }
+            }
+        }
+        .padding(16)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private func modelAvatarBarRow(bucket: ModelBucket, maxTokens: Int) -> some View {
+        let total = max(0, bucket.metrics.totalTokens)
+        let overallRatio = min(1.0, max(0.02, Double(total) / Double(max(1, maxTokens))))
+        let denom = Double(max(1, bucket.metrics.cacheReadTokens + bucket.metrics.uncachedInputTokens + bucket.metrics.outputTokens))
+        let cacheShare = Double(bucket.metrics.cacheReadTokens) / denom
+        let uncachedShare = Double(bucket.metrics.uncachedInputTokens) / denom
+        let tooltipText = "\(bucket.agentName) · \(bucket.modelDisplayName)（总 \(formatCompactTokens(total)) · 缓存 \(String(format: "%.0f%%", bucket.metrics.cacheHitRate * 100))）"
+
+        return Button {
+            withAnimation(.easeOut(duration: 0.18)) {
+                selectedModelKey = bucket.id
+            }
+        } label: {
+            HStack(spacing: 12) {
+                // Brand avatar ONLY (no crowded text label) — hover shows full model name & stats!
+                ModelBrandAvatarView(
+                    agent: bucket.agent,
+                    fallbackName: bucket.agentName,
+                    size: 28,
+                    isBusy: false
+                )
+                .help(tooltipText)
+
+                // Spacious proportional stacked horizontal bar
+                GeometryReader { geo in
+                    let trackW = max(12, geo.size.width)
+                    let filledW = max(8, trackW * CGFloat(overallRatio))
+                    let cacheW = filledW * CGFloat(cacheShare)
+                    let uncachedW = filledW * CGFloat(uncachedShare)
+                    let outW = max(0, filledW - cacheW - uncachedW)
+
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(GlassTheme.subtlePillFill(scheme).opacity(0.65))
+                            .frame(height: 14)
+
+                        HStack(spacing: 0) {
+                            if cacheW > 0.5 {
+                                Rectangle()
+                                    .fill(GlassTheme.appleGreen)
+                                    .frame(width: cacheW, height: 14)
+                            }
+                            if uncachedW > 0.5 {
+                                Rectangle()
+                                    .fill(GlassTheme.appleBlue)
+                                    .frame(width: uncachedW, height: 14)
+                            }
+                            if outW > 0.5 {
+                                Rectangle()
+                                    .fill(Color(red: 0.66, green: 0.40, blue: 0.96))
+                                    .frame(width: outW, height: 14)
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .frame(maxHeight: .infinity, alignment: .center)
+                }
+                .frame(height: 24)
+                .help(tooltipText)
+
+                Text(formatCompactTokens(total))
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(GlassTheme.textSecondary)
+                    .frame(width: 54, alignment: .trailing)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func modelDetailRow(_ bucket: ModelBucket) -> some View {
+        let rate = bucket.metrics.cacheHitRate
+        let tint = cacheRateColor(rate)
+        let isFocused = selectedModelKey == bucket.id
+
+        return Button {
+            withAnimation(.easeOut(duration: 0.18)) {
+                selectedModelKey = isFocused ? nil : bucket.id
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ModelBrandAvatarView(
+                    agent: bucket.agent,
+                    fallbackName: bucket.agentName,
+                    size: 28,
+                    isBusy: false
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(bucket.agentName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(GlassTheme.textPrimary)
+                        Text(bucket.modelDisplayName)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .lineLimit(1)
+                        if bucket.isFreePool {
+                            Text("免费")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(GlassTheme.appleGreen)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(GlassTheme.appleGreen.opacity(0.13)))
+                        }
+                    }
+
+                    Text("\(bucket.metrics.callCount) 轮 · 常规输入 \(formatCompactTokens(bucket.metrics.uncachedInputTokens)) · 缓存命中 \(formatCompactTokens(bucket.metrics.cacheReadTokens)) · 输出 \(formatCompactTokens(bucket.metrics.outputTokens))\(bucket.metrics.thinkingTokens > 0 ? "（思考 \(formatCompactTokens(bucket.metrics.thinkingTokens))）" : "")")
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundColor(GlassTheme.textTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                // Cache Hit Rate Progress Bar
+                VStack(alignment: .trailing, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Text("缓存")
+                            .font(.system(size: 10))
+                            .foregroundColor(GlassTheme.textTertiary)
+                        Text(String(format: "%.0f%%", rate * 100))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundColor(tint)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(GlassTheme.subtlePillFill(scheme))
+                            Capsule()
+                                .fill(tint)
+                                .frame(width: max(rate > 0 ? 4 : 0, geo.size.width * CGFloat(rate)))
+                        }
+                    }
+                    .frame(width: 72, height: 5)
+                }
+
+                // Estimated Cost Column
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(ModelPricingEstimator.formatUSD(bucket.metrics.estimatedCostUSD, isFreeOnly: bucket.isFreePool))
+                        .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                        .foregroundColor(bucket.isFreePool ? GlassTheme.appleGreen : GlassTheme.textPrimary)
+                    Text(bucket.isFreePool ? "免费池" : "估算")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(GlassTheme.textTertiary)
+                }
+                .frame(width: 58, alignment: .trailing)
+
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(formatCompactTokens(bucket.metrics.totalTokens))
+                        .font(.system(size: 13.5, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundColor(GlassTheme.textPrimary)
+                    Text("总计")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(GlassTheme.textTertiary)
+                }
+                .frame(width: 60, alignment: .trailing)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isFocused ? GlassTheme.sidebarRowSelectedFill(scheme) : GlassTheme.subtlePillFill(scheme).opacity(0.55))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - By-Room Charts & Breakdown
+
+    private var roomRankingChartCard: some View {
+        let topRooms = Array(roomBuckets.prefix(7))
+        let points: [ModelBarPoint] = topRooms.flatMap { bucket -> [ModelBarPoint] in
+            var arr: [ModelBarPoint] = []
+            let name = String(bucket.title.prefix(12))
+            if bucket.metrics.cacheReadTokens > 0 {
+                arr.append(ModelBarPoint(name: name, category: "缓存命中", tokens: bucket.metrics.cacheReadTokens))
+            }
+            if bucket.metrics.uncachedInputTokens > 0 {
+                arr.append(ModelBarPoint(name: name, category: "常规输入", tokens: bucket.metrics.uncachedInputTokens))
+            }
+            if bucket.metrics.outputTokens > 0 {
+                arr.append(ModelBarPoint(name: name, category: "输出与思考", tokens: bucket.metrics.outputTokens))
+            }
+            return arr
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("任务群 Token 消耗排行")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(GlassTheme.textPrimary)
+                    Text("定位最耗 Token 的长对话，可点击下方任务直接跳回群聊执行一键压缩")
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassTheme.textSecondary)
+                }
+                Spacer()
+                chartLegendStrip
+            }
+
+            Chart(points) { pt in
+                BarMark(
+                    x: .value("Tokens", pt.tokens),
+                    y: .value("任务群", pt.name),
+                    height: .fixed(16)
+                )
+                .foregroundStyle(by: .value("类型", pt.category))
+                .cornerRadius(4)
+            }
+            .chartForegroundStyleScale([
+                "缓存命中": GlassTheme.appleGreen,
+                "常规输入": GlassTheme.appleBlue,
+                "输出与思考": Color(red: 0.66, green: 0.40, blue: 0.96)
+            ])
+            .chartLegend(.hidden)
+            .chartXAxis {
+                AxisMarks { val in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(GlassTheme.hairline(scheme))
+                    if let n = val.as(Int.self) {
+                        AxisValueLabel(formatCompactTokens(n))
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(GlassTheme.textTertiary)
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks { _ in
+                    AxisValueLabel()
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(GlassTheme.textPrimary)
+                }
+            }
+            .frame(height: CGFloat(max(64, topRooms.count * 34)))
+        }
+        .padding(16)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private var roomBreakdownListCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("各对话明细（\(roomBuckets.count) 个任务群）")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(GlassTheme.textPrimary)
+                Spacer()
+            }
+
+            VStack(spacing: 8) {
+                ForEach(roomBuckets) { bucket in
+                    let rate = bucket.metrics.cacheHitRate
+                    let tint = cacheRateColor(rate)
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            HStack(spacing: 6) {
+                                Text(bucket.title)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(GlassTheme.textPrimary)
+                                    .lineLimit(1)
+                                if !bucket.roomExists {
+                                    Text("已删除")
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(GlassTheme.textTertiary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
+                                }
+                            }
+                            Text("\(bucket.metrics.callCount) 轮 · 常规输入 \(formatCompactTokens(bucket.metrics.uncachedInputTokens)) · 缓存命中 \(formatCompactTokens(bucket.metrics.cacheReadTokens)) · 输出 \(formatCompactTokens(bucket.metrics.outputTokens))")
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundColor(GlassTheme.textTertiary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text("缓存 \(String(format: "%.0f%%", rate * 100))")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundColor(tint)
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(GlassTheme.subtlePillFill(scheme))
+                                    Capsule()
+                                        .fill(tint)
+                                        .frame(width: max(rate > 0 ? 4 : 0, geo.size.width * CGFloat(rate)))
+                                }
+                            }
+                            .frame(width: 68, height: 5)
+                        }
+
+                        Text(ModelPricingEstimator.formatUSD(bucket.metrics.estimatedCostUSD, isFreeOnly: bucket.metrics.freeCallCount == bucket.metrics.callCount))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .frame(width: 54, alignment: .trailing)
+
+                        Text(formatCompactTokens(bucket.metrics.totalTokens))
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundColor(GlassTheme.textPrimary)
+                            .frame(width: 58, alignment: .trailing)
+
+                        if bucket.roomExists {
+                            Button {
+                                onJumpToRoom(bucket.id)
+                            } label: {
+                                Text("打开")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(GlassTheme.appleBlue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(GlassTheme.appleBlue.opacity(0.12)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(GlassTheme.subtlePillFill(scheme).opacity(0.55))
+                    )
+                }
+            }
+        }
+        .padding(16)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    // MARK: - Empty States & Legend Helpers
+
+    private var filteredEmptyBanner: some View {
+        VStack(spacing: 10) {
+            Text("该筛选条件下暂无用量记录")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(GlassTheme.textPrimary)
+            Text("可以切回「全部模型」或放大右上角的时间范围查看历史数据。")
+                .font(.system(size: 12))
+                .foregroundColor(GlassTheme.textSecondary)
+            if selectedModelKey != nil {
+                Button("查看全部模型") {
+                    selectedModelKey = nil
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(28)
+        .frame(maxWidth: .infinity)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private var emptyStateCard: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "chart.bar.xaxis")
+                .font(.system(size: 32, weight: .light))
+                .foregroundColor(GlassTheme.textTertiary)
+
+            Text("暂无当前时段的用量记录")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundColor(GlassTheme.textPrimary)
+
+            Text("发送任意对话后，CrackCrew 会自动采集 Neon、GPT 6.2、DeepSeek 及免费池的真实 Token 消耗、估算费用与前缀缓存命中率。")
+                .font(.system(size: 12.5))
+                .foregroundColor(GlassTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+
+            Button(action: onClose) {
+                Text("返回群聊")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(GlassTheme.userBubbleBlue(scheme)))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 4)
+        }
+        .padding(32)
+        .frame(maxWidth: 520)
+        .adaptiveChatSurface(cornerRadius: 18)
+    }
+
+    private var chartLegendStrip: some View {
+        HStack(spacing: 10) {
+            legendDot(color: GlassTheme.appleGreen, label: "缓存命中")
+            legendDot(color: GlassTheme.appleBlue, label: "常规输入")
+            legendDot(color: Color(red: 0.66, green: 0.40, blue: 0.96), label: "输出与思考")
+        }
+    }
+
+    private func legendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6.5, height: 6.5)
+            Text(label)
+                .font(.system(size: 10.5))
+                .foregroundColor(GlassTheme.textSecondary)
+        }
+    }
+
+    private func cacheRateColor(_ rate: Double) -> Color {
+        if rate >= 0.45 { return GlassTheme.appleGreen }
+        if rate >= 0.15 { return GlassTheme.appleBlue }
+        return GlassTheme.appleOrange
+    }
+
+    static func formatCompactTokens(_ n: Int) -> String {
+        if n >= 1_000_000 {
+            return String(format: "%.2fM", Double(n) / 1_000_000.0)
+        }
+        if n >= 1_000 {
+            return String(format: "%.1fK", Double(n) / 1_000.0)
+        }
+        return "\(n)"
+    }
+
+    private func formatCompactTokens(_ n: Int) -> String {
+        Self.formatCompactTokens(n)
+    }
+}
+
+// MARK: - Helper Analytics Structs
+
+private struct AggregateMetrics {
+    var totalTokens: Int = 0
+    var inputTokens: Int = 0
+    var outputTokens: Int = 0
+    var thinkingTokens: Int = 0
+    var cacheReadTokens: Int = 0
+    var uncachedInputTokens: Int = 0
+    var callCount: Int = 0
+    var freeCallCount: Int = 0
+    var avgDurationSeconds: Double = 0
+    var estimatedCostUSD: Double = 0
+    var savedByCacheUSD: Double = 0
+
+    var cacheHitRate: Double {
+        guard inputTokens > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(cacheReadTokens) / Double(inputTokens)))
+    }
+
+    init(entries: [UsageLedgerEntry]) {
+        self.callCount = entries.count
+        var durSum: Double = 0
+        for e in entries {
+            totalTokens += e.usage.effectiveTotalTokens
+            inputTokens += e.usage.inputTokens
+            outputTokens += e.usage.outputTokens
+            thinkingTokens += e.usage.thinkingTokens
+            cacheReadTokens += e.usage.cacheReadTokens
+            uncachedInputTokens += e.usage.uncachedInputTokens
+            durSum += e.durationSeconds
+            if e.isFreePool { freeCallCount += 1 }
+            let cost = ModelPricingEstimator.estimateCostUSD(for: e)
+            estimatedCostUSD += cost.actualUSD
+            savedByCacheUSD += cost.savedByCacheUSD
+        }
+        self.avgDurationSeconds = entries.isEmpty ? 0 : (durSum / Double(entries.count))
+    }
+}
+
+private struct ModelBucket: Identifiable {
+    let id: String
+    let agent: AgentConfig?
+    let agentName: String
+    let modelId: String
+    let modelDisplayName: String
+    let driver: DriverType
+    let isFreePool: Bool
+    let metrics: AggregateMetrics
+
+    var shortModelTag: String {
+        let base = modelDisplayName.replacingOccurrences(of: " (opencode)", with: "")
+        return base.count > 14 ? String(base.prefix(13)) + "…" : base
+    }
+
+    var chartLabel: String {
+        let short = modelDisplayName.count > 16 ? String(modelDisplayName.prefix(15)) + "…" : modelDisplayName
+        return agentName == short ? agentName : "\(agentName) · \(short)"
+    }
+}
+
+private struct RoomBucket: Identifiable {
+    let id: UUID
+    let title: String
+    let roomExists: Bool
+    let lastActiveAt: Date
+    let metrics: AggregateMetrics
+}
+
+private struct TimelineSeriesPoint: Identifiable {
+    let id = UUID()
+    let date: Date
+    let label: String
+    let category: String
+    let tokens: Int
+}
+
+private struct ModelBarPoint: Identifiable {
+    let id = UUID()
+    let name: String
+    let category: String
+    let tokens: Int
+}
+
+private struct HeatmapDayCell: Identifiable, Equatable {
+    var id: Date { date }
+    let date: Date
+    let dateString: String
+    let isFuture: Bool
+    let level: Int
+    let metrics: AggregateMetrics
+
+    static func == (lhs: HeatmapDayCell, rhs: HeatmapDayCell) -> Bool {
+        lhs.date == rhs.date && lhs.level == rhs.level
+    }
+}
+
+private struct HeatmapData {
+    let columns: [[HeatmapDayCell]]
+    let monthLabels: [(col: Int, title: String)]
+    let activeDays: Int
+    let totalWeeks: Int
+}

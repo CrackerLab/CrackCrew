@@ -1,0 +1,748 @@
+import Foundation
+
+/// Manages ~/GlassCrew/ directory layout:
+/// - ~/GlassCrew/MEMORY.md (Global shared memory across all rooms & models)
+/// - ~/GlassCrew/Skills/   (Unified shared Agent Skills library, auto-symlinked into every room)
+/// - ~/GlassCrew/Tasks/<folderName>/ (1 room = 1 isolated shared folder + silent local git snapshots)
+///
+/// All disk writes and git subprocesses are engineered to run asynchronously off @MainActor
+/// so room creation, switching, and UI rendering remain instantaneous (<5ms).
+final class WorkspaceManager: @unchecked Sendable {
+    static let shared = WorkspaceManager()
+
+    let rootURL: URL
+    let tasksRootURL: URL
+    let sharedSkillsURL: URL
+    let globalMemoryURL: URL
+    let stateFileURL: URL
+    let usageLedgerURL: URL
+
+    private let ioQueue = DispatchQueue(label: "app.glasscrew.workspace.io", qos: .utility)
+    private let gitQueue = DispatchQueue(label: "app.glasscrew.workspace.git", qos: .utility)
+    private let initLock = NSLock()
+    private var pendingRoomInits: [String: Task<Void, Never>] = [:]
+
+    private init() {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let legacyRoot = home.appendingPathComponent("GlassCrew", isDirectory: true)
+        let targetRoot = home.appendingPathComponent("CrackCrew", isDirectory: true)
+
+        // Seamless lossless migration from ~/GlassCrew -> ~/CrackCrew
+        if fm.fileExists(atPath: legacyRoot.path) && !fm.fileExists(atPath: targetRoot.path) {
+            try? fm.moveItem(at: legacyRoot, to: targetRoot)
+        }
+
+        self.rootURL = targetRoot
+        self.tasksRootURL = rootURL.appendingPathComponent("Tasks", isDirectory: true)
+        self.sharedSkillsURL = rootURL.appendingPathComponent("Skills", isDirectory: true)
+        self.globalMemoryURL = rootURL.appendingPathComponent("MEMORY.md")
+        self.stateFileURL = rootURL.appendingPathComponent("state.json")
+        self.usageLedgerURL = rootURL.appendingPathComponent("usage.json")
+
+        // Ensure top-level directories exist fast, seed starter docs & repair legacy symlinks asynchronously
+        try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: tasksRootURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: sharedSkillsURL, withIntermediateDirectories: true)
+        ioQueue.async { [self] in
+            seedStarterFilesIfNeeded()
+            repairLegacySkillSymlinks()
+        }
+    }
+
+    private func repairLegacySkillSymlinks() {
+        let fm = FileManager.default
+        guard let folders = try? fm.contentsOfDirectory(at: tasksRootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
+        for dir in folders {
+            if fm.fileExists(atPath: dir.appendingPathComponent(".agents").path) {
+                ensureSymlink(at: dir.appendingPathComponent(".agents/skills"), destination: sharedSkillsURL)
+            }
+            if fm.fileExists(atPath: dir.appendingPathComponent(".claude").path) {
+                ensureSymlink(at: dir.appendingPathComponent(".claude/skills"), destination: sharedSkillsURL)
+            }
+        }
+    }
+
+    private func seedStarterFilesIfNeeded() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: globalMemoryURL.path) {
+            let initialMemory = """
+            # 全局长期记忆（所有 AI 同事共享）
+
+            - 沟通偏好：结论优先、简短自然、像共事同事一样说话；不堆砌无用客套。
+            - 协作习惯：最终交付尽量可直接复制或直接打开查看；区分已验证事实与待确认事项。
+            """
+            try? initialMemory.write(to: globalMemoryURL, atomically: true, encoding: .utf8)
+        }
+
+        let skillsReadme = sharedSkillsURL.appendingPathComponent("README.md")
+        if !fm.fileExists(atPath: skillsReadme.path) {
+            let content = """
+            # CrackCrew 共享 Skill 库
+
+            把任何标准 `SKILL.md` 技能文件夹（例如 `my-skill/SKILL.md`）放进这个目录，
+            CrackCrew 会自动通过软链接同步给所有新任务的 `agy`（Neon）、`codex`（GPT）、`opencode`（DeepSeek）和 `claude`。
+
+            注意：只放通用方法论/脚本类 Skill；强绑定单一厂商专属工具的 Skill 留在原厂目录即可。
+            """
+            try? content.write(to: skillsReadme, atomically: true, encoding: .utf8)
+        }
+    }
+
+    // MARK: - State Persistence
+
+    func loadState() -> PersistedAppState? {
+        guard let data = try? Data(contentsOf: stateFileURL) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(PersistedAppState.self, from: data)
+    }
+
+    /// Serialized, atomic, non-blocking background persistence (never blocks MainActor).
+    func saveStateAsync(_ state: PersistedAppState) {
+        ioQueue.async { [stateFileURL] in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(state) {
+                try? data.write(to: stateFileURL, options: .atomic)
+            }
+        }
+    }
+
+    /// Synchronous fallback kept for compatibility; prefer `saveStateAsync(_:)`.
+    func saveState(_ state: PersistedAppState) {
+        saveStateAsync(state)
+    }
+
+    // MARK: - Persistent Usage Ledger (~/CrackCrew/usage.json)
+
+    func loadUsageLedger() -> [UsageLedgerEntry] {
+        guard let data = try? Data(contentsOf: usageLedgerURL) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([UsageLedgerEntry].self, from: data)) ?? []
+    }
+
+    func saveUsageLedgerAsync(_ entries: [UsageLedgerEntry]) {
+        ioQueue.async { [usageLedgerURL] in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(entries) {
+                try? data.write(to: usageLedgerURL, options: .atomic)
+            }
+        }
+    }
+
+    // MARK: - Global Memory & Shared Skills
+
+    func readGlobalMemory() -> String {
+        (try? String(contentsOf: globalMemoryURL, encoding: .utf8)) ?? ""
+    }
+
+    func readGlobalMemoryAsync() async -> String {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: readGlobalMemory())
+            }
+        }
+    }
+
+    func saveGlobalMemory(_ text: String) {
+        ioQueue.async { [globalMemoryURL] in
+            try? text.write(to: globalMemoryURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func saveGlobalMemoryAsync(_ text: String) async {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [globalMemoryURL] in
+                try? text.write(to: globalMemoryURL, atomically: true, encoding: .utf8)
+                cont.resume()
+            }
+        }
+    }
+
+    func listSharedSkillNames() -> [String] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: sharedSkillsURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return []
+        }
+        return items.compactMap { url in
+            let skillFile = url.appendingPathComponent("SKILL.md")
+            return fm.fileExists(atPath: skillFile.path) ? url.lastPathComponent : nil
+        }.sorted()
+    }
+
+    func listSharedSkillNamesAsync() async -> [String] {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: listSharedSkillNames())
+            }
+        }
+    }
+
+    // MARK: - Room Directory Setup (Instant name generation + background init)
+
+    func roomDirectory(for room: TaskRoom) -> URL {
+        tasksRootURL.appendingPathComponent(room.folderName, isDirectory: true)
+    }
+
+    /// Pure in-memory folder name generator (<0.1ms, zero I/O).
+    func generateRoomFolderName() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        let shortId = String(UUID().uuidString.prefix(6)).lowercased()
+        return "\(stamp)-\(shortId)"
+    }
+
+    /// Schedules folder creation, symlinks, AGENTS.md, and silent git initialization off MainActor.
+    func initializeRoomFolderInBackground(folderName: String, agents: [AgentConfig]) {
+        let dir = tasksRootURL.appendingPathComponent(folderName, isDirectory: true)
+        let task = Task.detached(priority: .utility) { [self] in
+            let fm = FileManager.default
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dir.appendingPathComponent("notes", isDirectory: true), withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dir.appendingPathComponent("attachments", isDirectory: true), withIntermediateDirectories: true)
+            syncRoomInfrastructure(at: dir, agents: agents)
+            initializeSilentGit(at: dir)
+        }
+
+        storePendingInit(task, for: folderName)
+
+        Task.detached(priority: .utility) { [self] in
+            await task.value
+            removePendingInit(for: folderName)
+        }
+    }
+
+    private func storePendingInit(_ task: Task<Void, Never>, for folderName: String) {
+        initLock.withLock {
+            pendingRoomInits[folderName] = task
+        }
+    }
+
+    private func removePendingInit(for folderName: String) {
+        _ = initLock.withLock {
+            pendingRoomInits.removeValue(forKey: folderName)
+        }
+    }
+
+    private func pendingInitTask(for folderName: String) -> Task<Void, Never>? {
+        initLock.withLock {
+            pendingRoomInits[folderName]
+        }
+    }
+
+    /// Awaits pending background initialization for a room if it is still running.
+    func ensureRoomReady(for room: TaskRoom, agents: [AgentConfig]) async -> URL {
+        if let pending = pendingInitTask(for: room.folderName) {
+            await pending.value
+        }
+
+        let dir = roomDirectory(for: room)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                ioQueue.async { [self] in
+                    let fm = FileManager.default
+                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try? fm.createDirectory(at: dir.appendingPathComponent("notes", isDirectory: true), withIntermediateDirectories: true)
+                    try? fm.createDirectory(at: dir.appendingPathComponent("attachments", isDirectory: true), withIntermediateDirectories: true)
+                    syncRoomInfrastructure(at: dir, agents: agents)
+                    cont.resume()
+                }
+            }
+        }
+        return dir
+    }
+
+    func syncRoomInfrastructureAsync(at dir: URL, agents: [AgentConfig]) async {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                syncRoomInfrastructure(at: dir, agents: agents)
+                cont.resume()
+            }
+        }
+    }
+
+    func syncRoomInfrastructure(at dir: URL, agents: [AgentConfig]) {
+        let fm = FileManager.default
+        // 1. Auto-link shared Skill library for agy, codex, opencode (.agents/skills & .opencode/skills) & claude (.claude/skills)
+        let dotAgents = dir.appendingPathComponent(".agents", isDirectory: true)
+        let dotClaude = dir.appendingPathComponent(".claude", isDirectory: true)
+        let dotOpenCode = dir.appendingPathComponent(".opencode", isDirectory: true)
+        try? fm.createDirectory(at: dotAgents, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dotClaude, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: dotOpenCode, withIntermediateDirectories: true)
+
+        ensureSymlink(at: dotAgents.appendingPathComponent("skills"), destination: sharedSkillsURL)
+        ensureSymlink(at: dotClaude.appendingPathComponent("skills"), destination: sharedSkillsURL)
+        ensureSymlink(at: dotOpenCode.appendingPathComponent("skills"), destination: sharedSkillsURL)
+
+        // 2. Write lean unified AGENTS.md (read natively by codex, opencode, agy) & link GEMINI.md / CLAUDE.md
+        let rosterLines = agents.filter(\.isEnabled).map { agent in
+            "- `@\(agent.handle)`（\(agent.name)）：\(agent.roleSummary)"
+        }.joined(separator: "\n")
+
+        let memoryText = readGlobalMemory().trimmingCharacters(in: .whitespacesAndNewlines)
+        let skillNames = listSharedSkillNames()
+        let skillsSection: String = {
+            guard !skillNames.isEmpty else { return "" }
+            let lines = skillNames.map { "- `.agents/skills/\($0)/SKILL.md`" }.joined(separator: "\n")
+            return """
+
+            ## 共享技能库（涉及对应任务时请先读取对应 SKILL.md 并按规范执行）
+            \(lines)
+            （如需读写 PDF/Word/Excel/PPT，可直接调用 `~/CrackCrew/.venv/bin/python`）
+            """
+        }()
+
+        let agentsDoc = """
+        # CrackCrew 协作规范
+
+        当前工作目录是本任务的共享工作区，所有成员共用此处文件。
+
+        ## 成员分工
+        \(rosterLines)
+
+        ## 协作约定
+        1. **落盘优先**：代码、长文档、方案写入当前目录；独立评审或草稿写入 `notes/<你的名字>-*.md`（避免覆盖他人独立稿件）；复杂任务可将阶段结论更新至 `notes/BRIEF.md`。
+        2. **全中文极简汇报**：全程使用简体中文回复；**禁止输出英文工作独白**（如 `I'll start by...`、`Let me read...`），调用工具前不要输出过程碎碎念，只在完成操作后输出清晰的中文结论与产出文件名。
+        3. **显式派单**：普通提及同事不会自动触发接力；仅当明确需要下一位同事立刻接手或审阅时，在最后一行写：
+           `[[NEXT: @handle | 具体任务与要读的文件]]`
+           每次最多派给一位同事；需要用户拍板或已完成时不要写。
+        4. **多步任务进度板（仅拆解 ≥2 步复杂任务时使用，普通闲聊/单步问答不要输出）**：
+           当你在规划或推进多步协作任务时，可在回复末尾附一块极简任务清单（系统会自动同步到右上角悬浮进度板与 `notes/TODO.md`，并从正文中剥离）：
+           ```
+           [[TODO]]
+           [done] 已完成步骤简述 | @handle
+           [doing] 当前进行中步骤 | @handle
+           [todo] 下一步待办与预分配 | @handle
+           [[/TODO]]
+           ```
+        \(skillsSection)
+
+        ## 全局长期记忆
+        \(memoryText)
+        """
+
+        let agentsMD = dir.appendingPathComponent("AGENTS.md")
+        // Prompt-Cache Preservation: NEVER rewrite AGENTS.md if content is byte-identical!
+        // Preserving file mtime & exact bytes keeps every CLI's System Prompt prefix cache hot.
+        let existingDoc = try? String(contentsOf: agentsMD, encoding: .utf8)
+        if existingDoc != agentsDoc {
+            try? agentsDoc.write(to: agentsMD, atomically: true, encoding: .utf8)
+        }
+        ensureSymlink(at: dir.appendingPathComponent("GEMINI.md"), destination: agentsMD)
+        ensureSymlink(at: dir.appendingPathComponent("CLAUDE.md"), destination: agentsMD)
+    }
+
+    /// Reads optional structured brief (`notes/BRIEF.md`) for lean cross-model context handoff.
+    func readWorkspaceBriefAsync(in room: TaskRoom) async -> String? {
+        let briefURL = roomDirectory(for: room).appendingPathComponent("notes/BRIEF.md")
+        return await withCheckedContinuation { cont in
+            ioQueue.async {
+                guard let text = try? String(contentsOf: briefURL, encoding: .utf8) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                cont.resume(returning: trimmed.isEmpty ? nil : String(trimmed.prefix(1600)))
+            }
+        }
+    }
+
+    /// Saves compressed consensus summary to `notes/BRIEF.md` and returns its FileCardItem.
+    func saveWorkspaceBriefAsync(_ text: String, in room: TaskRoom) async -> FileCardItem? {
+        let notesDir = roomDirectory(for: room).appendingPathComponent("notes", isDirectory: true)
+        let briefURL = notesDir.appendingPathComponent("BRIEF.md")
+        return await withCheckedContinuation { cont in
+            ioQueue.async {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: notesDir, withIntermediateDirectories: true)
+                do {
+                    try text.write(to: briefURL, atomically: true, encoding: .utf8)
+                    let size = (try? fm.attributesOfItem(atPath: briefURL.path)[.size] as? Int64) ?? Int64(text.utf8.count)
+                    cont.resume(returning: FileCardItem(fileName: "BRIEF.md", relativePath: "notes/BRIEF.md", sizeBytes: size))
+                } catch {
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Persists the room's structured Todo checklist to `notes/TODO.md` (byte-identical write guard for prompt cache!).
+    func writeWorkspaceTodoAsync(_ items: [TaskTodoItem], in room: TaskRoom) async {
+        let notesDir = roomDirectory(for: room).appendingPathComponent("notes", isDirectory: true)
+        let todoURL = notesDir.appendingPathComponent("TODO.md")
+        let markdown = Self.formatTodoMarkdown(items)
+        await withCheckedContinuation { cont in
+            ioQueue.async {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: notesDir, withIntermediateDirectories: true)
+                let existing = try? String(contentsOf: todoURL, encoding: .utf8)
+                if existing != markdown {
+                    try? markdown.write(to: todoURL, atomically: true, encoding: .utf8)
+                }
+                cont.resume()
+            }
+        }
+    }
+
+    /// Reads `notes/TODO.md` if an AI colleague directly edited the Markdown checklist on disk.
+    func readWorkspaceTodoAsync(in room: TaskRoom) async -> [TaskTodoItem]? {
+        let todoURL = roomDirectory(for: room).appendingPathComponent("notes/TODO.md")
+        return await withCheckedContinuation { cont in
+            ioQueue.async {
+                guard let content = try? String(contentsOf: todoURL, encoding: .utf8) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                let parsed = Self.parseTodoLines(from: content)
+                cont.resume(returning: parsed.isEmpty ? nil : parsed)
+            }
+        }
+    }
+
+    static func formatTodoMarkdown(_ items: [TaskTodoItem]) -> String {
+        var lines: [String] = ["# 任务进度清单 (CrackCrew)", ""]
+        for item in items {
+            let box: String
+            switch item.status {
+            case .done: box = "[x]"
+            case .inProgress: box = "[-]"
+            case .pending: box = "[ ]"
+            }
+            if let handle = item.assigneeHandle, !handle.isEmpty {
+                lines.append("- \(box) \(item.title) | @\(handle)")
+            } else {
+                lines.append("- \(box) \(item.title)")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Tolerant parser for both `[[TODO]]` blocks and standard Markdown `- [x] / [-] / [ ]` checklists.
+    static func parseTodoLines(from block: String) -> [TaskTodoItem] {
+        var items: [TaskTodoItem] = []
+        let pattern = #"^(?:[-*•]\s*|\d+\.\s*)?\[([^\]]*)\]\s*(.+)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return [] }
+
+        for rawLine in block.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let nsLine = line as NSString
+            guard let m = regex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else { continue }
+
+            let token = nsLine.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rest = nsLine.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rest.isEmpty else { continue }
+
+            let status: TodoItemStatus
+            if token == "x" || token == "done" || token == "✓" || token == "✔" || token == "完成" || token == "已完成" {
+                status = .done
+            } else if token == "-" || token == "doing" || token == "in_progress" || token == "in-progress" || token == "active" || token == "进行中" {
+                status = .inProgress
+            } else {
+                status = .pending
+            }
+
+            var titlePart = rest
+            var assignee: String? = nil
+
+            // Split optional trailing `| @handle` (supports half-width | and full-width ｜)
+            let splitParts = rest.components(separatedBy: CharacterSet(charactersIn: "|｜"))
+            if splitParts.count >= 2 {
+                let lastSeg = splitParts.last!.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let atIdx = lastSeg.firstIndex(of: "@") {
+                    let afterAt = String(lastSeg[lastSeg.index(after: atIdx)...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .components(separatedBy: .whitespaces)
+                        .first ?? ""
+                    let cleanHandle = afterAt.trimmingCharacters(in: CharacterSet(charactersIn: "()（）,，.。"))
+                    if !cleanHandle.isEmpty {
+                        assignee = cleanHandle.lowercased()
+                        titlePart = splitParts.dropLast().joined(separator: " | ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+            }
+
+            guard !titlePart.isEmpty else { continue }
+            items.append(TaskTodoItem(title: titlePart, status: status, assigneeHandle: assignee))
+        }
+        return items
+    }
+
+    /// Fallback extractor for natural-language numbered multi-step plans from an Orchestrator
+    /// (e.g. "1. **@dsfree 起草**：...", "2. **@mimo 审阅补漏**：...", "3. **我（@hy4）终稿**：...")
+    /// so lightweight/free models still reliably populate the floating Todo board without memorizing syntax!
+    static func extractNaturalNumberedPlan(from text: String, knownHandles: Set<String>) -> [TaskTodoItem] {
+        guard !knownHandles.isEmpty else { return [] }
+        let linePattern = #"^\s*(?:\*{0,2})?(?:第?[1-9][0-9]?[步、\.．\):：]|\([1-9]\))\s*(.+)$"#
+        let handlePattern = #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#
+        guard let lineRegex = try? NSRegularExpression(pattern: linePattern),
+              let handleRegex = try? NSRegularExpression(pattern: handlePattern) else { return [] }
+
+        var candidates: [TaskTodoItem] = []
+        var assignedCount = 0
+
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let nsLine = line as NSString
+            guard let m = lineRegex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else { continue }
+            var body = nsLine.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { continue }
+
+            // Extract first known @handle mentioned on this numbered step
+            let nsBody = body as NSString
+            let hMatches = handleRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
+            var matchedHandle: String? = nil
+            for hm in hMatches {
+                let tok = nsBody.substring(with: hm.range(at: 1)).lowercased()
+                if knownHandles.contains(tok) {
+                    matchedHandle = tok
+                    break
+                }
+            }
+            if matchedHandle != nil { assignedCount += 1 }
+
+            // Strip markdown bold markers & tidy into a crisp 1-line step title
+            body = body.replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "__", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Shorten overly long explanations after "：" or ":" to keep the floating card crisp
+            if body.count > 34 {
+                if let sepRange = body.range(of: "：") ?? body.range(of: ":") {
+                    let head = String(body[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    let tail = String(body[sepRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    let compactTail = String(tail.prefix(24))
+                    body = head.count >= 4 ? "\(head)：\(compactTail)\(tail.count > 24 ? "…" : "")" : String(body.prefix(34)) + "…"
+                } else {
+                    body = String(body.prefix(34)) + "…"
+                }
+            }
+
+            candidates.append(TaskTodoItem(
+                title: body,
+                status: candidates.isEmpty ? .inProgress : .pending,
+                assigneeHandle: matchedHandle
+            ))
+        }
+
+        // Require >= 2 numbered steps AND at least 2 explicit teammate @handle assignments
+        // so normal numbered answers/lists never falsely trigger the Todo board!
+        guard candidates.count >= 2 && assignedCount >= 2 else { return [] }
+        return Array(candidates.prefix(8))
+    }
+
+    func copyAttachmentAsync(_ sourceURL: URL, into room: TaskRoom) async -> FileCardItem? {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: copyAttachment(sourceURL, into: room))
+            }
+        }
+    }
+
+    func copyAttachment(_ sourceURL: URL, into room: TaskRoom) -> FileCardItem? {
+        let fm = FileManager.default
+        let dir = roomDirectory(for: room)
+        let attachmentsDir = dir.appendingPathComponent("attachments", isDirectory: true)
+        try? fm.createDirectory(at: attachmentsDir, withIntermediateDirectories: true)
+
+        var targetName = sourceURL.lastPathComponent
+        var destURL = attachmentsDir.appendingPathComponent(targetName)
+        var suffix = 2
+        while fm.fileExists(atPath: destURL.path) {
+            let base = sourceURL.deletingPathExtension().lastPathComponent
+            let ext = sourceURL.pathExtension
+            targetName = ext.isEmpty ? "\(base)-\(suffix)" : "\(base)-\(suffix).\(ext)"
+            destURL = attachmentsDir.appendingPathComponent(targetName)
+            suffix += 1
+        }
+
+        do {
+            try fm.copyItem(at: sourceURL, to: destURL)
+            let size = (try? fm.attributesOfItem(atPath: destURL.path)[.size] as? Int64) ?? 0
+            return FileCardItem(fileName: targetName, relativePath: "attachments/\(targetName)", sizeBytes: size)
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - File Inventory & Diff Detection (For Clickable Cards in Chat)
+
+    func snapshotFileModificationDatesAsync(in room: TaskRoom) async -> [String: Date] {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: snapshotFileModificationDates(in: room))
+            }
+        }
+    }
+
+    func snapshotFileModificationDates(in room: TaskRoom) -> [String: Date] {
+        let fm = FileManager.default
+        let dir = roomDirectory(for: room)
+        var map: [String: Date] = [:]
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return map }
+
+        let ignoredNames: Set<String> = ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let rel = fileURL.path.replacingOccurrences(of: dir.path + "/", with: "")
+            if ignoredNames.contains(rel) || rel.hasPrefix(".") { continue }
+            map[rel] = vals.contentModificationDate ?? .distantPast
+        }
+        return map
+    }
+
+    func detectChangedFilesAsync(in room: TaskRoom, comparedTo before: [String: Date]) async -> [FileCardItem] {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: detectChangedFiles(in: room, comparedTo: before))
+            }
+        }
+    }
+
+    func detectChangedFiles(in room: TaskRoom, comparedTo before: [String: Date]) -> [FileCardItem] {
+        let fm = FileManager.default
+        let dir = roomDirectory(for: room)
+        let after = snapshotFileModificationDates(in: room)
+        var changed: [FileCardItem] = []
+
+        for (rel, modDate) in after {
+            let prev = before[rel]
+            if prev == nil || modDate > prev! {
+                let fullURL = dir.appendingPathComponent(rel)
+                let size = (try? fm.attributesOfItem(atPath: fullURL.path)[.size] as? Int64) ?? 0
+                changed.append(FileCardItem(fileName: fullURL.lastPathComponent, relativePath: rel, sizeBytes: size))
+            }
+        }
+        return changed.sorted { $0.relativePath < $1.relativePath }
+    }
+
+    func listVisibleFilesAsync(in room: TaskRoom) async -> [String] {
+        await withCheckedContinuation { cont in
+            ioQueue.async { [self] in
+                cont.resume(returning: listVisibleFiles(in: room))
+            }
+        }
+    }
+
+    func listVisibleFiles(in room: TaskRoom) -> [String] {
+        Array(snapshotFileModificationDates(in: room).keys).sorted()
+    }
+
+    // MARK: - Silent Version Snapshots (Async off MainActor — zero UI jank)
+
+    private func initializeSilentGit(at dir: URL) {
+        let gitignore = """
+        .agents/
+        .claude/
+        GEMINI.md
+        CLAUDE.md
+        .DS_Store
+        """
+        try? gitignore.write(to: dir.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        runGit(["init", "-q"], in: dir)
+        runGit(["config", "user.name", "GlassCrew"], in: dir)
+        runGit(["config", "user.email", "local@glasscrew.app"], in: dir)
+        runGit(["add", "-A"], in: dir)
+        runGit(["commit", "-q", "-m", "init", "--allow-empty"], in: dir)
+    }
+
+    @discardableResult
+    func createSilentSnapshotAsync(in room: TaskRoom, label: String) async -> Bool {
+        let dir = roomDirectory(for: room)
+        return await withCheckedContinuation { cont in
+            gitQueue.async { [self] in
+                let result = createSilentSnapshotSync(at: dir, label: label)
+                cont.resume(returning: result)
+            }
+        }
+    }
+
+    private func createSilentSnapshotSync(at dir: URL, label: String) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return false }
+        guard fm.fileExists(atPath: dir.appendingPathComponent(".git").path) else {
+            initializeSilentGit(at: dir)
+            return true
+        }
+        runGit(["add", "-A"], in: dir)
+        let status = runGit(["status", "--porcelain"], in: dir).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !status.isEmpty else { return false }
+        runGit(["commit", "-q", "-m", label], in: dir)
+        return true
+    }
+
+    func canUndoLastRoundAsync(in room: TaskRoom) async -> Bool {
+        let dir = roomDirectory(for: room)
+        return await withCheckedContinuation { cont in
+            gitQueue.async { [self] in
+                cont.resume(returning: canUndoLastRoundSync(at: dir))
+            }
+        }
+    }
+
+    private func canUndoLastRoundSync(at dir: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: dir.appendingPathComponent(".git").path) else {
+            return false
+        }
+        let countStr = runGit(["rev-list", "--count", "HEAD"], in: dir).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (Int(countStr) ?? 0) > 1
+    }
+
+    @discardableResult
+    func undoLastRoundAsync(in room: TaskRoom) async -> Bool {
+        let dir = roomDirectory(for: room)
+        return await withCheckedContinuation { cont in
+            gitQueue.async { [self] in
+                guard canUndoLastRoundSync(at: dir) else {
+                    cont.resume(returning: false)
+                    return
+                }
+                runGit(["reset", "--hard", "HEAD~1"], in: dir)
+                runGit(["clean", "-fd"], in: dir)
+                cont.resume(returning: true)
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func ensureSymlink(at linkURL: URL, destination: URL) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: linkURL.path) || (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
+            try? fm.removeItem(at: linkURL)
+        }
+        try? fm.createSymbolicLink(at: linkURL, withDestinationURL: destination)
+    }
+
+    @discardableResult
+    private func runGit(_ args: [String], in dir: URL) -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = args
+        process.currentDirectoryURL = dir
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            return String(data: data, encoding: .utf8) ?? ""
+        } catch {
+            return ""
+        }
+    }
+}

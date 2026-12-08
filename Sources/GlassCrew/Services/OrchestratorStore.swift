@@ -1,0 +1,2043 @@
+import Foundation
+import SwiftUI
+import AppKit
+
+@MainActor
+final class OrchestratorStore: ObservableObject {
+    @Published var agents: [AgentConfig] = []
+    @Published var defaultCrewIds: [String] = []
+    @Published var activeOrchestratorId: String = "neon"
+    @Published var permissionMode: ExecutionPermissionMode = .auto
+    @Published var maxAutoHops: Int = 3
+    @Published var rooms: [TaskRoom] = []
+    @Published var galaxySnapshot: GalaxySnapshot = GalaxySnapshot(nodes: [], edges: [], clusters: [], indexedAt: .distantPast)
+    @Published var selectedRoomId: UUID? {
+        didSet {
+            if selectedRoomId != oldValue {
+                refreshCanUndoForCurrentRoom()
+            }
+        }
+    }
+
+    @Published var runtimeStates: [String: AgentRuntimeState] = [:]
+    @Published var modelCatalogs: [DriverType: DriverModelCatalog] = [:]
+    @Published var usageEntries: [UsageLedgerEntry] = []
+    @Published var canUndoCurrentRoom: Bool = false
+    @Published var activeReview: ActiveReviewState? = nil
+    @Published var isCompressingContext: Bool = false
+    @Published var isAutoRelaying: Bool = false
+    @Published var currentHopCount: Int = 0
+    @Published var pendingWatchdogProposal: PendingWatchdogProposal?
+    @Published var toastMessage: String?
+
+    private let workspace = WorkspaceManager.shared
+    private let runner = CLIRunner.shared
+    private let watchdog = WatchdogService()
+    private var activeHandles: [String: ActiveRunHandle] = [:] // key = "\(roomId)-\(agentId)"
+    private var agentLastFilesSig: [String: String] = [:]      // Prompt-cache dedup: last seen visibleFiles per (room, agent)
+    private var agentLastBriefSig: [String: String] = [:]      // Prompt-cache dedup: last seen BRIEF.md per (room, agent)
+    private var agentLastTodoSig: [String: String] = [:]       // Prompt-cache dedup: last seen TODO.md per (room, agent)
+    private var stopRelayRequested: Bool = false
+    private var persistDebounceTask: Task<Void, Never>?
+    private var undoCheckTask: Task<Void, Never>?
+
+    init() {
+        // Warm up login shell environment & proxy cache asynchronously off MainActor
+        EnvironmentResolver.shared.warmUpAsync()
+        loadOrBootstrap()
+        usageEntries = workspace.loadUsageLedger()
+        restoreActiveWatchdogs()
+        refreshCanUndoForCurrentRoom()
+        refreshGalaxyIndexInBackground()
+        refreshModelCatalogsInBackground()
+        healPlaceholderRoomTitlesOnLaunch()
+    }
+
+    private func healPlaceholderRoomTitlesOnLaunch() {
+        guard let fallback = activeOrchestrator ?? agents.first(where: \.isEnabled) else { return }
+        for room in rooms where isPlaceholderTitle(room.title) && !substantiveUserMessages(in: room.messages).isEmpty {
+            maybeAutoSummarizeRoomTitle(roomId: room.id, fallbackAgent: fallback)
+        }
+    }
+
+    var currentRoom: TaskRoom? {
+        guard let id = selectedRoomId else { return rooms.first }
+        return rooms.first(where: { $0.id == id })
+    }
+
+    var currentRoomIndex: Int? {
+        guard let id = selectedRoomId else { return nil }
+        return rooms.firstIndex(where: { $0.id == id })
+    }
+
+    var orchestratorCandidates: [AgentConfig] {
+        let roomCrew = currentRoomMembers
+        return roomCrew.isEmpty ? agents.filter(\.isEnabled) : roomCrew
+    }
+
+    var activeOrchestrator: AgentConfig? {
+        let roomCrew = currentRoomMembers
+        if let match = roomCrew.first(where: { $0.id == activeOrchestratorId }) {
+            return match
+        }
+        return roomCrew.first ?? agents.first(where: \.isEnabled)
+    }
+
+    /// Returns the active AI members in the currently selected room (per-room group roster).
+    var currentRoomMembers: [AgentConfig] {
+        members(in: currentRoom)
+    }
+
+    func members(in room: TaskRoom?) -> [AgentConfig] {
+        let enabled = agents.filter(\.isEnabled)
+        guard let ids = room?.memberIds, !ids.isEmpty else {
+            let primary = enabled.filter { !$0.isFreePoolAgent }
+            return primary.isEmpty ? enabled : primary
+        }
+        let filtered = ids.compactMap { id in enabled.first(where: { $0.id == id }) }
+        return filtered.isEmpty ? enabled.filter { !$0.isFreePoolAgent } : filtered
+    }
+
+    func nonMembers(in room: TaskRoom?) -> [AgentConfig] {
+        let inRoomIds = Set(members(in: room).map(\.id))
+        return agents.filter { $0.isEnabled && !inRoomIds.contains($0.id) }
+    }
+
+    func addMember(_ agentId: String, to roomId: UUID) {
+        guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
+              let agent = agents.first(where: { $0.id == agentId && $0.isEnabled }) else { return }
+        var currentIds = members(in: rooms[idx]).map(\.id)
+        guard !currentIds.contains(agentId) else { return }
+        currentIds.append(agentId)
+        rooms[idx].memberIds = currentIds
+        rooms[idx].messages.append(ChatMessage(
+            senderType: .system,
+            agentId: nil,
+            senderName: "群成员",
+            content: "已邀请 \(agent.name)（@\(agent.handle)）加入本群"
+        ))
+        rooms[idx].updatedAt = Date()
+        syncCurrentRoomRosterAsync(room: rooms[idx])
+        persistImmediatelyAsync()
+    }
+
+    func removeMember(_ agentId: String, from roomId: UUID) {
+        guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
+              let agent = agents.first(where: { $0.id == agentId }) else { return }
+        var currentIds = members(in: rooms[idx]).map(\.id)
+        guard currentIds.count > 1 else {
+            showToast("每个任务群至少保留一位成员")
+            return
+        }
+        currentIds.removeAll(where: { $0 == agentId })
+        rooms[idx].memberIds = currentIds
+        if activeOrchestratorId == agentId, let fallback = currentIds.first {
+            activeOrchestratorId = fallback
+        }
+        rooms[idx].messages.append(ChatMessage(
+            senderType: .system,
+            agentId: nil,
+            senderName: "群成员",
+            content: "已将 \(agent.name) 移出本群"
+        ))
+        rooms[idx].updatedAt = Date()
+        syncCurrentRoomRosterAsync(room: rooms[idx])
+        persistImmediatelyAsync()
+    }
+
+    func toggleDefaultCrewMember(_ agentId: String) {
+        if defaultCrewIds.contains(agentId) {
+            guard defaultCrewIds.count > 1 else {
+                showToast("默认班底至少保留一位 AI")
+                return
+            }
+            defaultCrewIds.removeAll(where: { $0 == agentId })
+        } else {
+            defaultCrewIds.append(agentId)
+        }
+        persistImmediatelyAsync()
+    }
+
+    private func syncCurrentRoomRosterAsync(room: TaskRoom) {
+        let roster = members(in: room)
+        Task {
+            let dir = await workspace.ensureRoomReady(for: room, agents: roster)
+            await workspace.syncRoomInfrastructureAsync(at: dir, agents: roster)
+        }
+    }
+
+    var anyAgentBusyInCurrentRoom: Bool {
+        guard let room = currentRoom else { return false }
+        return activeHandles.keys.contains(where: { $0.hasPrefix(room.id.uuidString) })
+    }
+
+    /// Implicit review state scoped to the currently selected room (nil when idle).
+    var currentRoomActiveReview: ActiveReviewState? {
+        guard let review = activeReview, review.roomId == selectedRoomId else { return nil }
+        return review
+    }
+
+    /// Lightweight in-memory context token & turn estimation since last compression (<0.1ms).
+    var currentRoomContextMetrics: RoomContextMetrics {
+        guard let room = currentRoom else {
+            return RoomContextMetrics(estimatedTokens: 0, activeMessageCount: 0)
+        }
+        let startIdx = min(room.compressedUpToCount ?? 0, room.messages.count)
+        let activeSlice = room.messages[startIdx...].filter { $0.senderType != .system }
+        var estimated = 0
+        for msg in activeSlice {
+            estimated += Self.estimateTokens(in: msg.content)
+        }
+        // Account for brief & workspace baseline if compressed previously
+        if (room.compressedUpToCount ?? 0) > 0 {
+            estimated += 650
+        }
+        return RoomContextMetrics(estimatedTokens: estimated, activeMessageCount: activeSlice.count)
+    }
+
+    private static func estimateTokens(in text: String) -> Int {
+        var cjkCount = 0
+        var otherCount = 0
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 0x4E00 && scalar.value <= 0x9FFF {
+                cjkCount += 1
+            } else {
+                otherCount += 1
+            }
+        }
+        return Int(Double(cjkCount) * 1.15 + Double(otherCount) * 0.28)
+    }
+
+    // MARK: - Persistence & Bootstrap (Zero Synchronous Disk Writes on MainActor)
+
+    private func loadOrBootstrap() {
+        if let saved = workspace.loadState() {
+            self.agents = saved.agents.isEmpty ? AgentConfig.defaultRoster() : saved.agents
+            // Idempotently merge all built-in zero-cost OpenCode free members into existing rosters (never touches defaultCrewIds)
+            var mergedAnyFree = false
+            for freeAgent in AgentConfig.builtInFreeRoster() {
+                if !self.agents.contains(where: { $0.id == freeAgent.id || ($0.driver == .opencodeCLI && $0.modelId == freeAgent.modelId) }) {
+                    self.agents.append(freeAgent)
+                    mergedAnyFree = true
+                }
+            }
+            let primaryEnabledIds = self.agents.filter { $0.isEnabled && !$0.isFreePoolAgent }.map(\.id)
+            self.defaultCrewIds = (saved.defaultCrewIds?.isEmpty == false) ? saved.defaultCrewIds! : primaryEnabledIds
+            self.activeOrchestratorId = saved.activeOrchestratorId
+            self.permissionMode = saved.permissionMode ?? .auto
+            self.maxAutoHops = max(1, saved.maxAutoHops)
+            self.rooms = saved.rooms
+            self.selectedRoomId = saved.selectedRoomId ?? saved.rooms.first?.id
+            if mergedAnyFree {
+                persistImmediatelyAsync()
+            }
+        } else {
+            self.agents = AgentConfig.defaultRoster()
+            self.defaultCrewIds = self.agents.filter { $0.isEnabled && !$0.isFreePoolAgent }.map(\.id)
+            self.activeOrchestratorId = "neon"
+            self.maxAutoHops = 3
+            createNewRoom(title: "新任务")
+        }
+
+        if rooms.isEmpty {
+            createNewRoom(title: "新任务")
+        }
+    }
+
+    private func makePersistedSnapshot() -> PersistedAppState {
+        PersistedAppState(
+            agents: agents,
+            activeOrchestratorId: activeOrchestratorId,
+            maxAutoHops: maxAutoHops,
+            rooms: rooms,
+            selectedRoomId: selectedRoomId,
+            defaultCrewIds: defaultCrewIds,
+            permissionMode: permissionMode
+        )
+    }
+
+    func selectPermissionMode(_ mode: ExecutionPermissionMode) {
+        guard permissionMode != mode else { return }
+        permissionMode = mode
+        scheduleDebouncedPersist(delayMs: 120)
+        showToast("已切换权限档位：\(mode.shortTitle)（\(mode.badgeSubtitle)）")
+    }
+
+    /// Total tokens consumed today (for the quiet sidebar badge next to "用量统计").
+    var todayTotalTokens: Int {
+        let startOfDay = Calendar.current.startOfDay(for: Date())
+        return usageEntries
+            .filter { $0.timestamp >= startOfDay }
+            .reduce(0) { $0 + $1.usage.effectiveTotalTokens }
+    }
+
+    func recordUsageEntry(
+        roomId: UUID,
+        roomTitle: String,
+        agent: AgentConfig,
+        resolvedModelId: String?,
+        usage: TokenUsageSnapshot?,
+        durationSeconds: Double
+    ) {
+        guard let usage, usage.hasData else { return }
+        let model = (resolvedModelId?.isEmpty == false)
+            ? resolvedModelId!
+            : effectiveModelDisplay(for: agent).rawId
+        let entry = UsageLedgerEntry(
+            roomId: roomId,
+            roomTitle: roomTitle,
+            agentId: agent.id,
+            agentName: agent.name,
+            driver: agent.driver,
+            modelId: model.isEmpty ? agent.driver.shortBadge : model,
+            usage: usage,
+            durationSeconds: durationSeconds,
+            isFreePool: agent.isFreePoolAgent
+        )
+        usageEntries.append(entry)
+        // Keep up to 10,000 entries for snappy local analytics
+        if usageEntries.count > 10_000 {
+            usageEntries.removeFirst(usageEntries.count - 10_000)
+        }
+        workspace.saveUsageLedgerAsync(usageEntries)
+    }
+
+    func clearUsageLedger() {
+        usageEntries.removeAll()
+        workspace.saveUsageLedgerAsync([])
+        showToast("已清空用量统计记录")
+    }
+
+    private func clearWorkspaceDedupCache(forAgentId agentId: String) {
+        let suffix = "-\(agentId)"
+        for key in agentLastFilesSig.keys where key.hasSuffix(suffix) {
+            agentLastFilesSig.removeValue(forKey: key)
+        }
+        for key in agentLastBriefSig.keys where key.hasSuffix(suffix) {
+            agentLastBriefSig.removeValue(forKey: key)
+        }
+        for key in agentLastTodoSig.keys where key.hasSuffix(suffix) {
+            agentLastTodoSig.removeValue(forKey: key)
+        }
+    }
+
+    private func clearWorkspaceDedupCache(forRoomId roomId: UUID) {
+        let prefix = "\(roomId.uuidString)-"
+        for key in agentLastFilesSig.keys where key.hasPrefix(prefix) {
+            agentLastFilesSig.removeValue(forKey: key)
+        }
+        for key in agentLastBriefSig.keys where key.hasPrefix(prefix) {
+            agentLastBriefSig.removeValue(forKey: key)
+        }
+        for key in agentLastTodoSig.keys where key.hasPrefix(prefix) {
+            agentLastTodoSig.removeValue(forKey: key)
+        }
+    }
+
+    // MARK: - Implicit Floating Todo Board Actions
+
+    func toggleTodoItemStatus(_ itemId: UUID, in roomId: UUID) {
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
+              var list = rooms[rIdx].todos,
+              let tIdx = list.firstIndex(where: { $0.id == itemId }) else { return }
+
+        list[tIdx].status = (list[tIdx].status == .done) ? .pending : .done
+        rooms[rIdx].todos = list
+        let roomCopy = rooms[rIdx]
+        persistImmediatelyAsync()
+        Task {
+            await workspace.writeWorkspaceTodoAsync(list, in: roomCopy)
+        }
+    }
+
+    func dispatchTodoItem(_ item: TaskTodoItem, in roomId: UUID) {
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+        if var list = rooms[rIdx].todos, let tIdx = list.firstIndex(where: { $0.id == item.id }) {
+            list[tIdx].status = .inProgress
+            rooms[rIdx].todos = list
+            let roomCopy = rooms[rIdx]
+            persistImmediatelyAsync()
+            Task {
+                await workspace.writeWorkspaceTodoAsync(list, in: roomCopy)
+            }
+        }
+
+        let targetHandle: String
+        if let assigned = item.assigneeHandle, !assigned.isEmpty, findAgent(byHandle: assigned) != nil {
+            targetHandle = assigned
+        } else if let orch = activeOrchestrator {
+            targetHandle = orch.handle
+        } else {
+            return
+        }
+
+        sendUserMessage("@\(targetHandle) 请执行当前任务进度板中的这一步：\(item.title)（完成后请在末尾用 [[TODO]] 更新进度）")
+    }
+
+    func dismissRoomTodos(in roomId: UUID) {
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+        rooms[rIdx].todos = nil
+        persistImmediatelyAsync()
+    }
+
+    func refreshGalaxyIndexInBackground() {
+        let roomsCopy = rooms
+        Task {
+            let snap = await GalaxyRAGEngine.shared.rebuildIndexAsync(rooms: roomsCopy)
+            await MainActor.run {
+                self.galaxySnapshot = snap
+            }
+        }
+    }
+
+    // MARK: - Live Model Catalog Discovery & 1-Click Model Switching
+
+    func refreshModelCatalogsInBackground(forceRefresh: Bool = false) {
+        let drivers: [DriverType] = [.codexCLI, .opencodeCLI, .agyCLI, .openAIAPI]
+        for driver in drivers {
+            let overridePath = agents.first(where: { $0.driver == driver && !$0.binaryPath.isEmpty })?.binaryPath ?? ""
+            refreshModelCatalog(for: driver, binaryOverride: overridePath, forceRefresh: forceRefresh)
+        }
+    }
+
+    func refreshModelCatalog(for driver: DriverType, binaryOverride: String = "", forceRefresh: Bool = false) {
+        var current = modelCatalogs[driver] ?? ModelCatalogService.shared.cachedCatalog(for: driver)
+        current.isLoading = true
+        modelCatalogs[driver] = current
+
+        Task {
+            let fetched = await ModelCatalogService.shared.fetchCatalog(
+                for: driver,
+                binaryOverride: binaryOverride,
+                forceRefresh: forceRefresh
+            )
+            await MainActor.run {
+                self.modelCatalogs[driver] = fetched
+                if driver == .opencodeCLI {
+                    self.syncDynamicOpenCodeFreeAgents(from: fetched)
+                }
+            }
+        }
+    }
+
+    /// Dynamically aligns built-in free members with live `opencode models` output (zero backend server needed!).
+    private func syncDynamicOpenCodeFreeAgents(from catalog: DriverModelCatalog) {
+        let liveFreeOptions = catalog.options.filter { $0.id.lowercased().hasPrefix("opencode/") }
+        guard !liveFreeOptions.isEmpty else { return }
+
+        let liveIds = Set(liveFreeOptions.map(\.id))
+        var changed = false
+
+        // 1. Auto-enable live built-in free models; disable retired ones that OpenCode removed
+        for idx in agents.indices where agents[idx].isFreeBuiltin == true {
+            let shouldBeEnabled = liveIds.contains(agents[idx].modelId)
+            if agents[idx].isEnabled != shouldBeEnabled {
+                agents[idx].isEnabled = shouldBeEnabled
+                changed = true
+            }
+        }
+
+        // 2. Auto-add any newly launched OpenCode free models
+        let accents: [AgentAccent] = [.indigo, .cyan, .emerald, .amber, .purple, .rose]
+        for (offset, opt) in liveFreeOptions.enumerated() {
+            if agents.contains(where: { $0.driver == .opencodeCLI && $0.modelId == opt.id }) {
+                continue
+            }
+            let slug = opt.id.split(separator: "/", maxSplits: 1).last.map(String.init) ?? opt.id
+            let cleanSlug = slug
+                .replacingOccurrences(of: "-free", with: "", options: .caseInsensitive)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-_ "))
+            let prettyName = cleanSlug
+                .split(separator: "-")
+                .map { token -> String in
+                    let s = String(token)
+                    return s.count <= 3 ? s.uppercased() : s.prefix(1).uppercased() + s.dropFirst()
+                }
+                .joined(separator: " ") + " Free"
+            let rawHandle = cleanSlug
+                .lowercased()
+                .replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
+            var handle = rawHandle.isEmpty ? "free\(offset + 1)" : String(rawHandle.prefix(14))
+            if agents.contains(where: { $0.handle.lowercased() == handle }) {
+                handle += "free"
+            }
+
+            let newAgent = AgentConfig(
+                id: "free-\(slug.lowercased())",
+                name: prettyName,
+                handle: handle,
+                roleSummary: "OpenCode 实时同步免费模型 · 零费用",
+                driver: .opencodeCLI,
+                binaryPath: "",
+                modelId: opt.id,
+                reasoningEffort: nil,
+                apiBaseURL: "",
+                apiKey: "",
+                customCommandTemplate: "",
+                accent: accents[offset % accents.count],
+                canBeOrchestrator: false,
+                isEnabled: true,
+                isFreeBuiltin: true
+            )
+            agents.append(newAgent)
+            changed = true
+        }
+
+        if changed {
+            persistImmediatelyAsync()
+        }
+    }
+
+    func modelOptions(for driver: DriverType) -> [ModelOption] {
+        if let cat = modelCatalogs[driver], !cat.options.isEmpty {
+            return cat.options
+        }
+        return ModelCatalogService.shared.cachedCatalog(for: driver).options
+    }
+
+    /// Agent-scoped safe model options (strictly isolates OpenCode/API members to their own vendor/provider).
+    func modelOptions(for agent: AgentConfig, allowAllIfUnscoped: Bool = false) -> [ModelOption] {
+        let all = modelOptions(for: agent.driver)
+        return ModelCatalogService.shared.filteredModelOptions(
+            for: agent,
+            from: all,
+            allowAllIfUnscoped: allowAllIfUnscoped
+        )
+    }
+
+    func defaultModelId(for driver: DriverType) -> String? {
+        if let def = modelCatalogs[driver]?.defaultModelId, !def.isEmpty {
+            return def
+        }
+        return ModelCatalogService.shared.cachedCatalog(for: driver).defaultModelId
+            ?? (driver == .codexCLI ? ModelCatalogService.shared.readCodexDefaultModelFromConfig() : nil)
+    }
+
+    func defaultModelId(for agent: AgentConfig) -> String? {
+        if agent.driver == .opencodeCLI {
+            let scoped = modelOptions(for: agent)
+            if let def = defaultModelId(for: .opencodeCLI), scoped.contains(where: { $0.id == def }) {
+                return def
+            }
+            return scoped.first?.id
+        }
+        return defaultModelId(for: agent.driver)
+    }
+
+    /// Human-readable active model info for an agent (distinguishing explicit selection vs inherited CLI default).
+    func effectiveModelDisplay(for agent: AgentConfig) -> (shortLabel: String, rawId: String, isDefault: Bool) {
+        let explicit = agent.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            let friendly = friendlyModelLabel(for: explicit, driver: agent.driver)
+            return (friendly, explicit, false)
+        }
+        if let def = defaultModelId(for: agent), !def.isEmpty {
+            let friendly = friendlyModelLabel(for: def, driver: agent.driver)
+            return ("\(friendly) (默认)", def, true)
+        }
+        return ("CLI 默认", "", true)
+    }
+
+    func friendlyModelLabel(for rawId: String, driver: DriverType? = nil) -> String {
+        let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "CLI 默认" }
+        if let driver, let match = modelOptions(for: driver).first(where: { $0.id == trimmed }) {
+            return match.displayName
+        }
+        return ModelCatalogService.shared.friendlyLabel(for: trimmed, driver: driver)
+    }
+
+    /// Switches an agent's active model on the fly and clears stale CLI sessions so the next message runs on the new model.
+    func switchAgentModel(agentId: String, to newModelId: String) {
+        guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
+        let cleaned = newModelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard agents[idx].modelId != cleaned else { return }
+
+        agents[idx].modelId = cleaned
+        for rIdx in rooms.indices {
+            rooms[rIdx].agentSessions.removeValue(forKey: agentId)
+        }
+        clearWorkspaceDedupCache(forAgentId: agentId)
+
+        let updatedAgent = agents[idx]
+        let display = effectiveModelDisplay(for: updatedAgent)
+        persistImmediatelyAsync()
+        showToast("已将 \(updatedAgent.name) 切至 \(display.shortLabel)，下一轮生效")
+    }
+
+    func supportedReasoningEfforts(for driver: DriverType, modelId: String) -> [String] {
+        if driver == .codexCLI, let cat = modelCatalogs[.codexCLI] {
+            let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = trimmed.isEmpty ? (cat.defaultModelId ?? "") : trimmed
+            if let opt = cat.options.first(where: { $0.id == target }),
+               let levels = opt.supportedEfforts, !levels.isEmpty {
+                return levels
+            }
+        }
+        return ModelCatalogService.shared.supportedReasoningEfforts(for: driver, modelId: modelId)
+    }
+
+    func effectiveReasoningEffortDisplay(for agent: AgentConfig) -> (shortLabel: String, rawLevel: String, isDefault: Bool) {
+        let explicit = (agent.reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty {
+            return (ModelCatalogService.effortShortBadge(explicit), explicit, false)
+        }
+        let detected = ModelCatalogService.shared.effectiveReasoningEffort(for: agent)
+        if !detected.level.isEmpty {
+            return ("\(ModelCatalogService.effortShortBadge(detected.level)) (默认)", detected.level, true)
+        }
+        return ("默认深度", "", true)
+    }
+
+    func switchAgentReasoningEffort(agentId: String, to newEffort: String) {
+        guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
+        let cleaned = newEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        let current = (agents[idx].reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard current != cleaned else { return }
+
+        agents[idx].reasoningEffort = cleaned.isEmpty ? nil : cleaned
+        for rIdx in rooms.indices {
+            rooms[rIdx].agentSessions.removeValue(forKey: agentId)
+        }
+        clearWorkspaceDedupCache(forAgentId: agentId)
+
+        let updatedAgent = agents[idx]
+        let display = effectiveReasoningEffortDisplay(for: updatedAgent)
+        persistImmediatelyAsync()
+        showToast("已将 \(updatedAgent.name) 思考深度切至 \(display.shortLabel)，下一轮生效")
+    }
+
+    /// Non-blocking persistence (serialized on WorkspaceManager's background I/O queue).
+    func persist() {
+        scheduleDebouncedPersist(delayMs: 60)
+    }
+
+    /// Debounced background persistence for rapid UI interactions (room/orchestrator switching).
+    func scheduleDebouncedPersist(delayMs: UInt64 = 180) {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.workspace.saveStateAsync(self.makePersistedSnapshot())
+        }
+    }
+
+    private func persistImmediatelyAsync() {
+        persistDebounceTask?.cancel()
+        workspace.saveStateAsync(makePersistedSnapshot())
+    }
+
+    /// Refreshes `canUndoCurrentRoom` off MainActor so SwiftUI renders never block on `git`.
+    func refreshCanUndoForCurrentRoom() {
+        undoCheckTask?.cancel()
+        guard let room = currentRoom else {
+            canUndoCurrentRoom = false
+            return
+        }
+        let targetRoomId = room.id
+        undoCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let canUndo = await self.workspace.canUndoLastRoundAsync(in: room)
+            guard !Task.isCancelled, self.selectedRoomId == targetRoomId else { return }
+            if self.canUndoCurrentRoom != canUndo {
+                self.canUndoCurrentRoom = canUndo
+            }
+        }
+    }
+
+    // MARK: - Room Management (<5ms Instant Switch & Creation)
+
+    @discardableResult
+    func createNewRoom(title: String = "新任务", seedWelcome: Bool = false, customMemberIds: [String]? = nil) -> TaskRoom {
+        // Pure in-memory room creation (<1ms); uses custom picked crew if provided, otherwise default crew (zero friction).
+        let folderName = workspace.generateRoomFolderName()
+        let baseIds = customMemberIds ?? defaultCrewIds
+        let initialIds = baseIds.filter { id in agents.contains(where: { $0.id == id && $0.isEnabled }) }
+        let memberIds = initialIds.isEmpty ? agents.filter(\.isEnabled).map(\.id) : initialIds
+        let room = TaskRoom(title: title, folderName: folderName, memberIds: memberIds)
+        rooms.insert(room, at: 0)
+        selectedRoomId = room.id
+        canUndoCurrentRoom = false
+
+        let roomRoster = members(in: room)
+        workspace.initializeRoomFolderInBackground(folderName: folderName, agents: roomRoster)
+        scheduleDebouncedPersist(delayMs: 120)
+        return room
+    }
+
+    func selectRoom(_ roomId: UUID) {
+        guard selectedRoomId != roomId else { return }
+        selectedRoomId = roomId
+        scheduleDebouncedPersist(delayMs: 200)
+    }
+
+    func deleteRoom(_ room: TaskRoom) {
+        watchdog.stop(roomId: room.id)
+        cancelAllRuns(in: room.id)
+        rooms.removeAll(where: { $0.id == room.id })
+        if selectedRoomId == room.id {
+            selectedRoomId = rooms.first?.id
+        }
+        if rooms.isEmpty {
+            createNewRoom(title: "新任务")
+        }
+        persistImmediatelyAsync()
+    }
+
+    func selectOrchestrator(_ agentId: String) {
+        guard activeOrchestratorId != agentId else { return }
+        activeOrchestratorId = agentId
+        scheduleDebouncedPersist(delayMs: 200)
+    }
+
+    func openCurrentRoomFolder() {
+        guard let room = currentRoom else { return }
+        let agentsSnapshot = agents
+        Task {
+            let dir = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
+            _ = NSWorkspace.shared.open(dir)
+        }
+    }
+
+    func openSharedSkillsFolder() {
+        NSWorkspace.shared.open(workspace.sharedSkillsURL)
+    }
+
+    func openWorkspaceRootFolder() {
+        NSWorkspace.shared.open(workspace.rootURL)
+    }
+
+    /// One-click context compression: asks the active orchestrator to distill key consensus into `notes/BRIEF.md`,
+    /// resets stale CLI sessions so future turns run in a crisp, low-token context window.
+    func compressCurrentRoomContext() {
+        guard !isCompressingContext,
+              let room = currentRoom,
+              let orchestrator = activeOrchestrator else { return }
+
+        let roomId = room.id
+        let startIdx = min(room.compressedUpToCount ?? 0, room.messages.count)
+        let activeMsgs = room.messages[startIdx...].filter { $0.senderType != .system && !$0.isStreaming }
+        guard !activeMsgs.isEmpty else {
+            showToast("当前对话还没有可压缩的内容")
+            return
+        }
+
+        isCompressingContext = true
+        let transcript = activeMsgs.map { msg in
+            "[\(msg.senderName)]: \(String(msg.content.prefix(1200)))"
+        }.joined(separator: "\n\n")
+
+        let agentsSnapshot = agents
+        let activeCount = activeMsgs.count
+        let oldMessageTotal = room.messages.count
+
+        Task {
+            let roomDir = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
+            let prevBrief = await workspace.readWorkspaceBriefAsync(in: room) ?? ""
+            let files = await workspace.listVisibleFilesAsync(in: room)
+
+            let prompt = """
+            请将以下群聊对话压缩为一份极简、高信息密度的共享任务共识摘要（Markdown 格式），以便所有 AI 同事在重置长上下文后无缝接力。
+
+            要求：
+            1. 严格分 4 小节：**任务目标**、**已定结论**、**关键文件**、**待办与未决事项**；
+            2. 去除寒暄与已废弃的试错过程，总字数控制在 600 字以内；
+            3. 只输出 Markdown 摘要正文，不要额外解释。
+
+            \(prevBrief.isEmpty ? "" : "【此前已有摘要】\n\(prevBrief)\n\n")【当前工作区文件】
+            \(files.isEmpty ? "（暂无）" : files.joined(separator: ", "))
+
+            【待压缩对话记录】
+            \(String(transcript.suffix(12000)))
+            """
+
+            let handle = ActiveRunHandle(agentId: orchestrator.id, roomId: roomId)
+            runtimeStates[orchestrator.id] = .thinking(startedAt: Date(), latestActivity: "正在压缩对话上下文...")
+
+            let res = await runner.run(
+                agent: orchestrator,
+                prompt: prompt,
+                workingDirectory: roomDir,
+                sessionId: nil,
+                readOnly: true,
+                handle: handle,
+                onStreamDelta: { _ in },
+                onActivity: { _ in }
+            )
+
+            runtimeStates[orchestrator.id] = .idle
+
+            guard res.errorKind == .none, !res.finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                isCompressingContext = false
+                showToast("压缩失败：\(res.errorMessage ?? "请稍后重试")")
+                return
+            }
+
+            let briefCard = await workspace.saveWorkspaceBriefAsync(res.finalText, in: room)
+            _ = await workspace.createSilentSnapshotAsync(in: room, label: "compress-context")
+
+            if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
+                rooms[idx].agentSessions.removeAll()
+                clearWorkspaceDedupCache(forRoomId: roomId)
+                let notice = ChatMessage(
+                    senderType: .system,
+                    agentId: nil,
+                    senderName: "上下文已精简",
+                    content: "已由 \(orchestrator.name) 将前 \(activeCount) 条对话压缩为共识摘要，并重置各成员长上下文，后续将在轻量干净上下文继续。",
+                    fileCards: briefCard.map { [$0] } ?? []
+                )
+                rooms[idx].messages.append(notice)
+                rooms[idx].compressedUpToCount = max(oldMessageTotal, rooms[idx].messages.count)
+                rooms[idx].updatedAt = Date()
+                persistImmediatelyAsync()
+            }
+
+            isCompressingContext = false
+            refreshCanUndoForCurrentRoom()
+            showToast("上下文已压缩并重置会话")
+        }
+    }
+
+    func openFileCard(_ card: FileCardItem) {
+        guard let room = currentRoom else { return }
+        let fileURL = workspace.roomDirectory(for: room).appendingPathComponent(card.relativePath)
+        NSWorkspace.shared.open(fileURL)
+    }
+
+    func saveGlobalMemoryAndSync(_ text: String) {
+        let room = currentRoom
+        let agentsSnapshot = agents
+        Task {
+            await workspace.saveGlobalMemoryAsync(text)
+            if let room {
+                let dir = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
+                await workspace.syncRoomInfrastructureAsync(at: dir, agents: agentsSnapshot)
+            }
+            await MainActor.run {
+                self.showToast("全局记忆已保存并同步全员")
+            }
+        }
+    }
+
+    // MARK: - Agent Roster Management (Hot-Plug New AI)
+
+    func saveAgent(_ config: AgentConfig) {
+        let isNewAgent = !agents.contains(where: { $0.id == config.id })
+        if let idx = agents.firstIndex(where: { $0.id == config.id }) {
+            let prev = agents[idx]
+            agents[idx] = config
+            if prev.modelId != config.modelId || prev.driver != config.driver || prev.reasoningEffort != config.reasoningEffort {
+                for rIdx in rooms.indices {
+                    rooms[rIdx].agentSessions.removeValue(forKey: config.id)
+                }
+            }
+        } else {
+            agents.append(config)
+            if config.isEnabled && !defaultCrewIds.contains(config.id) {
+                defaultCrewIds.append(config.id)
+            }
+        }
+        if isNewAgent && config.isEnabled, let rIdx = currentRoomIndex {
+            var currentIds = members(in: rooms[rIdx]).map(\.id)
+            if !currentIds.contains(config.id) {
+                currentIds.append(config.id)
+                rooms[rIdx].memberIds = currentIds
+            }
+        }
+        if let room = currentRoom {
+            syncCurrentRoomRosterAsync(room: room)
+        }
+        persistImmediatelyAsync()
+        showToast("已保存成员：\(config.name)")
+    }
+
+    func deleteAgent(_ agentId: String) {
+        guard agents.count > 1 else {
+            showToast("至少保留一位 AI 同事")
+            return
+        }
+        agents.removeAll(where: { $0.id == agentId })
+        if activeOrchestratorId == agentId {
+            activeOrchestratorId = orchestratorCandidates.first?.id ?? agents.first?.id ?? ""
+        }
+        persistImmediatelyAsync()
+    }
+
+    // MARK: - File Drag & Drop + Async Undo Snapshot
+
+    func attachFiles(_ urls: [URL]) {
+        guard let room = currentRoom, !urls.isEmpty else { return }
+        let roomId = room.id
+        let agentsSnapshot = agents
+
+        Task {
+            _ = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
+            var cards: [FileCardItem] = []
+            for url in urls {
+                if let card = await workspace.copyAttachmentAsync(url, into: room) {
+                    cards.append(card)
+                }
+            }
+            guard !cards.isEmpty else { return }
+
+            await MainActor.run {
+                guard let idx = self.rooms.firstIndex(where: { $0.id == roomId }) else { return }
+                let names = cards.map(\.fileName).joined(separator: "、")
+                let msg = ChatMessage(
+                    senderType: .system,
+                    agentId: nil,
+                    senderName: "共享文件",
+                    content: "已放入当前任务共享区：\(names)",
+                    fileCards: cards
+                )
+                self.rooms[idx].messages.append(msg)
+                self.rooms[idx].updatedAt = Date()
+                self.persistImmediatelyAsync()
+            }
+
+            _ = await workspace.createSilentSnapshotAsync(in: room, label: "attach files")
+            await MainActor.run {
+                self.refreshCanUndoForCurrentRoom()
+            }
+        }
+    }
+
+    func undoLastRoundInCurrentRoom() {
+        guard let room = currentRoom else { return }
+        let roomId = room.id
+
+        Task {
+            let undone = await workspace.undoLastRoundAsync(in: room)
+            await MainActor.run {
+                if undone {
+                    if let idx = self.rooms.firstIndex(where: { $0.id == roomId }) {
+                        self.rooms[idx].messages.append(ChatMessage(
+                            senderType: .system,
+                            agentId: nil,
+                            senderName: "版本保护",
+                            content: "已将当前任务目录的文件撤回至上一轮改动前的状态。"
+                        ))
+                        self.persistImmediatelyAsync()
+                    }
+                    self.showToast("已撤回上一轮文件改动")
+                } else {
+                    self.showToast("当前没有可撤回的上一版文件改动")
+                }
+                self.refreshCanUndoForCurrentRoom()
+            }
+        }
+    }
+
+    // MARK: - Sending Messages, Explicit Review Detection & @Mention / Auto-Relay Routing
+
+    func sendUserMessage(_ rawText: String) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = currentRoomIndex else { return }
+
+        // Auto-title fresh rooms from first user message
+        if rooms[idx].title == "新任务" || rooms[idx].title == "欢迎工作台" {
+            let cleanTitle = trimmed
+                .replacingOccurrences(of: #"@\S+"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty {
+                rooms[idx].title = String(cleanTitle.prefix(16))
+            }
+        }
+
+        let userMsg = ChatMessage(
+            senderType: .user,
+            agentId: nil,
+            senderName: "我",
+            content: trimmed
+        )
+        rooms[idx].messages.append(userMsg)
+        rooms[idx].updatedAt = Date()
+        persistImmediatelyAsync()
+
+        let roomId = rooms[idx].id
+
+        // 1. Implicit Watchdog setup from natural chat (e.g. "@neon 做项目；@gpt 每隔1小时检查死循环")
+        if let proposal = WatchdogService.detectWatchdogProposal(
+            in: trimmed,
+            agents: agents,
+            activeOrchestratorId: activeOrchestratorId
+        ) {
+            pendingWatchdogProposal = proposal
+            if let target = agents.first(where: { $0.id == proposal.targetAgentId }) {
+                stopRelayRequested = false
+                currentHopCount = 0
+                Task {
+                    await executeTurn(
+                        roomId: roomId,
+                        agent: target,
+                        instruction: trimmed,
+                        isRelay: false,
+                        forceNewSession: false,
+                        reviewState: nil
+                    )
+                }
+                return
+            }
+        }
+
+        // 2. Parse explicit @mentions
+        let mentionedAgents = parseMentionedAgents(in: trimmed)
+
+        // 3. Detect explicit review/audit prompt (e.g. "@gpt 审查 @neon" / "@gpt 帮我检查")
+        //    Routes to the reviewing supervisor and activates the implicit Dynamic Island review pill!
+        if let explicitReview = WatchdogService.detectExplicitReview(
+            in: trimmed,
+            mentionedAgents: mentionedAgents,
+            allAgents: agents,
+            recentMessages: rooms[idx].messages
+        ) {
+            let reviewState = ActiveReviewState(
+                roomId: roomId,
+                kind: .explicitReview,
+                supervisorAgentId: explicitReview.supervisor.id,
+                supervisorName: explicitReview.supervisor.name,
+                targetAgentId: explicitReview.target?.id,
+                targetName: explicitReview.target?.name ?? "当前任务",
+                accent: explicitReview.supervisor.accent,
+                stageLabel: "正在审阅改动与输出"
+            )
+            stopRelayRequested = false
+            currentHopCount = 0
+            Task {
+                await executeTurn(
+                    roomId: roomId,
+                    agent: explicitReview.supervisor,
+                    instruction: trimmed,
+                    isRelay: false,
+                    forceNewSession: false,
+                    reviewState: reviewState
+                )
+            }
+            return
+        }
+
+        // 4. Standard routing: explicit @mentions or currently selected orchestrator
+        let targets: [AgentConfig]
+        if mentionedAgents.isEmpty {
+            if let orch = activeOrchestrator {
+                targets = [orch]
+            } else {
+                showToast("请先启用至少一位 AI 成员")
+                return
+            }
+        } else {
+            targets = mentionedAgents
+            // Ensure explicitly @mentioned agents are registered in this room's visible roster
+            var currentIds = members(in: rooms[idx]).map(\.id)
+            var rosterChanged = false
+            for t in targets where !currentIds.contains(t.id) {
+                currentIds.append(t.id)
+                rosterChanged = true
+            }
+            if rosterChanged {
+                rooms[idx].memberIds = currentIds
+                persistImmediatelyAsync()
+            }
+        }
+
+        stopRelayRequested = false
+        currentHopCount = 0
+
+        Task {
+            // Run targets sequentially to prevent concurrent file write conflicts
+            for target in targets {
+                if stopRelayRequested { break }
+                await executeTurn(
+                    roomId: roomId,
+                    agent: target,
+                    instruction: trimmed,
+                    isRelay: false,
+                    forceNewSession: false,
+                    reviewState: nil
+                )
+            }
+        }
+    }
+
+    func stopCurrentRoomRuns() {
+        stopRelayRequested = true
+        isAutoRelaying = false
+        guard let room = currentRoom else { return }
+        cancelAllRuns(in: room.id)
+        showToast("已停止当前任务执行")
+    }
+
+    private func cancelAllRuns(in roomId: UUID) {
+        let prefix = roomId.uuidString
+        for (key, handle) in activeHandles where key.hasPrefix(prefix) {
+            handle.cancel(byWatchdog: false)
+            activeHandles.removeValue(forKey: key)
+        }
+        if activeReview?.roomId == roomId {
+            activeReview = nil
+        }
+        for agent in agents {
+            if case .thinking = runtimeStates[agent.id] {
+                runtimeStates[agent.id] = .idle
+            }
+        }
+    }
+
+    // MARK: - Core Agent Execution + Explicit [[NEXT: @handle | ...]] Relay
+
+    private func executeTurn(
+        roomId: UUID,
+        agent: AgentConfig,
+        instruction: String,
+        isRelay: Bool,
+        forceNewSession: Bool,
+        reviewState: ActiveReviewState?
+    ) async {
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+
+        // 1. Instant UI feedback (<1ms on MainActor) before any background filesystem/git prep
+        let msgId = UUID()
+        let initialModelId = effectiveModelDisplay(for: agent).rawId
+        let initialEffort = effectiveReasoningEffortDisplay(for: agent).rawLevel
+        let placeholder = ChatMessage(
+            id: msgId,
+            senderType: .agent,
+            agentId: agent.id,
+            senderName: agent.name,
+            content: "",
+            activities: [],
+            isStreaming: true,
+            resolvedModel: initialModelId.isEmpty ? nil : initialModelId,
+            resolvedReasoningEffort: initialEffort.isEmpty ? nil : initialEffort
+        )
+        rooms[rIdx].messages.append(placeholder)
+        runtimeStates[agent.id] = .thinking(
+            startedAt: Date(),
+            latestActivity: reviewState?.stageLabel ?? (isRelay ? "已接单处理中..." : "思考中...")
+        )
+
+        if let reviewState {
+            activeReview = reviewState
+        }
+
+        let handleKey = "\(roomId.uuidString)-\(agent.id)"
+        let handle = ActiveRunHandle(agentId: agent.id, roomId: roomId)
+        activeHandles[handleKey] = handle
+
+        let roomSnapshot = rooms[rIdx]
+        let existingSessionId = forceNewSession ? nil : roomSnapshot.agentSessions[agent.id]
+
+        // 2. Async off-MainActor workspace prep, lean context & Galaxy RAG cross-task recall
+        let roomRoster = members(in: roomSnapshot)
+        let roomDir = await workspace.ensureRoomReady(for: roomSnapshot, agents: roomRoster)
+        await workspace.syncRoomInfrastructureAsync(at: roomDir, agents: roomRoster)
+        _ = await workspace.createSilentSnapshotAsync(in: roomSnapshot, label: "before-\(agent.handle)")
+        let beforeFiles = await workspace.snapshotFileModificationDatesAsync(in: roomSnapshot)
+        let visibleFiles = Array(beforeFiles.keys).sorted()
+        let workspaceBrief = await workspace.readWorkspaceBriefAsync(in: roomSnapshot)
+        let globalMemory = existingSessionId == nil ? await workspace.readGlobalMemoryAsync() : ""
+        let recalledHistory = (agent.id == activeOrchestratorId || existingSessionId == nil)
+            ? await GalaxyRAGEngine.shared.recallContextBlockAsync(for: instruction, currentRoomId: roomId)
+            : nil
+
+        let compiledPrompt = buildLeanPrompt(
+            for: agent,
+            room: roomSnapshot,
+            instruction: instruction,
+            visibleFiles: visibleFiles,
+            workspaceBrief: workspaceBrief,
+            globalMemory: globalMemory,
+            recalledHistory: recalledHistory,
+            isOrchestrator: agent.id == activeOrchestratorId,
+            hasExistingSession: existingSessionId != nil,
+            reviewState: reviewState
+        )
+
+        let reviewId = reviewState?.id
+        let effectivePermission = permissionMode
+        let result = await runner.run(
+            agent: agent,
+            prompt: compiledPrompt,
+            workingDirectory: roomDir,
+            sessionId: existingSessionId,
+            readOnly: reviewState != nil,
+            permissionMode: effectivePermission,
+            handle: handle,
+            onStreamDelta: { [weak self] delta in
+                Task { @MainActor in
+                    self?.appendStreamText(roomId: roomId, msgId: msgId, delta: delta)
+                }
+            },
+            onActivity: { [weak self] activity in
+                Task { @MainActor in
+                    self?.appendActivity(roomId: roomId, msgId: msgId, label: activity, agentId: agent.id, reviewId: reviewId)
+                }
+            }
+        )
+
+        activeHandles.removeValue(forKey: handleKey)
+        if let reviewId, activeReview?.id == reviewId {
+            activeReview = nil
+        }
+
+        guard let updatedRoomIdx = rooms.firstIndex(where: { $0.id == roomId }),
+              rooms[updatedRoomIdx].messages.contains(where: { $0.id == msgId }) else {
+            runtimeStates[agent.id] = .idle
+            return
+        }
+
+        // Persist CLI session ID for future turns (unless Watchdog killed it)
+        if let newSid = result.sessionId, !newSid.isEmpty, !handle.killedByWatchdog {
+            rooms[updatedRoomIdx].agentSessions[agent.id] = newSid
+        }
+
+        // Detect newly created or edited files off MainActor -> show clickable Finder-like cards in chat
+        let updatedRoomSnapshot = rooms[updatedRoomIdx]
+        let changedCards = await workspace.detectChangedFilesAsync(in: updatedRoomSnapshot, comparedTo: beforeFiles)
+        if !changedCards.isEmpty {
+            _ = await workspace.createSilentSnapshotAsync(in: updatedRoomSnapshot, label: "after-\(agent.handle)")
+        }
+        refreshCanUndoForCurrentRoom()
+
+        // Re-fetch indices in case rooms mutated during await
+        guard let finalRoomIdx = rooms.firstIndex(where: { $0.id == roomId }),
+              let finalMsgIdx = rooms[finalRoomIdx].messages.firstIndex(where: { $0.id == msgId }) else {
+            runtimeStates[agent.id] = .idle
+            return
+        }
+
+        // Parse optional [[TODO]]...[[/TODO]] block + explicit relay directive [[NEXT: @handle | instruction]]
+        let (textWithoutTodo, parsedTodos) = parseTodoBlock(from: result.finalText)
+        let (cleanText, relayDirective) = parseRelayDirective(from: textWithoutTodo)
+
+        // Sync multi-step Todo progress board:
+        // 1) Explicit [[TODO]] block
+        // 2) Direct notes/TODO.md edit on disk
+        // 3) Natural-language numbered delegation plan from Orchestrator (e.g. "1. @dsfree ... 2. @mimo ... 3. @hy4 ...")
+        // 4) Auto-advance progress when an assigned teammate finishes a step without emitting [[TODO]]!
+        if let todos = parsedTodos {
+            let hasExisting = (rooms[finalRoomIdx].todos?.isEmpty == false)
+            if todos.count >= 2 || hasExisting {
+                rooms[finalRoomIdx].todos = todos
+                let roomForTodo = rooms[finalRoomIdx]
+                Task {
+                    await workspace.writeWorkspaceTodoAsync(todos, in: roomForTodo)
+                }
+            }
+        } else if changedCards.contains(where: { $0.relativePath.lowercased().hasSuffix("todo.md") }) {
+            let roomForTodo = rooms[finalRoomIdx]
+            Task { [weak self] in
+                if let diskTodos = await self?.workspace.readWorkspaceTodoAsync(in: roomForTodo),
+                   !diskTodos.isEmpty {
+                    await MainActor.run {
+                        guard let self, let idx = self.rooms.firstIndex(where: { $0.id == roomId }) else { return }
+                        if diskTodos.count >= 2 || (self.rooms[idx].todos?.isEmpty == false) {
+                            self.rooms[idx].todos = diskTodos
+                            self.persistImmediatelyAsync()
+                        }
+                    }
+                }
+            }
+        } else if result.errorKind == .none {
+            let knownHandles = Set(agents.filter(\.isEnabled).map { $0.handle.lowercased() })
+            let naturalPlan = WorkspaceManager.extractNaturalNumberedPlan(from: cleanText, knownHandles: knownHandles)
+            if agent.id == activeOrchestratorId && naturalPlan.count >= 2 {
+                // If an explicit relay immediately kicks off a specific handle, mark that handle's step inProgress
+                var syncedPlan = naturalPlan
+                if let relayHandle = relayDirective?.targetHandle.lowercased(),
+                   let matchIdx = syncedPlan.firstIndex(where: { $0.assigneeHandle?.lowercased() == relayHandle }) {
+                    for i in syncedPlan.indices {
+                        syncedPlan[i].status = (i == matchIdx) ? .inProgress : .pending
+                    }
+                }
+                rooms[finalRoomIdx].todos = syncedPlan
+                let roomForTodo = rooms[finalRoomIdx]
+                Task {
+                    await workspace.writeWorkspaceTodoAsync(syncedPlan, in: roomForTodo)
+                }
+            } else if var existingTodos = rooms[finalRoomIdx].todos, !existingTodos.isEmpty {
+                // Auto-check off the active/next step assigned to this agent when they finish cleanly!
+                let handleLower = agent.handle.lowercased()
+                var mutated = false
+                if let doneIdx = existingTodos.firstIndex(where: { $0.status == .inProgress && $0.assigneeHandle?.lowercased() == handleLower })
+                    ?? existingTodos.firstIndex(where: { $0.status == .pending && $0.assigneeHandle?.lowercased() == handleLower }) {
+                    existingTodos[doneIdx].status = .done
+                    mutated = true
+                    if let relayHandle = relayDirective?.targetHandle.lowercased(),
+                       let nextIdx = existingTodos.firstIndex(where: { $0.status == .pending && $0.assigneeHandle?.lowercased() == relayHandle }) {
+                        existingTodos[nextIdx].status = .inProgress
+                    } else if let nextPending = existingTodos.firstIndex(where: { $0.status == .pending }) {
+                        existingTodos[nextPending].status = .inProgress
+                    }
+                }
+                if mutated {
+                    rooms[finalRoomIdx].todos = existingTodos
+                    let roomForTodo = rooms[finalRoomIdx]
+                    Task {
+                        await workspace.writeWorkspaceTodoAsync(existingTodos, in: roomForTodo)
+                    }
+                }
+            }
+        }
+
+        rooms[finalRoomIdx].messages[finalMsgIdx].isStreaming = false
+        rooms[finalRoomIdx].messages[finalMsgIdx].durationSeconds = result.durationSeconds
+        rooms[finalRoomIdx].messages[finalMsgIdx].fileCards = changedCards
+        if let actualModel = result.resolvedModel, !actualModel.isEmpty {
+            rooms[finalRoomIdx].messages[finalMsgIdx].resolvedModel = actualModel
+        }
+        if let actualEffort = result.resolvedReasoningEffort, !actualEffort.isEmpty {
+            rooms[finalRoomIdx].messages[finalMsgIdx].resolvedReasoningEffort = actualEffort
+        }
+        if let usage = result.usage, usage.hasData {
+            rooms[finalRoomIdx].messages[finalMsgIdx].usage = usage
+            recordUsageEntry(
+                roomId: roomId,
+                roomTitle: rooms[finalRoomIdx].title,
+                agent: agent,
+                resolvedModelId: rooms[finalRoomIdx].messages[finalMsgIdx].resolvedModel,
+                usage: usage,
+                durationSeconds: result.durationSeconds
+            )
+        }
+
+        if result.errorKind != .none {
+            rooms[finalRoomIdx].messages[finalMsgIdx].isError = (result.errorKind != .cancelled)
+            let errNote = result.errorMessage ?? "执行中断"
+            if cleanText.isEmpty {
+                rooms[finalRoomIdx].messages[finalMsgIdx].content = errNote
+            } else {
+                rooms[finalRoomIdx].messages[finalMsgIdx].content = cleanText + "\n\n> \(errNote)"
+            }
+            if result.errorKind == .rateLimited {
+                runtimeStates[agent.id] = .rateLimited(retryAt: Date().addingTimeInterval(600), detail: errNote)
+            } else if result.errorKind == .cancelled {
+                runtimeStates[agent.id] = .idle
+            } else {
+                runtimeStates[agent.id] = .error(errNote)
+            }
+            persistImmediatelyAsync()
+            return
+        }
+
+        rooms[finalRoomIdx].messages[finalMsgIdx].content = cleanText.isEmpty ? "（已完成操作，未输出额外文本）" : cleanText
+        rooms[finalRoomIdx].messages[finalMsgIdx].relayTarget = relayDirective?.targetHandle
+        rooms[finalRoomIdx].updatedAt = Date()
+        runtimeStates[agent.id] = .idle
+        persistImmediatelyAsync()
+        refreshGalaxyIndexInBackground()
+        maybeAutoSummarizeRoomTitle(roomId: roomId, fallbackAgent: agent)
+
+        // Execute auto-relay if explicit directive present and under maxAutoHops limit
+        if let relay = relayDirective, !stopRelayRequested {
+            if currentHopCount >= maxAutoHops {
+                rooms[finalRoomIdx].messages.append(ChatMessage(
+                    senderType: .system,
+                    agentId: nil,
+                    senderName: "接力保护",
+                    content: "已达到自动接力上限（\(maxAutoHops) 跳），已暂停派发给 @\(relay.targetHandle)。如需继续，直接回复或 @\(relay.targetHandle) 即可。"
+                ))
+                isAutoRelaying = false
+                persistImmediatelyAsync()
+                return
+            }
+
+            if let nextAgent = findAgent(byHandle: relay.targetHandle), nextAgent.id != agent.id {
+                currentHopCount += 1
+                isAutoRelaying = true
+
+                // If the relay instruction asks the next colleague to review/audit, surface the implicit review pill!
+                let relayLower = relay.instruction.lowercased()
+                let isRelayReview = ["审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
+                let relayReviewState: ActiveReviewState? = isRelayReview ? ActiveReviewState(
+                    roomId: roomId,
+                    kind: .explicitReview,
+                    supervisorAgentId: nextAgent.id,
+                    supervisorName: nextAgent.name,
+                    targetAgentId: agent.id,
+                    targetName: agent.name,
+                    accent: nextAgent.accent,
+                    stageLabel: "正在审阅 \(agent.name) 的产出"
+                ) : nil
+
+                await executeTurn(
+                    roomId: roomId,
+                    agent: nextAgent,
+                    instruction: "（由 \(agent.name) 派单）\(relay.instruction)",
+                    isRelay: true,
+                    forceNewSession: false,
+                    reviewState: relayReviewState
+                )
+                isAutoRelaying = false
+            }
+        }
+    }
+
+    // MARK: - Automatic Background Room Title Summarization (Aligned with ChatGPT / agy)
+
+    private static let placeholderTitleKeywords: [String] = [
+        "待明确", "未明确", "待确认", "具体任务", "打招呼", "问候", "寒暄", "新任务", "欢迎工作台", "暂无"
+    ]
+
+    private static let pureGreetingWords: Set<String> = [
+        "你好", "您好", "哈喽", "嗨", "在吗", "在不在", "测试", "test", "hi", "hello", "hey", "ok", "好的", "嗯", "收到"
+    ]
+
+    private func isPlaceholderTitle(_ title: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.count <= 2 { return true }
+        if Self.pureGreetingWords.contains(t.lowercased()) { return true }
+        return Self.placeholderTitleKeywords.contains(where: { t.contains($0) })
+    }
+
+    private func substantiveUserMessages(in messages: [ChatMessage]) -> [String] {
+        messages.compactMap { msg -> String? in
+            guard msg.senderType == .user else { return nil }
+            let stripped = msg.content
+                .replacingOccurrences(of: #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            guard stripped.count >= 6 else { return nil }
+            if Self.pureGreetingWords.contains(stripped.lowercased()) { return nil }
+            return msg.content
+        }
+    }
+
+    private func maybeAutoSummarizeRoomTitle(roomId: UUID, fallbackAgent: AgentConfig) {
+        guard let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+
+        // Allow re-summarizing if a previous greeting-only turn left a placeholder title like "待明确具体任务"
+        let titleStillNeedsSummary = rooms[idx].hasAutoTitled != true || isPlaceholderTitle(rooms[idx].title)
+        guard titleStillNeedsSummary else { return }
+
+        let meaningfulUsers = substantiveUserMessages(in: rooms[idx].messages)
+        let agentMsgs = rooms[idx].messages.filter { $0.senderType == .agent && !$0.isError && !$0.isStreaming && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Don't lock title on pure greeting ("你好" / "@dsfree"); wait until a real task prompt exists!
+        guard !meaningfulUsers.isEmpty, !agentMsgs.isEmpty else { return }
+
+        // Mark optimistically while running; if output is still a placeholder we'll unlock it below
+        rooms[idx].hasAutoTitled = true
+        let roomSnapshot = rooms[idx]
+
+        let userSnippet = meaningfulUsers.suffix(3).map { String($0.prefix(220)) }.joined(separator: "\n")
+        let replySnippet = String((agentMsgs.last?.content ?? "").prefix(360))
+
+        let titlePrompt = """
+        请根据以下对话中的核心任务，总结一个简洁精准的中文任务标题。
+        严格要求：
+        1. 长度控制在 4 到 12 个汉字（英文专有名词可保留）；
+        2. 直指核心任务主题（例如「商铺开业筹备清单」「保安劳动合同起草」），禁止输出“待明确具体任务”“打招呼”“新任务”等空泛词；
+        3. 只输出标题纯文本，不要任何引号、书名号、句号、序号或解释。
+
+        【用户核心需求】
+        \(userSnippet)
+
+        【AI 回复】
+        \(replySnippet)
+        """
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let roomDir = self.workspace.roomDirectory(for: roomSnapshot)
+
+            // Prefer zero-cost local opencode free model when available so we never burn Neon/GPT quota
+            let summarizer: AgentConfig
+            if EnvironmentResolver.shared.resolveBinary(for: .opencodeCLI, overridePath: "") != nil {
+                summarizer = AgentConfig(
+                    id: "_auto_titler",
+                    name: "AutoTitler",
+                    handle: "titler",
+                    roleSummary: "",
+                    driver: .opencodeCLI,
+                    binaryPath: "",
+                    modelId: "opencode/deepseek-v4.1-flash-free",
+                    reasoningEffort: "low",
+                    apiBaseURL: "",
+                    apiKey: "",
+                    customCommandTemplate: "",
+                    accent: .indigo,
+                    canBeOrchestrator: false,
+                    isEnabled: true
+                )
+            } else {
+                var light = fallbackAgent
+                light.reasoningEffort = "low"
+                summarizer = light
+            }
+
+            let handle = ActiveRunHandle(agentId: "_auto_titler", roomId: roomId)
+            let res = await self.runner.run(
+                agent: summarizer,
+                prompt: titlePrompt,
+                workingDirectory: roomDir,
+                sessionId: nil,
+                readOnly: true,
+                permissionMode: .safe,
+                handle: handle,
+                onStreamDelta: { _ in },
+                onActivity: { _ in }
+            )
+
+            guard res.errorKind == .none else {
+                await MainActor.run { [weak self] in
+                    if let self, let rIdx = self.rooms.firstIndex(where: { $0.id == roomId }) {
+                        self.rooms[rIdx].hasAutoTitled = false
+                    }
+                }
+                return
+            }
+            let cleaned = Self.sanitizeGeneratedTitle(res.finalText)
+            guard cleaned.count >= 2 else {
+                await MainActor.run { [weak self] in
+                    if let self, let rIdx = self.rooms.firstIndex(where: { $0.id == roomId }) {
+                        self.rooms[rIdx].hasAutoTitled = false
+                    }
+                }
+                return
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self, let rIdx = self.rooms.firstIndex(where: { $0.id == roomId }) else { return }
+                if self.isPlaceholderTitle(cleaned) {
+                    self.rooms[rIdx].hasAutoTitled = false
+                    return
+                }
+                self.rooms[rIdx].title = cleaned
+                self.rooms[rIdx].hasAutoTitled = true
+                var updatedLedger = false
+                for uIdx in self.usageEntries.indices where self.usageEntries[uIdx].roomId == roomId {
+                    self.usageEntries[uIdx].roomTitle = cleaned
+                    updatedLedger = true
+                }
+                if updatedLedger {
+                    self.workspace.saveUsageLedgerAsync(self.usageEntries)
+                }
+                self.persistImmediatelyAsync()
+                self.refreshGalaxyIndexInBackground()
+            }
+        }
+    }
+
+    private nonisolated static func sanitizeGeneratedTitle(_ raw: String) -> String {
+        let firstLine = raw
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+
+        var cleaned = firstLine
+        for prefix in ["标题：", "标题:", "任务标题：", "任务标题:", "# ", "## ", "- ", "• "] {
+            if cleaned.hasPrefix(prefix) {
+                cleaned = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+
+        let trimChars = CharacterSet(charactersIn: "\"'“”‘’《》「」【】*`。.!！?？:：;； ")
+        cleaned = cleaned.trimmingCharacters(in: trimChars)
+
+        if cleaned.count > 18 {
+            cleaned = String(cleaned.prefix(18))
+        }
+        return cleaned
+    }
+
+    // MARK: - Watchdog Management (100% Implicit Overnight Supervisor Loop)
+
+    func confirmWatchdogProposal(_ proposal: PendingWatchdogProposal) {
+        pendingWatchdogProposal = nil
+        guard let roomId = selectedRoomId else { return }
+        startWatchdog(
+            roomId: roomId,
+            targetAgentId: proposal.targetAgentId,
+            supervisorAgentId: proposal.supervisorAgentId,
+            intervalMinutes: proposal.intervalMinutes,
+            maxRestarts: proposal.maxRestarts,
+            goal: proposal.goal
+        )
+    }
+
+    func dismissWatchdogProposal() {
+        pendingWatchdogProposal = nil
+    }
+
+    func startWatchdog(
+        roomId: UUID,
+        targetAgentId: String,
+        supervisorAgentId: String,
+        intervalMinutes: Int,
+        maxRestarts: Int,
+        goal: String
+    ) {
+        guard let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+        let now = Date()
+        let next = now.addingTimeInterval(TimeInterval(max(1, intervalMinutes) * 60))
+        rooms[idx].watchdog = WatchdogConfig(
+            isEnabled: true,
+            targetAgentId: targetAgentId,
+            supervisorAgentId: supervisorAgentId,
+            intervalMinutes: max(1, intervalMinutes),
+            maxRestarts: max(1, maxRestarts),
+            restartsUsed: 0,
+            originalGoal: goal,
+            lastCheckAt: nil,
+            nextCheckAt: next,
+            lastVerdict: "等待首次巡检"
+        )
+
+        let targetName = agents.first(where: { $0.id == targetAgentId })?.name ?? targetAgentId
+        let supName = agents.first(where: { $0.id == supervisorAgentId })?.name ?? supervisorAgentId
+        rooms[idx].messages.append(ChatMessage(
+            senderType: .watchdog,
+            agentId: supervisorAgentId,
+            senderName: "定时监工 · \(supName)",
+            content: "已开启定时监工：每 \(intervalMinutes) 分钟巡检一次 **\(targetName)**（最多自动切断重启 \(maxRestarts) 次）。已锁定防息屏休眠，夜间挂机请保持 Mac 插电不合盖。"
+        ))
+        persistImmediatelyAsync()
+
+        watchdog.schedule(roomId: roomId, intervalMinutes: intervalMinutes) { [weak self] in
+            Task { @MainActor in
+                await self?.performWatchdogInspection(roomId: roomId)
+            }
+        }
+    }
+
+    func stopWatchdog(roomId: UUID) {
+        watchdog.stop(roomId: roomId)
+        if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
+            rooms[idx].watchdog?.isEnabled = false
+            rooms[idx].watchdog?.nextCheckAt = nil
+            persistImmediatelyAsync()
+        }
+    }
+
+    func runWatchdogCheckNow(roomId: UUID) {
+        Task {
+            await performWatchdogInspection(roomId: roomId)
+        }
+    }
+
+    private func restoreActiveWatchdogs() {
+        for room in rooms {
+            if let wd = room.watchdog, wd.isEnabled {
+                watchdog.schedule(roomId: room.id, intervalMinutes: wd.intervalMinutes) { [weak self] in
+                    Task { @MainActor in
+                        await self?.performWatchdogInspection(roomId: room.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private func performWatchdogInspection(roomId: UUID) async {
+        guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
+              let wd = rooms[idx].watchdog,
+              wd.isEnabled,
+              let target = agents.first(where: { $0.id == wd.targetAgentId }),
+              let supervisor = agents.first(where: { $0.id == wd.supervisorAgentId }) else { return }
+
+        let now = Date()
+        rooms[idx].watchdog?.lastCheckAt = now
+        rooms[idx].watchdog?.nextCheckAt = now.addingTimeInterval(TimeInterval(wd.intervalMinutes * 60))
+
+        // If target is currently rate-limited, don't falsely treat it as stuck!
+        if case .rateLimited(_, let detail) = runtimeStates[target.id] {
+            rooms[idx].messages.append(ChatMessage(
+                senderType: .watchdog,
+                agentId: supervisor.id,
+                senderName: "定时监工 · \(supervisor.name)",
+                content: "本次巡检发现 \(target.name) 处于限流/配额等待状态（非死循环），已跳过强制切断：\(detail)"
+            ))
+            persistImmediatelyAsync()
+            return
+        }
+
+        // Activate implicit Dynamic Island review pill during Watchdog inspection
+        let reviewState = ActiveReviewState(
+            roomId: roomId,
+            kind: .watchdogCheckup,
+            supervisorAgentId: supervisor.id,
+            supervisorName: supervisor.name,
+            targetAgentId: target.id,
+            targetName: target.name,
+            accent: supervisor.accent,
+            stageLabel: "正在巡检运行状态与文件改动"
+        )
+        activeReview = reviewState
+
+        let roomSnapshot = rooms[idx]
+        let handleKey = "\(roomId.uuidString)-\(target.id)"
+        let liveHandle = activeHandles[handleKey]
+        let roomDir = await workspace.ensureRoomReady(for: roomSnapshot, agents: agents)
+        let visibleFiles = await workspace.listVisibleFilesAsync(in: roomSnapshot)
+        let recentTargetMsgs = roomSnapshot.messages.filter { $0.agentId == target.id }.suffix(2).map(\.content).joined(separator: "\n---\n")
+
+        var telemetryText = ""
+        if let lh = liveHandle {
+            let snap = lh.telemetrySnapshot()
+            telemetryText = """
+            目标状态：正在运行中
+            已持续运行：\(snap.elapsedSeconds) 秒
+            距上次有输出：\(snap.idleSeconds) 秒
+            最近活动记录：
+            \(snap.activities.suffix(12).joined(separator: "\n"))
+            最近输出尾部：
+            \(String(snap.outputTail.suffix(1200)))
+            错误输出尾部：
+            \(String(snap.stderrTail.suffix(500)))
+            """
+        } else {
+            telemetryText = """
+            目标状态：当前无活跃运行进程（已结束或空闲）
+            最近一次回复摘录：
+            \(String(recentTargetMsgs.suffix(1200)))
+            """
+        }
+
+        let checkupPrompt = """
+        你是 GlassCrew 的定时监工（\(supervisor.name)），现在对同事「\(target.name)」做例行健康巡检。
+        原始任务目标：\(wd.originalGoal)
+        当前共享目录文件：\(visibleFiles.isEmpty ? "（暂无）" : visibleFiles.prefix(25).joined(separator: ", "))
+
+        实时体检数据：
+        \(telemetryText)
+
+        严格按以下格式回复：
+        - 进展正常或已完成：
+          STATUS: HEALTHY
+          SUMMARY: 一句话中文汇报当前进展
+        - 明显陷入死循环、长时间无输出卡死或反复同一报错：
+          STATUS: STUCK
+          SUMMARY: 一句话说明卡在哪里
+          CORRECTION: 给 \(target.name) 全新重跑的可执行纠偏指令
+        """
+
+        let checkHandle = ActiveRunHandle(agentId: supervisor.id, roomId: roomId)
+        runtimeStates[supervisor.id] = .thinking(startedAt: Date(), latestActivity: "正在巡检 \(target.name)...")
+
+        let reviewId = reviewState.id
+        let res = await runner.run(
+            agent: supervisor,
+            prompt: checkupPrompt,
+            workingDirectory: roomDir,
+            sessionId: nil, // One-shot clean checkup, keeps supervisor session clean
+            readOnly: true,
+            handle: checkHandle,
+            onStreamDelta: { _ in },
+            onActivity: { [weak self] activity in
+                Task { @MainActor in
+                    if self?.activeReview?.id == reviewId {
+                        self?.activeReview?.stageLabel = activity
+                    }
+                }
+            }
+        )
+        runtimeStates[supervisor.id] = .idle
+        if activeReview?.id == reviewId {
+            activeReview = nil
+        }
+
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+
+        if res.errorKind != .none {
+            rooms[rIdx].messages.append(ChatMessage(
+                senderType: .watchdog,
+                agentId: supervisor.id,
+                senderName: "定时监工 · \(supervisor.name)",
+                content: "本次巡检调用 \(supervisor.name) 失败（\(res.errorMessage ?? "未知错误")），等待下一周期重试。"
+            ))
+            persistImmediatelyAsync()
+            return
+        }
+
+        let verdict = WatchdogService.parseVerdict(res.finalText)
+        rooms[rIdx].watchdog?.lastVerdict = verdict.summary
+
+        if !verdict.isStuck {
+            rooms[rIdx].messages.append(ChatMessage(
+                senderType: .watchdog,
+                agentId: supervisor.id,
+                senderName: "定时监工 · \(supervisor.name)",
+                content: "✅ 巡检正常：\(verdict.summary)"
+            ))
+            persistImmediatelyAsync()
+            return
+        }
+
+        // STUCK detected! Check circuit breaker first
+        let used = rooms[rIdx].watchdog?.restartsUsed ?? 0
+        let maxR = rooms[rIdx].watchdog?.maxRestarts ?? 3
+
+        // Save snapshot off MainActor before cutting off
+        let preKillRoom = rooms[rIdx]
+        _ = await workspace.createSilentSnapshotAsync(in: preKillRoom, label: "watchdog-pre-kill")
+        refreshCanUndoForCurrentRoom()
+
+        // Hard-kill stuck process if still running
+        if let lh = activeHandles[handleKey] {
+            lh.cancel(byWatchdog: true)
+            activeHandles.removeValue(forKey: handleKey)
+            runtimeStates[target.id] = .idle
+        }
+
+        guard let latestIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+
+        if used >= maxR {
+            stopWatchdog(roomId: roomId)
+            rooms[latestIdx].messages.append(ChatMessage(
+                senderType: .watchdog,
+                agentId: supervisor.id,
+                senderName: "定时监工 · \(supervisor.name)",
+                content: "🛑 发现 \(target.name) 再次异常（\(verdict.summary)），已达到自动重启上限（\(maxR) 次）。已切断进程并停止挂机，等你查看。"
+            ))
+            persistImmediatelyAsync()
+            return
+        }
+
+        rooms[latestIdx].watchdog?.restartsUsed = used + 1
+        // Clear target's old poisoned session so restart starts fresh!
+        rooms[latestIdx].agentSessions.removeValue(forKey: target.id)
+
+        rooms[latestIdx].messages.append(ChatMessage(
+            senderType: .watchdog,
+            agentId: supervisor.id,
+            senderName: "定时监工 · \(supervisor.name)",
+            content: "⚠️ 检测到 \(target.name) 疑似死循环/卡滞：\(verdict.summary)\n已切断旧进程、保留文件快照，并开启干净新会话重跑（第 \(used + 1)/\(maxR) 次自动重启）。\n纠偏方向：\(verdict.correction)"
+        ))
+        persistImmediatelyAsync()
+
+        let restartPrompt = """
+        [定时监工切断重启 · 全新干净上下文]
+        上一轮执行疑似陷入死循环或停滞，已由 \(supervisor.name) 切断。请先查看当前共享目录里已有的有效文件，不要重复弯路，按以下目标与纠偏建议推进：
+
+        【原始目标】
+        \(wd.originalGoal)
+
+        【监工 \(supervisor.name) 纠偏建议】
+        \(verdict.correction)
+        """
+
+        await executeTurn(
+            roomId: roomId,
+            agent: target,
+            instruction: restartPrompt,
+            isRelay: true,
+            forceNewSession: true,
+            reviewState: nil
+        )
+    }
+
+    // MARK: - Lean Structured Context Packets (Multi-CLI Best Practice)
+
+    private func buildLeanPrompt(
+        for agent: AgentConfig,
+        room: TaskRoom,
+        instruction: String,
+        visibleFiles: [String],
+        workspaceBrief: String?,
+        globalMemory: String,
+        recalledHistory: String?,
+        isOrchestrator: Bool,
+        hasExistingSession: Bool,
+        reviewState: ActiveReviewState?
+    ) -> String {
+        let cappedFiles = visibleFiles.prefix(25)
+        let filesLine = cappedFiles.isEmpty
+            ? "（暂无文件）"
+            : cappedFiles.joined(separator: ", ") + (visibleFiles.count > 25 ? " ...共 \(visibleFiles.count) 个" : "")
+
+        let nonSystem = room.messages.filter { $0.senderType != .system && !$0.isStreaming }
+
+        // For resumed native sessions: send ONLY true incremental deltas (deduplicate unchanged files & BRIEF
+        // so we preserve each CLI's prefix cache and minimize uncached prompt tokens!)
+        let dedupKey = "\(room.id.uuidString)-\(agent.id)"
+        let filesSig = visibleFiles.joined(separator: "|")
+        let briefSig = workspaceBrief ?? ""
+        let todoSummaryText: String = {
+            guard let list = room.todos, !list.isEmpty else { return "" }
+            return WorkspaceManager.formatTodoMarkdown(list)
+        }()
+
+        if hasExistingSession {
+            let lastSelfIdx = nonSystem.lastIndex(where: { $0.agentId == agent.id })
+            let deltaSlice: ArraySlice<ChatMessage>
+            if let idx = lastSelfIdx, idx + 1 < nonSystem.count {
+                deltaSlice = nonSystem[(idx + 1)...].suffix(4)
+            } else {
+                deltaSlice = nonSystem.suffix(3)
+            }
+            let deltaSummary = deltaSlice
+                .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: 280))" }
+                .joined(separator: "\n")
+
+            var parts: [String] = []
+            if agentLastFilesSig[dedupKey] != filesSig {
+                parts.append("[工作区文件更新] \(filesLine)")
+                agentLastFilesSig[dedupKey] = filesSig
+            }
+            if let brief = workspaceBrief, !brief.isEmpty, agentLastBriefSig[dedupKey] != briefSig {
+                parts.append("[任务简报更新 notes/BRIEF.md]\n\(brief)")
+                agentLastBriefSig[dedupKey] = briefSig
+            }
+            if !todoSummaryText.isEmpty && agentLastTodoSig[dedupKey] != todoSummaryText {
+                parts.append("[当前任务进度板 notes/TODO.md]\n\(todoSummaryText)")
+                agentLastTodoSig[dedupKey] = todoSummaryText
+            }
+            if let recalled = recalledHistory, !recalled.isEmpty {
+                parts.append("[银河记忆库自动召回的相关历史线索]\n\(recalled)")
+            }
+            if !deltaSummary.isEmpty {
+                parts.append("[自你上次发言后的增量消息]\n\(deltaSummary)")
+            }
+            if let review = reviewState {
+                parts.append("[审阅模式] 你正在审查「\(review.targetName)」的工作。请重点检查正确性、边界与实测结果，给出简洁结论；如需落盘评审意见请写入 notes/\(agent.handle)-review.md。")
+            }
+            parts.append("[本轮指令]\n\(instruction)")
+            return parts.joined(separator: "\n\n")
+        }
+
+        // Fresh session: record baseline workspace signatures for subsequent cache-friendly resumes
+        agentLastFilesSig[dedupKey] = filesSig
+        agentLastBriefSig[dedupKey] = briefSig
+        agentLastTodoSig[dedupKey] = todoSummaryText
+
+        // Fresh session: structured brief + compact recent context (full AGENTS.md is also in cwd)
+        let roster = members(in: room).map { "@\($0.handle)(\($0.name))" }.joined(separator: "、")
+        let roleNote: String
+        if let review = reviewState {
+            roleNote = "你是「\(agent.name)」（@\(agent.handle)），正在审查「\(review.targetName)」的工作。直接读取工作区文件核查，先给结论再列关键问题；长评审意见写入 notes/\(agent.handle)-review.md。"
+        } else if isOrchestrator {
+            roleNote = "你是本群总控「\(agent.name)」（@\(agent.handle)）。拆解并推进任务；需同事接手时在末行写 [[NEXT: @handle | 具体任务]]；仅当任务需拆解为 ≥2 步协作时，在末尾附 [[TODO]]...[doing/todo] 步骤 | @handle...[[/TODO]] 更新进度板（简单单步问答不要输出）。"
+        } else {
+            roleNote = "你是成员「\(agent.name)」（@\(agent.handle)），专长：\(agent.roleSummary)。文件直接落盘当前目录，群聊简报结论与文件名；需转交时在末行写 [[NEXT: @handle | 具体说明]]；若推进了任务进度板中的步骤，可在末尾用 [[TODO]]...[[/TODO]] 更新状态。"
+        }
+
+        let recentSummary = nonSystem
+            .suffix(4)
+            .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: 320))" }
+            .joined(separator: "\n")
+
+        var sections: [String] = [
+            roleNote,
+            "成员：\(roster) ｜ 共享文件：\(filesLine)"
+        ]
+        if let brief = workspaceBrief {
+            sections.append("【任务简报 notes/BRIEF.md】\n\(brief)")
+        }
+        if !todoSummaryText.isEmpty {
+            sections.append("【当前任务进度板 notes/TODO.md】\n\(todoSummaryText)")
+        }
+        let trimmedMem = globalMemory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMem.isEmpty {
+            sections.append("【全局记忆】\n\(String(trimmedMem.prefix(800)))")
+        }
+        if let recalled = recalledHistory, !recalled.isEmpty {
+            sections.append("【银河记忆库召回的历史线索】\n\(recalled)")
+        }
+        if !recentSummary.isEmpty {
+            sections.append("【近期摘要】\n\(recentSummary)")
+        }
+        sections.append("【本轮任务】\n\(instruction)")
+        return sections.joined(separator: "\n\n")
+    }
+
+    private func compactSnippet(_ text: String, maxLen: Int) -> String {
+        let flattened = text
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if flattened.count <= maxLen { return flattened }
+        return String(flattened.prefix(maxLen)) + "…"
+    }
+
+    private func parseMentionedAgents(in text: String) -> [AgentConfig] {
+        var found: [AgentConfig] = []
+        let nsText = text as NSString
+        guard let regex = try? NSRegularExpression(pattern: #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#) else { return [] }
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        for m in matches {
+            let token = nsText.substring(with: m.range(at: 1)).lowercased()
+            if token == "all" || token == "全体" || token == "所有人" {
+                return currentRoomMembers
+            }
+            if let agent = findAgent(byHandle: token), !found.contains(where: { $0.id == agent.id }) {
+                found.append(agent)
+            }
+        }
+        return found
+    }
+
+    func findAgent(byHandle raw: String) -> AgentConfig? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .lowercased()
+        return agents.first(where: {
+            $0.isEnabled && (
+                $0.handle.lowercased() == clean ||
+                $0.id.lowercased() == clean ||
+                $0.name.lowercased().replacingOccurrences(of: " ", with: "") == clean
+            )
+        })
+    }
+
+    private func parseTodoBlock(from text: String) -> (String, [TaskTodoItem]?) {
+        let pattern = #"(?:```[a-zA-Z]*\s*\n)?\[\[TODO\]\](.*?)\[\[/TODO\]\](?:\s*\n```)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
+            return (text, nil)
+        }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        guard let last = matches.last else {
+            return (text, nil)
+        }
+        let inner = nsText.substring(with: last.range(at: 1))
+        let parsed = WorkspaceManager.parseTodoLines(from: inner)
+        var stripped = text
+        for m in matches.reversed() {
+            stripped = (stripped as NSString).replacingCharacters(in: m.range, with: "")
+        }
+        stripped = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stripped, parsed.isEmpty ? nil : parsed)
+    }
+
+    private func parseRelayDirective(from text: String) -> (String, RelayDirective?) {
+        let pattern = #"\[\[NEXT\s*[:：]\s*@?([A-Za-z0-9_\-\u4e00-\u9fa5]+)\s*[|｜]\s*(.+?)\]\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+            return (text, nil)
+        }
+        let nsText = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+        guard let last = matches.last else {
+            return (text, nil)
+        }
+        let handle = nsText.substring(with: last.range(at: 1))
+        let instruction = nsText.substring(with: last.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = nsText.replacingCharacters(in: last.range, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (stripped, RelayDirective(targetHandle: handle, instruction: instruction))
+    }
+
+    private func appendStreamText(roomId: UUID, msgId: UUID, delta: String) {
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
+              let mIdx = rooms[rIdx].messages.firstIndex(where: { $0.id == msgId }) else { return }
+        rooms[rIdx].messages[mIdx].content += delta
+    }
+
+    private func appendActivity(roomId: UUID, msgId: UUID, label: String, agentId: String, reviewId: UUID?) {
+        runtimeStates[agentId] = .thinking(startedAt: Date(), latestActivity: label)
+        if let reviewId, activeReview?.id == reviewId {
+            activeReview?.stageLabel = label
+        }
+        guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
+              let mIdx = rooms[rIdx].messages.firstIndex(where: { $0.id == msgId }) else { return }
+        if rooms[rIdx].messages[mIdx].activities.last?.label != label {
+            rooms[rIdx].messages[mIdx].activities.append(ToolActivity(label: label))
+        }
+    }
+
+    func showToast(_ text: String) {
+        toastMessage = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) { [weak self] in
+            if self?.toastMessage == text {
+                self?.toastMessage = nil
+            }
+        }
+    }
+}

@@ -1,0 +1,130 @@
+<p align="center">
+  <img src="assets/icon.png" width="128" height="128" alt="CrackCrew Icon" />
+</p>
+
+<h1 align="center">CrackCrew</h1>
+
+<p align="center">
+  <strong>把你电脑上的多个 AI CLI 装进一个像 iMessage 一样顺手的原生 macOS 协作群聊。</strong><br/>
+  <sub>A lightweight native macOS SwiftUI multi-model CLI group-chat workspace — orchestrate <code>agy</code>, <code>codex</code>, <code>opencode</code> & compatible APIs around one shared folder.</sub>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-15%2B%20%2F%20Tahoe%20Liquid%20Glass-000000?style=flat-square&logo=apple" alt="macOS" />
+  <img src="https://img.shields.io/badge/Swift-6%20%2F%20SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI" />
+  <img src="https://img.shields.io/badge/Zero%20Backend-100%25%20Local%20First-30D158?style=flat-square" alt="Local First" />
+  <img src="https://img.shields.io/badge/License-MIT-0A84FF?style=flat-square" alt="MIT License" />
+</p>
+
+---
+
+## 为什么做 CrackCrew？
+
+你可能同时在用 **Antigravity (`agy`)**、**Codex (`codex`)**、**OpenCode (`opencode`)** 或各种 API 模型：
+- 有的擅长联网调研与方案审美，有的擅长严谨审计与代码排错，有的便宜极速适合起草初稿；
+- 但在终端里来回切窗口、复制粘贴上下文、互相同步文件非常割裂。
+
+**CrackCrew** 是一个 **100% 本地运行、零第三方后端、原生 SwiftUI 编译** 的 macOS 轻量桌面工作台：
+它把你的多个本机 AI CLI 拉进同一个「任务群」，共用一个隔离任务文件夹、共享记忆库与 Skill 库，像跟几位各有所长的真实同事拉群干活一样——**你只管提需求，总控拆步、同事接力、产出直接落盘成可点击的文件卡片。**
+
+> **核心理念：线性星型总控（Star Orchestration）**  
+> 与其让多个 Agent 无序并行改崩同一份文件，不如由一位随时可切换的「总控」拆解步骤，各家模型围绕同一工作区按序接力、互相审阅，稳、省额度、且每一步都可追溯撤回。
+
+---
+
+## 核心特性
+
+### 1. 多模型群聊与动态热插拔
+- **原生驱动直连**：开箱支持 `agy`（Gemini Neon/Carbon/Hydrogen、Claude Opus/Sonnet）、`codex`（GPT Sol/Astra/Luna，自动开启 `--search` 实时联网）、`opencode`（DeepSeek 及各家 BYOK + 实时同步免费模型池）、自定义本机 CLI 与 OpenAI 兼容 SSE API。
+- **1 秒切型号 + 思考深度**：自动拉取本机 CLI 真实可用模型清单，群成员浮层内直接一键切换型号与思考深度（`Low / Med / High / XHigh / Max / Ultra`），自动重置旧会话立即生效；对 OpenCode / API 成员内置**同厂商隔离防呆**防止误切失效。
+- **气泡真实回显**：从 CLI 返回流抓取实际运行的模型与思考深度，悬停气泡即可核实。
+
+### 2. 共享工作区、隐式 Todo 板与安全沙盒
+- **一任务一目录 + 静默 Git 快照**：每个任务群独占 `~/CrackCrew/Tasks/<room>/`，拖入文件全员可读，AI 落盘自动生成可点击文件卡片，每轮改动前自动打本地快照支持**一键撤回**。
+- **Codex 风格右上角隐式 Todo 进度板**：单轮闲聊零占位；拆解 ≥2 步多步任务时自动浮现（同时兼容 `[[TODO]]` 协议、`notes/TODO.md` 及自然语言编号拆步），展示预分配模型、接力完成自动打勾，并支持悬停一键派发单步。
+- **三档安全沙盒**：输入框右下角自由切换 `安全（只读沙盒）` / `自动（任务目录沙盒）` / `全权（无沙盒）`。
+- **隐式夜间定时监工（Watchdog）**：支持自然语言触发（如「每隔 1 小时让 `@gpt` 检查进度」），内置防休眠锁、周期只读巡检、死循环切断重启与最大重启熔断保护。
+
+### 3. 本地银河记忆星图（Galaxy RAG，`⌘G`）
+- **零外部依赖混合检索**：单文件 `~/CrackCrew/galaxy.db` 集成 SQLite3 FTS5 BM25（Apple `NLTokenizer` 中英分词）+ 128 维语义向量（`Accelerate vDSP`）+ RRF 融合 + 2-hop HippoRAG 2 PageRank 扩散。
+- **三层语义缩放（LOD）+ Quadtree 视口裁切**：星云 → 主星 → 文档卫星，万级节点依然流畅；自动在后台召回相关历史任务线索，并支持按类型下拉筛选。
+
+### 4. 用量统计、前缀缓存优化与 52 周热力图（`⌘U`）
+- **原生 Apple `Charts` 用量看板**：直接采集三家 CLI 真实账单级 Token（常规输入 / 缓存命中 / 输出 / 深度思考），支持 `今日 24h / 近 7 天 / 全部`、**总览与单模型一键钻取**、官方参考单价估算与缓存节省金额、以及 **52 周一整年自适应点阵热力图**。
+- **面向多 AI 的前缀缓存保护**：每位 AI 在每间房间保持独立原生续聊会话 ID；`AGENTS.md` 字节级比对防重写、续聊增量去重，最大程度保住各家 Prompt Caching 命中率。
+
+### 5. 统一全局记忆与共享 Skill 库
+- 维护一份 `~/CrackCrew/MEMORY.md` 和 `~/CrackCrew/Skills/`，自动软链同步到每间房间的 `.agents/skills`、`.claude/skills`、`.opencode/skills`，一次配置全员共享。
+- 仓库内置 [`starter-skills/`](starter-skills/)（通用办公 PDF/Word/Excel/PPT 读写、商务写作、反营销交叉调研）。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    UI["CrackCrew Native macOS App<br/>SwiftUI · Liquid Glass · Charts"] --> Store["OrchestratorStore<br/>线性星型总控 · @路由 · 接力 · Todo · 监工"]
+    Store --> Runner["CLIRunner<br/>原生流式解析 · Token/缓存采集 · 三档沙盒"]
+    Store --> WS["WorkspaceManager<br/>隔离目录 · AGENTS.md 防重写 · 静默 Git 撤回"]
+    Store --> RAG["GalaxyRAGEngine<br/>SQLite FTS5 + vDSP 向量 + RRF + 2-hop PPR"]
+
+    Runner --> AGY["agy CLI<br/>Gemini / Claude"]
+    Runner --> Codex["codex CLI<br/>GPT + --search"]
+    Runner --> OC["opencode CLI<br/>DeepSeek / BYOK / 免费池"]
+    Runner --> API["OpenAI 兼容 API"]
+
+    WS --> Dir["~/CrackCrew/<br/>Tasks · MEMORY.md · Skills · usage.json · galaxy.db"]
+```
+
+---
+
+## 快速开始（Quick Start）
+
+### 环境要求
+- macOS 15+（推荐 macOS 26 Tahoe 以获得完整原生 Liquid Glass 体验，Apple Silicon / Swift 6）
+- Xcode Command Line Tools（`xcode-select --install`）
+- 至少安装并登录以下任意一个本机 CLI（**CrackCrew 不内置任何账号或 API Key，全部复用你本机已登录的官方 CLI**）：
+  - **Antigravity CLI (`agy`)**：安装并完成登录
+  - **Codex CLI (`codex`)**：安装并完成 ChatGPT / OpenAI 登录
+  - **OpenCode CLI (`opencode`)**：安装即可通过 `opencode models` 自动同步官方免费模型池；如需接入 DeepSeek 等自有 Key，运行 `opencode auth login`
+
+### 一键编译并运行
+
+```bash
+git clone https://github.com/murocbec/CrackCrew.git
+cd CrackCrew
+bash scripts/build_app.sh
+open CrackCrew.app
+```
+
+> 可选：如果想让所有模型（包括 OpenCode 免费模型）都能直接读写并生成规范中文排版的 PDF / Word / Excel / PPT，可将 [`starter-skills/`](starter-skills/) 复制到 `~/CrackCrew/Skills/` 并安装轻量隔离文档依赖：
+> ```bash
+> cp -R starter-skills/* ~/CrackCrew/Skills/
+> python3 -m venv ~/CrackCrew/.venv
+> ~/CrackCrew/.venv/bin/pip install pypdf pdfplumber python-docx openpyxl python-pptx "reportlab==4.2.5"
+> ```
+
+---
+
+## 迭代历程（Vibe Coding Journey）
+
+本项目通过密集的人机共创迭代完成，从第一行 Swift 到完整可用经历了五个主要阶段（详见 [`CHANGELOG.md`](CHANGELOG.md)）：
+1. **v0.1.0 架构定型**：放弃易冲突的并行蜂群，确立「线性星型总控 + 独立共享目录 + 零后端」路线；
+2. **v0.2.0 协议打通**：实机联调 `agy`、`codex`、`opencode` 无头 JSON 流式协议，补齐隐式夜间监工与静默 Git 撤回；
+3. **v0.3.0 苹果原生质感**：告别全局透明卡顿，采用深浅自适应实体画布 + 局部液态玻璃控件，将全部磁盘/Git I/O 迁离主线程实现 `< 1ms` 切换；
+4. **v0.4.0 本地银河 RAG 与沙盒**：纯本地 SQLite FTS5 + Accelerate 向量 + PageRank 扩散星图，加上三档安全沙盒与隐式上下文压缩；
+5. **v0.5.0 全面打磨开源**：6 轮精修薄脆饼干吉祥物图标、全 CLI 型号与思考深度动态切换、前缀缓存保护、QuotaView 风格原生 Charts 与 52 周热力图、Codex 风格隐式 Todo 进度板。
+
+---
+
+## 隐私、数据与免责声明
+
+- **100% 本地数据**：所有聊天记录、记忆文件、用量账本和星图索引仅保存在你本地的 `~/CrackCrew/` 目录，CrackCrew 没有任何自建服务器或遥测上报。
+- **关于 OpenCode 免费模型池**：CrackCrew 会通过你本机的 `opencode models` 实时同步 OpenCode 官方免费模型。免费/预览模型的可用性、限流规则与数据留存政策均以 OpenCode 官方当时条款为准；**请勿将商业机密、合同原件、账号密码或个人敏感数据发送给免费预览模型**，涉密任务请使用你的主力付费账号。
+- **第三方品牌图标声明**：应用内置的模型品牌图标来源于 MIT 开源项目 [`@lobehub/icons-static-png`](https://github.com/lobehub/lobe-icons)，相关商标与品牌标识版权归各自原厂所有，仅用于客户端内模型识别展示。
+
+---
+
+## License
+
+本项目采用 [MIT License](LICENSE) 开源。欢迎 Issue、PR 与 Fork！
