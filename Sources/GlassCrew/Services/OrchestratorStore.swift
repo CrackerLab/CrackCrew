@@ -676,6 +676,7 @@ final class OrchestratorStore: ObservableObject {
     func deleteRoom(_ room: TaskRoom) {
         watchdog.stop(roomId: room.id)
         cancelAllRuns(in: room.id)
+        clearWorkspaceDedupCache(forRoomId: room.id)
         rooms.removeAll(where: { $0.id == room.id })
         if selectedRoomId == room.id {
             selectedRoomId = rooms.first?.id
@@ -683,7 +684,19 @@ final class OrchestratorStore: ObservableObject {
         if rooms.isEmpty {
             createNewRoom(title: "新任务")
         }
+        // Immediately drop deleted room's stars & doc satellites from memory, then rebuild SQLite galaxy index
+        let deletedIdStr = room.id.uuidString
+        let remainingNodes = galaxySnapshot.nodes.filter { $0.roomId != deletedIdStr }
+        let remainingIds = Set(remainingNodes.map(\.id))
+        let remainingEdges = galaxySnapshot.edges.filter { remainingIds.contains($0.sourceId) && remainingIds.contains($0.targetId) }
+        galaxySnapshot = GalaxySnapshot(
+            nodes: remainingNodes,
+            edges: remainingEdges,
+            clusters: galaxySnapshot.clusters,
+            indexedAt: Date()
+        )
         persistImmediatelyAsync()
+        refreshGalaxyIndexInBackground()
     }
 
     func selectOrchestrator(_ agentId: String) {

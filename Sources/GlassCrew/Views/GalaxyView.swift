@@ -138,12 +138,16 @@ struct GalaxyView: View {
         .animation(.easeOut(duration: 0.18), value: searchHits.count)
         .onAppear {
             rebuildQuadtree()
-            if snapshot.nodes.isEmpty {
+            let indexedTaskCount = snapshot.nodes.filter { $0.kind == .task }.count
+            if snapshot.nodes.isEmpty || indexedTaskCount != store.rooms.count {
                 triggerReindex()
             }
         }
         .onChange(of: snapshot.indexedAt) { _, _ in
             rebuildQuadtree()
+            if let sel = selectedNode, !snapshot.nodes.contains(where: { $0.id == sel.id }) {
+                selectedNode = nil
+            }
         }
         .onChange(of: searchQuery) { _, newVal in
             runDebouncedSearch(newVal)

@@ -189,36 +189,49 @@ struct SettingsSheetView: View {
                 let freeAgents = enabledAgents.filter { $0.isFreePoolAgent }
                 let defaultFreeCount = freeAgents.filter { store.defaultCrewIds.contains($0.id) }.count
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("点击左侧「新任务」时，会自动把勾选的成员拉进新群（随时也可在顶栏增减）：")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(GlassTheme.textSecondary)
+                Text("点击左侧「新任务」时，会自动把勾选的成员拉进新群（随时也可在顶栏增减）：")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(GlassTheme.textSecondary)
 
-                    ForEach(primaryAgents) { agent in
-                        defaultCrewRow(agent)
-                    }
+                ForEach(primaryAgents) { agent in
+                    defaultCrewRow(agent)
+                }
 
-                    if !freeAgents.isEmpty {
-                        DisclosureGroup(isExpanded: $showFreeDefaultCrew) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(freeAgents) { agent in
-                                    defaultCrewRow(agent)
-                                }
-                            }
-                            .padding(.top, 4)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text("免费模型成员（\(freeAgents.count)）")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundColor(GlassTheme.textSecondary)
-                                if defaultFreeCount > 0 {
-                                    Text("已默认拉入 \(defaultFreeCount) 位")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(GlassTheme.appleBlue)
-                                }
-                            }
+                if !freeAgents.isEmpty {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showFreeDefaultCrew.toggle()
                         }
-                        .padding(.top, 2)
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(GlassTheme.textTertiary)
+                                .rotationEffect(.degrees(showFreeDefaultCrew ? 90 : 0))
+                                .frame(width: 12)
+                            Text("免费模型成员（\(freeAgents.count)）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(GlassTheme.textSecondary)
+                            if defaultFreeCount > 0 {
+                                Text("已默认拉入 \(defaultFreeCount) 位")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(GlassTheme.appleBlue)
+                            }
+                            Spacer()
+                            Text(showFreeDefaultCrew ? "收起" : "展开")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(GlassTheme.textTertiary)
+                        }
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if showFreeDefaultCrew {
+                        ForEach(freeAgents) { agent in
+                            defaultCrewRow(agent)
+                                .padding(.leading, 14)
+                        }
                     }
                 }
             }
