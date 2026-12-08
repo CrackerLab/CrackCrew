@@ -91,7 +91,7 @@ flowchart LR
 ### 一键编译并运行
 
 ```bash
-git clone https://github.com/murocbec/CrackCrew.git
+git clone https://github.com/CrackerLab/CrackCrew.git
 cd CrackCrew
 bash scripts/build_app.sh
 open CrackCrew.app
