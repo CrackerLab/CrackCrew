@@ -20,11 +20,14 @@ fi
 
 echo "==> Assembling CrackCrew.app bundle..."
 rm -rf "$APP_BUNDLE" "$ROOT/GlassCrew.app"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/ModelIcons"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/ModelIcons" "$RESOURCES_DIR/Community"
 cp "$BIN_PATH" "$MACOS_DIR/CrackCrew"
 chmod +x "$MACOS_DIR/CrackCrew"
 if [ -d "$ROOT/Resources/ModelIcons" ]; then
     cp "$ROOT/Resources/ModelIcons/"*.png "$RESOURCES_DIR/ModelIcons/"
+fi
+if [ -d "$ROOT/Resources/Community" ]; then
+    cp "$ROOT/Resources/Community/"*.png "$RESOURCES_DIR/Community/"
 fi
 
 echo "==> Generating Frosted Jelly-Glass Cracker AppIcon.icns..."

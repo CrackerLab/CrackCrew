@@ -6,6 +6,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case agents
     case memoryAndSkills
     case storage
+    case feedback
     case about
 
     var id: String { rawValue }
@@ -16,6 +17,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .agents: return "AI 成员"
         case .memoryAndSkills: return "记忆与 Skill"
         case .storage: return "存储与数据"
+        case .feedback: return "Bug 反馈"
         case .about: return "关于 CrackCrew"
         }
     }
@@ -26,6 +28,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .agents: return "person.2"
         case .memoryAndSkills: return "sparkles.rectangle.stack"
         case .storage: return "internaldrive"
+        case .feedback: return "ladybug"
         case .about: return "info.circle"
         }
     }
@@ -46,6 +49,9 @@ struct SettingsSheetView: View {
     @State private var showWatchdogSheet = false
     @State private var showFreeDefaultCrew = false
     @State private var showFreeAgentsSection = false
+    @State private var zoomedCommunityQR: String? = nil
+    @State private var copiedQQGroupNumber = false
+    @State private var copiedEnvInfo = false
 
     private var appearanceMode: AppAppearanceMode {
         AppAppearanceMode(rawValue: appearanceRaw) ?? .system
@@ -142,6 +148,8 @@ struct SettingsSheetView: View {
                         memoryAndSkillsTab
                     case .storage:
                         storageTab
+                    case .feedback:
+                        feedbackTab
                     case .about:
                         aboutTab
                     }
@@ -768,7 +776,294 @@ struct SettingsSheetView: View {
         .scrollContentBackground(.hidden)
     }
 
-    // MARK: - 5. About Tab
+    // MARK: - 5. Bug Feedback Tab
+
+    private static let qqGroupNumber = "1135123492"
+    private static let githubIssuesURL = URL(string: "https://github.com/CrackerLab/CrackCrew/issues")!
+
+    private var feedbackTab: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 16) {
+                // Header card
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("问题排查与使用反馈")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(GlassTheme.textPrimary)
+                        Text("遇到报错、卡顿或有新点子，欢迎扫码进群直接反馈，或在 GitHub 提交 Issue。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        NSWorkspace.shared.open(Self.githubIssuesURL)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("GitHub Issues")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundColor(GlassTheme.appleBlue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(GlassTheme.appleBlue.opacity(0.11))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .adaptiveChatSurface(cornerRadius: 12)
+
+                // Stylized QQ & WeChat feedback QR cards
+                HStack(spacing: 14) {
+                    feedbackQRCard(
+                        id: "qr_qq",
+                        title: "QQ 反馈群",
+                        accent: GlassTheme.appleBlue,
+                        badgeSymbol: "person.2.fill",
+                        hint: "QQ 扫码进入 CrackCrew 反馈群",
+                        copyableText: Self.qqGroupNumber,
+                        copyLabel: "群号 \(Self.qqGroupNumber)"
+                    )
+
+                    feedbackQRCard(
+                        id: "qr_wechat",
+                        title: "微信反馈群",
+                        accent: Color(red: 0.03, green: 0.68, blue: 0.35),
+                        badgeSymbol: "message.fill",
+                        hint: "微信扫码进入 CrackCrew 反馈群",
+                        copyableText: nil,
+                        copyLabel: "微信扫码进群"
+                    )
+                }
+
+                // One-click copy environment info helper
+                HStack(spacing: 10) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 12))
+                        .foregroundColor(GlassTheme.textTertiary)
+                    Text("反馈时附带版本与系统信息（v\(appVersion) · Build \(appBuild)）可帮助更快复现定位。")
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassTheme.textSecondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 6)
+                    Button {
+                        copyEnvironmentInfo()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedEnvInfo ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(copiedEnvInfo ? "已复制" : "复制环境信息")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(copiedEnvInfo ? .green : GlassTheme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(copiedEnvInfo ? Color.green.opacity(0.12) : GlassTheme.subtlePillFill(scheme))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .adaptiveChatSurface(cornerRadius: 11)
+            }
+            .frame(maxWidth: 472)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func feedbackQRCard(
+        id: String,
+        title: String,
+        accent: Color,
+        badgeSymbol: String,
+        hint: String,
+        copyableText: String?,
+        copyLabel: String
+    ) -> some View {
+        let isZoomed = Binding<Bool>(
+            get: { zoomedCommunityQR == id },
+            set: { zoomedCommunityQR = $0 ? id : nil }
+        )
+
+        VStack(spacing: 10) {
+            Button {
+                zoomedCommunityQR = id
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white)
+                        .shadow(color: accent.opacity(scheme == .dark ? 0.24 : 0.12), radius: 10, x: 0, y: 4)
+
+                    if let qrImage = loadCommunityQRImage(named: id) {
+                        Image(nsImage: qrImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .padding(6)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 46, weight: .light))
+                            .foregroundColor(accent.opacity(0.6))
+                    }
+                }
+                .frame(width: 144, height: 144)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(accent.opacity(0.22), lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("点击放大 \(title) 二维码")
+            .popover(isPresented: isZoomed, arrowEdge: .top) {
+                VStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: badgeSymbol)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(accent)
+                        Text(title)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(GlassTheme.textPrimary)
+                    }
+
+                    if let qrImage = loadCommunityQRImage(named: id) {
+                        Image(nsImage: qrImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 224, height: 224)
+                            .padding(6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(Color.white)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(accent.opacity(0.22), lineWidth: 1)
+                            )
+                    }
+
+                    Text(hint)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(GlassTheme.textSecondary)
+
+                    if let copyText = copyableText {
+                        Button {
+                            copyQQGroupNumber(copyText)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: copiedQQGroupNumber ? "checkmark.circle.fill" : "doc.on.doc")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(copiedQQGroupNumber ? "已复制群号 \(copyText)" : "复制群号 \(copyText)")
+                                    .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                            }
+                            .foregroundColor(copiedQQGroupNumber ? .green : accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill((copiedQQGroupNumber ? Color.green : accent).opacity(0.12))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(16)
+            }
+
+            VStack(spacing: 5) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(accent)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(GlassTheme.textPrimary)
+                }
+
+                if let copyText = copyableText {
+                    Button {
+                        copyQQGroupNumber(copyText)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copiedQQGroupNumber ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(copiedQQGroupNumber ? "已复制群号" : copyLabel)
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        }
+                        .foregroundColor(copiedQQGroupNumber ? .green : accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill((copiedQQGroupNumber ? Color.green : accent).opacity(0.10))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击复制 QQ 群号 \(copyText)")
+                } else {
+                    Text(copyLabel)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule()
+                                .fill(accent.opacity(0.10))
+                        )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+        .padding(.horizontal, 12)
+        .adaptiveChatSurface(cornerRadius: 14)
+    }
+
+    private func loadCommunityQRImage(named name: String) -> NSImage? {
+        if let url = Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Community"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        let devURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/Community/\(name).png")
+        return NSImage(contentsOf: devURL)
+    }
+
+    private func copyQQGroupNumber(_ number: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(number, forType: .string)
+        copiedQQGroupNumber = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            copiedQQGroupNumber = false
+        }
+    }
+
+    private func copyEnvironmentInfo() {
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let info = "CrackCrew v\(appVersion) (Build \(appBuild)) | macOS \(osVer)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(info, forType: .string)
+        copiedEnvInfo = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            copiedEnvInfo = false
+        }
+    }
+
+    // MARK: - 6. About Tab
 
     private var aboutTab: some View {
         VStack(spacing: 14) {
