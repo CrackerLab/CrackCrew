@@ -4,6 +4,7 @@ struct LiveMessageBubble: View {
     @ObservedObject var live: LiveChatMessage
     let agent: AgentConfig?
     let isOrchestrator: Bool
+    var canvasWidth: CGFloat = 900
     let onOpenFile: (FileCardItem) -> Void
     let onVisibleOutput: () -> Void
 
@@ -12,6 +13,7 @@ struct LiveMessageBubble: View {
             message: live.message,
             agent: agent,
             isOrchestrator: isOrchestrator,
+            canvasWidth: canvasWidth,
             onOpenFile: onOpenFile,
             liveState: live
         )
@@ -23,6 +25,7 @@ struct MessageBubbleView: View {
     let message: ChatMessage
     let agent: AgentConfig?
     let isOrchestrator: Bool
+    var canvasWidth: CGFloat = 900
     let onOpenFile: (FileCardItem) -> Void
     var liveState: LiveChatMessage? = nil
 
@@ -30,6 +33,14 @@ struct MessageBubbleView: View {
     @State private var showActivities = false
     @State private var userToggledThinking: Bool? = nil
     @State private var isHovered = false
+
+    private var aiBubbleMaxWidth: CGFloat {
+        min(820, max(360, (canvasWidth - 88) * 0.76))
+    }
+
+    private var userBubbleMaxWidth: CGFloat {
+        min(620, max(280, (canvasWidth - 88) * 0.62))
+    }
 
     private var accentColor: Color {
         if message.isError { return GlassTheme.appleRed }
@@ -97,7 +108,7 @@ struct MessageBubbleView: View {
 
     private var userRow: some View {
         HStack {
-            Spacer(minLength: 96)
+            Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 4) {
                 let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
                 Text(message.content)
@@ -108,6 +119,7 @@ struct MessageBubbleView: View {
                     .padding(.horizontal, 15)
                     .padding(.vertical, 10)
                     .background(shape.fill(GlassTheme.userBubbleBlue(scheme)))
+                    .frame(maxWidth: userBubbleMaxWidth, alignment: .trailing)
 
                 Text(formatTime(message.timestamp))
                     .font(.system(size: 10).monospacedDigit())
@@ -197,7 +209,7 @@ struct MessageBubbleView: View {
             }
             .padding(.horizontal, 15)
             .padding(.vertical, 11)
-            .frame(maxWidth: 680, alignment: .leading)
+            .frame(maxWidth: aiBubbleMaxWidth, alignment: .leading)
             .adaptiveChatSurface(cornerRadius: 16)
 
             Spacer(minLength: 40)
@@ -314,7 +326,7 @@ struct MessageBubbleView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
-            .frame(maxWidth: 700, alignment: .leading)
+            .frame(maxWidth: aiBubbleMaxWidth, alignment: .leading)
             .adaptiveChatSurface(cornerRadius: 18, isError: message.isError)
 
             Spacer(minLength: 44)

@@ -371,7 +371,6 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var resolvedModel: String? = nil
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
-    var thinkingText: String = ""
 }
 
 // MARK: - Watchdog Configuration & State
@@ -511,4 +510,132 @@ struct RunnerResult {
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
     var thinkingText: String = ""
+}
+
+// MARK: - Resilient Forward/Backward-Compatible Decoders (Never Fail Old Databases on Schema Evolution)
+
+extension AgentConfig {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
+        handle = try c.decodeIfPresent(String.self, forKey: .handle) ?? id
+        roleSummary = try c.decodeIfPresent(String.self, forKey: .roleSummary) ?? ""
+        driver = try c.decodeIfPresent(DriverType.self, forKey: .driver) ?? .customCLI
+        binaryPath = try c.decodeIfPresent(String.self, forKey: .binaryPath) ?? ""
+        modelId = try c.decodeIfPresent(String.self, forKey: .modelId) ?? ""
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
+        apiBaseURL = try c.decodeIfPresent(String.self, forKey: .apiBaseURL) ?? ""
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        customCommandTemplate = try c.decodeIfPresent(String.self, forKey: .customCommandTemplate) ?? ""
+        accent = try c.decodeIfPresent(AgentAccent.self, forKey: .accent) ?? .cyan
+        canBeOrchestrator = try c.decodeIfPresent(Bool.self, forKey: .canBeOrchestrator) ?? false
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        isFreeBuiltin = try c.decodeIfPresent(Bool.self, forKey: .isFreeBuiltin)
+    }
+}
+
+extension TokenUsageSnapshot {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
+        thinkingTokens = try c.decodeIfPresent(Int.self, forKey: .thinkingTokens) ?? 0
+        cacheReadTokens = try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0
+        cacheWriteTokens = try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0
+        totalTokens = try c.decodeIfPresent(Int.self, forKey: .totalTokens) ?? 0
+        costUSD = try c.decodeIfPresent(Double.self, forKey: .costUSD)
+    }
+}
+
+extension UsageLedgerEntry {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        roomId = try c.decodeIfPresent(UUID.self, forKey: .roomId) ?? UUID()
+        roomTitle = try c.decodeIfPresent(String.self, forKey: .roomTitle) ?? "未命名任务"
+        agentId = try c.decodeIfPresent(String.self, forKey: .agentId) ?? ""
+        agentName = try c.decodeIfPresent(String.self, forKey: .agentName) ?? ""
+        driver = try c.decodeIfPresent(DriverType.self, forKey: .driver) ?? .customCLI
+        modelId = try c.decodeIfPresent(String.self, forKey: .modelId) ?? ""
+        usage = try c.decodeIfPresent(TokenUsageSnapshot.self, forKey: .usage) ?? TokenUsageSnapshot()
+        durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 0
+        isFreePool = try c.decodeIfPresent(Bool.self, forKey: .isFreePool) ?? false
+        purpose = try c.decodeIfPresent(UsagePurpose.self, forKey: .purpose)
+        usageReported = try c.decodeIfPresent(Bool.self, forKey: .usageReported)
+    }
+}
+
+extension ChatMessage {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        senderType = try c.decodeIfPresent(MessageSenderType.self, forKey: .senderType) ?? .system
+        agentId = try c.decodeIfPresent(String.self, forKey: .agentId)
+        senderName = try c.decodeIfPresent(String.self, forKey: .senderName) ?? ""
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        thinkingContent = try c.decodeIfPresent(String.self, forKey: .thinkingContent)
+        activities = try c.decodeIfPresent([ToolActivity].self, forKey: .activities) ?? []
+        fileCards = try c.decodeIfPresent([FileCardItem].self, forKey: .fileCards) ?? []
+        relayTarget = try c.decodeIfPresent(String.self, forKey: .relayTarget)
+        isStreaming = try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        resolvedModel = try c.decodeIfPresent(String.self, forKey: .resolvedModel)
+        resolvedReasoningEffort = try c.decodeIfPresent(String.self, forKey: .resolvedReasoningEffort)
+        usage = try c.decodeIfPresent(TokenUsageSnapshot.self, forKey: .usage)
+    }
+}
+
+extension WatchdogConfig {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        targetAgentId = try c.decodeIfPresent(String.self, forKey: .targetAgentId) ?? ""
+        supervisorAgentId = try c.decodeIfPresent(String.self, forKey: .supervisorAgentId) ?? ""
+        intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 60
+        maxRestarts = try c.decodeIfPresent(Int.self, forKey: .maxRestarts) ?? 3
+        restartsUsed = try c.decodeIfPresent(Int.self, forKey: .restartsUsed) ?? 0
+        originalGoal = try c.decodeIfPresent(String.self, forKey: .originalGoal) ?? ""
+        lastCheckAt = try c.decodeIfPresent(Date.self, forKey: .lastCheckAt)
+        nextCheckAt = try c.decodeIfPresent(Date.self, forKey: .nextCheckAt)
+        lastVerdict = try c.decodeIfPresent(String.self, forKey: .lastVerdict)
+        localFirst = try c.decodeIfPresent(Bool.self, forKey: .localFirst)
+    }
+}
+
+extension TaskRoom {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新任务"
+        folderName = try c.decodeIfPresent(String.self, forKey: .folderName) ?? id.uuidString
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        agentSessions = try c.decodeIfPresent([String: String].self, forKey: .agentSessions) ?? [:]
+        watchdog = try c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog)
+        snapshotCount = try c.decodeIfPresent(Int.self, forKey: .snapshotCount) ?? 0
+        compressedUpToCount = try c.decodeIfPresent(Int.self, forKey: .compressedUpToCount)
+        verifiedCompressionThrough = try c.decodeIfPresent(Int.self, forKey: .verifiedCompressionThrough)
+        verifiedCompressionBrief = try c.decodeIfPresent(String.self, forKey: .verifiedCompressionBrief)
+        memberIds = try c.decodeIfPresent([String].self, forKey: .memberIds)
+        hasAutoTitled = try c.decodeIfPresent(Bool.self, forKey: .hasAutoTitled)
+        todos = try c.decodeIfPresent([TaskTodoItem].self, forKey: .todos)
+    }
+}
+
+extension PersistedAppState {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        agents = try c.decodeIfPresent([AgentConfig].self, forKey: .agents) ?? AgentConfig.defaultRoster()
+        activeOrchestratorId = try c.decodeIfPresent(String.self, forKey: .activeOrchestratorId) ?? "neon"
+        maxAutoHops = try c.decodeIfPresent(Int.self, forKey: .maxAutoHops) ?? 3
+        rooms = try c.decodeIfPresent([TaskRoom].self, forKey: .rooms) ?? []
+        selectedRoomId = try c.decodeIfPresent(UUID.self, forKey: .selectedRoomId)
+        defaultCrewIds = try c.decodeIfPresent([String].self, forKey: .defaultCrewIds)
+        permissionMode = try c.decodeIfPresent(ExecutionPermissionMode.self, forKey: .permissionMode)
+    }
 }

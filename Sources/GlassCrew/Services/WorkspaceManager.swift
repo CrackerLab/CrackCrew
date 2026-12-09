@@ -714,6 +714,10 @@ final class WorkspaceManager: @unchecked Sendable {
         (try? await gitOperation(at: roomDirectory(for: room)) { $0.hasUndo() }) ?? false
     }
 
+    func previewLastRoundUndoAsync(in room: TaskRoom) async -> [WorkspaceHistory.Change] {
+        (try? await gitOperation(at: roomDirectory(for: room)) { try $0.previewUndo() }) ?? []
+    }
+
     func undoLastRoundAsync(in room: TaskRoom) async throws -> [WorkspaceHistory.Change] {
         try await gitOperation(at: roomDirectory(for: room)) { try $0.undo() }
     }

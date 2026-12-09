@@ -100,6 +100,11 @@ struct GlassCrewApp: App {
                 }
                 .keyboardShortcut("g", modifiers: .command)
 
+                Button("任务摘要面板") {
+                    NotificationCenter.default.post(name: .glassCrewToggleOverviewInspector, object: nil)
+                }
+                .keyboardShortcut("i", modifiers: .command)
+
                 Button("压缩当前对话上下文") {
                     store.compressCurrentRoomContext()
                 }

@@ -6,6 +6,7 @@ import CryptoKit
 @MainActor
 final class OrchestratorStore: ObservableObject {
     @Published private(set) var isLoadingData = true
+    @Published private(set) var storageReadOnlyError: String? = nil
     @Published var agents: [AgentConfig] = []
     @Published var defaultCrewIds: [String] = []
     @Published var activeOrchestratorId: String = "neon"
@@ -26,6 +27,8 @@ final class OrchestratorStore: ObservableObject {
     @Published var modelCatalogs: [DriverType: DriverModelCatalog] = [:]
     @Published var usageEntries: [UsageLedgerEntry] = []
     @Published var canUndoCurrentRoom: Bool = false
+    @Published var undoPreviewChanges: [WorkspaceHistory.Change] = []
+    @Published private(set) var isUndoingInCurrentRoom: Bool = false
     @Published private var reviewsByRoom: [UUID: ActiveReviewState] = [:]
     @Published private var compressingRoomIDs: Set<UUID> = []
     var isCompressingContext: Bool { selectedRoomId.map(compressingRoomIDs.contains) ?? false }
@@ -108,10 +111,16 @@ final class OrchestratorStore: ObservableObject {
         EnvironmentResolver.shared.warmUpAsync()
         Task {
             let data = await workspace.loadStartupData()
+            let stateFailed = data.errors.contains { $0.hasPrefix("聊天记录：") } || (data.state == nil && !data.errors.isEmpty)
+            if stateFailed {
+                storageReadOnlyError = data.errors.joined(separator: "\n")
+            }
             loadOrBootstrap(data.state)
             usageEntries = data.usage
             isLoadingData = false
-            if !data.usage.isEmpty { workspace.saveUsageLedgerAsync(data.usage) }
+            if !data.usage.isEmpty && !data.errors.contains(where: { $0.hasPrefix("用量：") }) {
+                workspace.saveUsageLedgerAsync(data.usage)
+            }
             if !data.errors.isEmpty { showToast(data.errors.joined(separator: "\n")) }
             restoreActiveWatchdogs()
             refreshCanUndoForCurrentRoom()
@@ -760,17 +769,19 @@ final class OrchestratorStore: ObservableObject {
 
     /// Debounced background persistence for rapid UI interactions (room/orchestrator switching).
     func scheduleDebouncedPersist(delayMs: UInt64 = 180) {
+        guard storageReadOnlyError == nil else { return }
         persistDebounceTask?.cancel()
         persistDebounceTask = Task { @MainActor [weak self] in
             if delayMs > 0 {
                 try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.storageReadOnlyError == nil else { return }
             self.workspace.saveStateAsync(self.makePersistedSnapshot())
         }
     }
 
     private func persistImmediatelyAsync() {
+        guard storageReadOnlyError == nil else { return }
         persistDebounceTask?.cancel()
         workspace.saveStateAsync(makePersistedSnapshot())
     }
@@ -795,22 +806,45 @@ final class OrchestratorStore: ObservableObject {
         await finishSaving()
     }
 
-    /// Refreshes `canUndoCurrentRoom` off MainActor so SwiftUI renders never block on `git`.
+    /// Refreshes `canUndoCurrentRoom` & `undoPreviewChanges` off MainActor so SwiftUI renders never block on `git`.
     func refreshCanUndoForCurrentRoom() {
         undoCheckTask?.cancel()
         guard let room = currentRoom else {
             canUndoCurrentRoom = false
+            undoPreviewChanges = []
             return
         }
         let targetRoomId = room.id
         undoCheckTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let canUndo = await self.workspace.canUndoLastRoundAsync(in: room)
+            let rawChanges = await self.workspace.previewLastRoundUndoAsync(in: room)
             guard !Task.isCancelled, self.selectedRoomId == targetRoomId else { return }
+            let canUndo = !rawChanges.isEmpty
+            let visible = rawChanges.filter { change in
+                !change.path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) &&
+                    !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].contains(change.path)
+            }
             if self.canUndoCurrentRoom != canUndo {
                 self.canUndoCurrentRoom = canUndo
             }
+            let nextPreview = visible.isEmpty ? rawChanges : visible
+            if self.undoPreviewChanges != nextPreview {
+                self.undoPreviewChanges = nextPreview
+            }
         }
+    }
+
+    /// Best-effort attribution of the colleague whose last turn produced the undoable file changes.
+    var undoAttributionName: String? {
+        guard let room = currentRoom else { return nil }
+        let previewPaths = Set(undoPreviewChanges.map(\.path))
+        if !previewPaths.isEmpty,
+           let matched = room.messages.last(where: {
+               $0.senderType == .agent && $0.fileCards.contains(where: { previewPaths.contains($0.relativePath) })
+           }) {
+            return matched.senderName
+        }
+        return room.messages.last(where: { $0.senderType == .agent })?.senderName
     }
 
     // MARK: - Room Management (<5ms Instant Switch & Creation)
@@ -1110,31 +1144,96 @@ final class OrchestratorStore: ObservableObject {
         }
     }
 
-    func undoLastRoundInCurrentRoom() {
-        guard let room = currentRoom else { return }
+    func undoLastRoundInCurrentRoom(includeChatTurn: Bool = false) {
+        guard let room = currentRoom, !isUndoingInCurrentRoom else { return }
+        isUndoingInCurrentRoom = true
+        showToast(includeChatTurn ? "正在回退文件与本轮对话…" : "正在撤回上一轮文件改动…")
+
         enqueueRoomJob(room.id, canStop: false) { [self] _ in
+            defer {
+                isUndoingInCurrentRoom = false
+                refreshCanUndoForCurrentRoom()
+            }
             do {
                 let changes = try await workspace.undoLastRoundAsync(in: room)
+                let summaryText = Self.formatUndoSummary(changes)
+                let roomDir = workspace.roomDirectory(for: room)
+                let invalidatedPaths = Set(changes.map { roomDir.appendingPathComponent($0.path).path })
+
                 if let idx = rooms.firstIndex(where: { $0.id == room.id }) {
                     if changes.contains(where: { $0.path == "notes/BRIEF.md" }) {
                         rooms[idx].compressedUpToCount = nil
                         rooms[idx].verifiedCompressionThrough = nil
                         rooms[idx].verifiedCompressionBrief = nil
                         rooms[idx].agentSessions.removeAll()
-                        clearWorkspaceDedupCache(forRoomId: room.id)
                     }
-                    rooms[idx].messages.append(ChatMessage(senderType: .system, agentId: nil,
-                                                           senderName: "版本保护", content: "已撤回上一轮文件改动。"))
+                    clearWorkspaceDedupCache(forRoomId: room.id)
+
+                    var removedActor: String? = nil
+                    if includeChatTurn {
+                        let changePaths = Set(changes.map(\.path))
+                        let targetMsgIdx = rooms[idx].messages.lastIndex(where: {
+                            $0.senderType == .agent && $0.fileCards.contains(where: { changePaths.contains($0.relativePath) })
+                        }) ?? rooms[idx].messages.lastIndex(where: { $0.senderType == .agent })
+
+                        if let mIdx = targetMsgIdx {
+                            let removed = rooms[idx].messages.remove(at: mIdx)
+                            removedActor = removed.senderName
+                            if let aid = removed.agentId {
+                                rooms[idx].agentSessions.removeValue(forKey: aid)
+                                if let handle = agents.first(where: { $0.id == aid })?.handle.lowercased(),
+                                   var todos = rooms[idx].todos,
+                                   let tIdx = todos.lastIndex(where: { $0.assigneeHandle?.lowercased() == handle && $0.status == .done }) {
+                                    todos[tIdx].status = .pending
+                                    rooms[idx].todos = todos
+                                    queueTodoMirror(todos, room: rooms[idx])
+                                }
+                            }
+                        }
+                    }
+
+                    let notice: String
+                    if let actor = removedActor {
+                        notice = "已回退检查点（撤回 \(actor) 的本轮回复与文件改动）：\(summaryText)"
+                    } else {
+                        notice = "已撤回上一轮文件改动：\(summaryText)"
+                    }
+                    rooms[idx].messages.append(ChatMessage(
+                        senderType: .system,
+                        agentId: nil,
+                        senderName: "检查点回退",
+                        content: notice
+                    ))
                     rooms[idx].updatedAt = Date()
                     persistImmediatelyAsync()
-                    refreshGalaxyIndexInBackground(roomId: room.id)
+                    refreshGalaxyIndexInBackground(roomId: room.id, invalidating: invalidatedPaths, forceFileRefresh: true)
                 }
-                showToast("已撤回上一轮文件改动")
+                showToast(includeChatTurn ? "已回退文件与本轮对话（\(summaryText)）" : "已撤回文件：\(summaryText)")
             } catch {
                 showToast(error.localizedDescription)
             }
-            refreshCanUndoForCurrentRoom()
         }
+    }
+
+    private static func formatUndoSummary(_ changes: [WorkspaceHistory.Change]) -> String {
+        let visible = changes.filter {
+            !$0.path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) &&
+                !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].contains($0.path)
+        }
+        let target = visible.isEmpty ? changes : visible
+        let parts = target.prefix(4).map { change -> String in
+            let name = (change.path as NSString).lastPathComponent
+            switch change.kind {
+            case .added: return "已删除 \(name)"
+            case .modified: return "已恢复 \(name)"
+            case .deleted: return "已找回 \(name)"
+            }
+        }
+        let joined = parts.joined(separator: "、")
+        if target.count > 4 {
+            return "\(joined) 等 \(target.count) 个文件"
+        }
+        return joined.isEmpty ? "工作区文件已还原" : joined
     }
 
     // MARK: - Sending Messages, Explicit Review Detection & @Mention / Auto-Relay Routing

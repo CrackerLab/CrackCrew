@@ -7,9 +7,17 @@ struct WorkspaceHistory {
         let previous: String?
     }
 
-    struct Change {
+    struct Change: Equatable {
+        enum Kind: Equatable {
+            case added
+            case modified
+            case deleted
+        }
+
         let path: String
-        let isDeletion: Bool
+        let kind: Kind
+
+        var isDeletion: Bool { kind == .deleted }
     }
 
     enum Failure: LocalizedError {
@@ -72,6 +80,13 @@ struct WorkspaceHistory {
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) else { return false }
         try? importLegacyRoundsIfNeeded()
         return (try? reference(latest)) != nil
+    }
+
+    func previewUndo() throws -> [Change] {
+        guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) else { return [] }
+        try? importLegacyRoundsIfNeeded()
+        guard let after = try reference(latest), let before = try reference(after + "^1") else { return [] }
+        return try changedPaths(from: before, to: after)
     }
 
     @discardableResult
@@ -194,7 +209,16 @@ struct WorkspaceHistory {
         guard fields.count.isMultiple(of: 2) else { throw Failure.verification }
         return try stride(from: 0, to: fields.count, by: 2).map { position in
             guard let path = String(data: fields[position + 1], encoding: .utf8) else { throw Failure.verification }
-            return Change(path: path, isDeletion: fields[position].first == UInt8(ascii: "D"))
+            let code = fields[position].first
+            let kind: Change.Kind
+            if code == UInt8(ascii: "A") {
+                kind = .added
+            } else if code == UInt8(ascii: "D") {
+                kind = .deleted
+            } else {
+                kind = .modified
+            }
+            return Change(path: path, kind: kind)
         }
     }
 

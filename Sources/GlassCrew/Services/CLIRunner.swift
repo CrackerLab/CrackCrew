@@ -280,8 +280,10 @@ final class CLIRunner: Sendable {
                 return missingBinaryResult("未找到本机 opencode CLI，请先安装或检查路径。", start: start)
             }
             executablePath = bin
-            // Verified against opencode 1.19.6: explicitly bind instance root via --dir & stream reasoning via --thinking
-            arguments = ["run", "--format", "json", "--thinking", "--dir", canonicalWorkingDir.path]
+            // Verified against opencode 1.19.6:
+            // --pure skips per-folder `.opencode/node_modules` & `.gitignore` bootstrap (10x faster & safe in read-only sandbox)
+            // --thinking streams reasoning parts; --dir pins instance root to canonicalWorkingDir
+            arguments = ["run", "--pure", "--format", "json", "--thinking", "--dir", canonicalWorkingDir.path]
             if !trimmedModel.isEmpty {
                 arguments += ["--model", trimmedModel]
             }

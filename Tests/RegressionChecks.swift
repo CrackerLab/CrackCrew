@@ -317,6 +317,44 @@ final class StabilityTests {
                                                    permissionMode: .turbo, handle: ActiveRunHandle(agentId: deniedAgent.id, roomId: UUID()),
                                                    onStreamDelta: { _ in }, onActivity: { _ in })
         check(deniedRes.errorKind != .none)
+
+        // Verify legacy minimal JSON blobs decode cleanly across schema evolution (never keyNotFound!)
+        let legacyStateJSON = """
+        {
+          "agents": [{"id": "neon", "name": "Neon", "handle": "neon", "driver": "agy_cli"}],
+          "activeOrchestratorId": "neon",
+          "rooms": [{
+            "id": "11111111-1111-1111-1111-111111111111",
+            "title": "Legacy Room",
+            "folderName": "legacy-room",
+            "messages": [{
+              "senderType": "agent",
+              "senderName": "Neon",
+              "content": "legacy hello"
+            }]
+          }]
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(PersistedAppState.self, from: Data(legacyStateJSON.utf8))
+        checkEqual(decodedLegacy.rooms.count, 1)
+        checkEqual(decodedLegacy.rooms[0].messages.first?.content, "legacy hello")
+        checkEqual(decodedLegacy.maxAutoHops, 3)
+
+        // Verify multi-step creation prompts containing "复核" are NOT hijacked as read-only explicit reviews
+        let roster = AgentConfig.defaultRoster()
+        let ds = try require(roster.first(where: { $0.handle == "deepseek" }))
+        let neon = try require(roster.first(where: { $0.handle == "neon" }))
+        let gpt = try require(roster.first(where: { $0.handle == "gpt" }))
+        let multiStepReviewPrompt = "帮我分三步做一份方案：\n1. 让 @deepseek 起草 draft.md\n2. 由 @neon 合并 launch.md\n3. 让 @gpt 复核并直接修订 launch.md"
+        let (multiMatch, pureReview) = await MainActor.run {
+            (
+                WatchdogService.detectExplicitReview(in: multiStepReviewPrompt, mentionedAgents: [ds, neon, gpt], allAgents: roster, recentMessages: []),
+                WatchdogService.detectExplicitReview(in: "@gpt 请审查 @neon 刚才的方案", mentionedAgents: [gpt, neon], allAgents: roster, recentMessages: [])
+            )
+        }
+        check(multiMatch == nil)
+        checkEqual(pureReview?.supervisor.id, gpt.id)
+        checkEqual(pureReview?.target?.id, neon.id)
     }
 
     func testWorkspacePermissions() throws {
@@ -367,6 +405,9 @@ final class StabilityTests {
         let changes = try history.finish(round)
         checkEqual(Set(changes.map(\.path)), ["previous.txt", "new.txt"])
         check(changes.contains { $0.path == "previous.txt" && $0.isDeletion })
+        let preview = try history.previewUndo()
+        check(preview.contains { $0.path == "previous.txt" && $0.kind == .deleted })
+        check(preview.contains { $0.path == "new.txt" && $0.kind == .added })
 
         let personal = root.appendingPathComponent("personal.txt")
         try Data("draft".utf8).write(to: personal)

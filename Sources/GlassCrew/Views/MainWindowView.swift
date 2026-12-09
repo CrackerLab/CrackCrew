@@ -7,6 +7,7 @@ extension Notification.Name {
     static let glassCrewOpenAddAgentSheet = Notification.Name("glassCrewOpenAddAgentSheet")
     static let glassCrewToggleGalaxyView = Notification.Name("glassCrewToggleGalaxyView")
     static let glassCrewToggleUsageView = Notification.Name("glassCrewToggleUsageView")
+    static let glassCrewToggleOverviewInspector = Notification.Name("glassCrewToggleOverviewInspector")
 }
 
 struct MainWindowView: View {
@@ -29,10 +30,13 @@ struct MainWindowView: View {
     @State private var showFreeInvitableMembers = false
     @State private var showFreeNewTaskMembers = false
     @State private var showPermissionPopover = false
+    @State private var showUndoCheckpointPopover = false
     @State private var showGalaxyView = false
     @State private var showUsageView = false
+    @State private var showOverviewInspector = false
     @State private var isTodoCardExpanded = false
-    @State private var topChromeHeight: CGFloat = 54
+    @State private var topChromeHeight: CGFloat = 68
+    @State private var detailWidth: CGFloat = 900
     @State private var mentionSelectedIndex = 0
     @State private var mentionDismissedAtText: String?
 
@@ -121,9 +125,27 @@ struct MainWindowView: View {
                     )
                     .transition(.opacity)
                 } else {
-                    detailCanvas
-                        .background(GlassTheme.detailCanvasBackground(scheme).ignoresSafeArea())
-                        .transition(.opacity)
+                    HStack(spacing: 0) {
+                        detailCanvas
+                            .background(GlassTheme.detailCanvasBackground(scheme).ignoresSafeArea())
+
+                        if showOverviewInspector, let room = store.currentRoom {
+                            RoomOverviewInspectorView(
+                                store: store,
+                                room: room,
+                                onClose: {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                        showOverviewInspector = false
+                                    }
+                                },
+                                onJumpToRoom: { roomId in
+                                    store.selectRoom(roomId)
+                                }
+                            )
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                        }
+                    }
+                    .transition(.opacity)
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
@@ -210,6 +232,13 @@ struct MainWindowView: View {
                 showUsageView.toggle()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .glassCrewToggleOverviewInspector)) { _ in
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                showGalaxyView = false
+                showUsageView = false
+                showOverviewInspector.toggle()
+            }
+        }
         .sheet(isPresented: $showAddAgentSheet) {
             AgentEditorSheet(store: store, editing: nil)
         }
@@ -236,6 +265,11 @@ struct MainWindowView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            detailWidth = max(480, newWidth)
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 6) {
                 topFloatingHUDBar
@@ -289,16 +323,16 @@ struct MainWindowView: View {
                     }
                 } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: "square.and.pencil")
-                            .font(.system(size: 12, weight: .medium))
+                        CrackerMiniGlyph()
+                            .frame(width: 14, height: 14)
                         Text("新任务")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 12.5, weight: .semibold))
                         Spacer()
                     }
                     .foregroundColor(GlassTheme.textPrimary)
-                    .padding(.leading, 12)
+                    .padding(.leading, 11)
                     .padding(.trailing, 6)
-                    .frame(height: 32)
+                    .frame(height: 34)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -306,7 +340,7 @@ struct MainWindowView: View {
 
                 Rectangle()
                     .fill(GlassTheme.hairline(scheme))
-                    .frame(width: 0.5, height: 15)
+                    .frame(width: 0.5, height: 16)
 
                 Button {
                     customNewTaskIds = []
@@ -316,7 +350,7 @@ struct MainWindowView: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(GlassTheme.textSecondary)
-                        .frame(width: 28, height: 32)
+                        .frame(width: 28, height: 34)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -325,8 +359,8 @@ struct MainWindowView: View {
                     newTaskCrewPopover
                 }
             }
-            .frame(height: 32)
-            .liquidGlassCapsule(interactive: true)
+            .frame(height: 34)
+            .liquidGlassCard(cornerRadius: 10, interactive: true)
             .padding(.horizontal, 12)
             .padding(.top, 48)
 
@@ -465,131 +499,294 @@ struct MainWindowView: View {
         )
     }
 
-    // MARK: - Top Floating Liquid Glass HUD Bar (Left-aligned "总控" + Right iMessage Group Avatars)
+    // MARK: - Top Floating Liquid Glass HUD Bar (1:1 iMessage Center Group Cluster: Big Orchestrator + Orbiting Satellites)
 
     private var topFloatingHUDBar: some View {
         let currentOrch = store.activeOrchestrator
         let orchBusy = currentOrch.map { store.runtimeStates[$0.id]?.isBusy == true } ?? false
         let roomCrew = store.currentRoomMembers
+        let satellites = roomCrew.filter { $0.id != currentOrch?.id }
+        let busyIds = Set(roomCrew.filter { store.runtimeStates[$0.id]?.isBusy == true }.map(\.id))
 
         return GlassGroup(spacing: 10) {
-            HStack(spacing: 12) {
-                // Far-Left: Sidebar toggle
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                        sidebarVisible.toggle()
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(GlassTheme.textSecondary)
-                        .frame(width: 32, height: 32)
-                        .liquidGlassCapsule(interactive: true)
-                }
-                .buttonStyle(.plain)
-                .help(sidebarVisible ? "收起任务栏" : "展开任务栏")
-                .padding(.leading, sidebarVisible ? 0 : 74)
-
-                // Left-of-center: "总控" + Single Active Orchestrator Dropdown Pill
-                HStack(spacing: 6) {
-                    Text("总控")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(GlassTheme.textSecondary)
-
+            ZStack {
+                // Far-Left & Far-Right Utility Controls
+                HStack(alignment: .center, spacing: 12) {
+                    // Far-Left: Sidebar toggle
                     Button {
-                        showOrchestratorPicker.toggle()
-                    } label: {
-                        HStack(spacing: 6) {
-                            ModelBrandAvatarView(
-                                agent: currentOrch,
-                                fallbackName: activeOrchestratorName,
-                                size: 18,
-                                isBusy: orchBusy
-                            )
-
-                            Text(activeOrchestratorName)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(GlassTheme.textPrimary)
-                                .lineLimit(1)
-
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundColor(GlassTheme.textTertiary)
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            sidebarVisible.toggle()
                         }
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .liquidGlassCapsule(interactive: true)
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .liquidGlassCapsule(interactive: true)
                     }
                     .buttonStyle(.plain)
-                    .help(currentOrch.map { "当前总控：\($0.name) · \(store.effectiveModelDisplay(for: $0).shortLabel)（点击切换）" } ?? "点击展开列表切换当前总控")
-                    .popover(isPresented: $showOrchestratorPicker, arrowEdge: .bottom) {
-                        orchestratorDropdownList
-                    }
-                }
+                    .help(sidebarVisible ? "收起任务栏" : "展开任务栏")
 
-                Spacer(minLength: 10)
+                    Spacer(minLength: 16)
 
-                // Right-side: Crisp Anti-Aliased iMessage Cutout Avatar Stack + Quick "+" Button
-                Button {
-                    showGroupMembersPopover.toggle()
-                } label: {
-                    HStack(spacing: 7) {
-                        IMessageCutoutAvatarStack(
-                            members: roomCrew,
-                            busyIds: Set(roomCrew.filter { store.runtimeStates[$0.id]?.isBusy == true }.map(\.id))
-                        )
+                    // Far-Right: Ultra-Clean Utility Pill (Undo when available + Task Overview Inspector + Folder)
+                    HStack(spacing: 2) {
+                        if store.canUndoCurrentRoom || store.isUndoingInCurrentRoom {
+                            Button {
+                                store.refreshCanUndoForCurrentRoom()
+                                showUndoCheckpointPopover.toggle()
+                            } label: {
+                                Group {
+                                    if store.isUndoingInCurrentRoom {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.72)
+                                    } else {
+                                        Image(systemName: "arrow.uturn.backward")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(showUndoCheckpointPopover ? GlassTheme.appleBlue : GlassTheme.textSecondary)
+                                    }
+                                }
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    Circle().fill(showUndoCheckpointPopover ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
+                                )
+                                .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.isUndoingInCurrentRoom)
+                            .help("检查点回退：查看上一轮文件改动并选择回退方式")
+                            .popover(isPresented: $showUndoCheckpointPopover, arrowEdge: .bottom) {
+                                undoCheckpointPopover
+                            }
+                            .transition(.scale(scale: 0.8).combined(with: .opacity))
+                        }
 
-                        Image(systemName: "plus")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(GlassTheme.textSecondary)
-                            .frame(width: 20, height: 20)
-                            .background(Circle().fill(GlassTheme.subtlePillFill(scheme)))
-                    }
-                    .padding(.leading, 6)
-                    .padding(.trailing, 6)
-                    .frame(height: 32)
-                    .liquidGlassCapsule(interactive: true)
-                }
-                .buttonStyle(.plain)
-                .help("查看本群成员（\(roomCrew.count) 位）或邀请新成员")
-                .popover(isPresented: $showGroupMembersPopover, arrowEdge: .bottom) {
-                    groupMembersPopover
-                }
-
-                // Far-Right: Ultra-Clean Utility Pill (Only Folder, plus Undo when reversible changes exist)
-                HStack(spacing: 2) {
-                    if store.canUndoCurrentRoom {
                         Button {
-                            store.undoLastRoundInCurrentRoom()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                showOverviewInspector.toggle()
+                            }
                         } label: {
-                            Image(systemName: "arrow.uturn.backward")
+                            Image(systemName: "doc.text.magnifyingglass")
                                 .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(showOverviewInspector ? GlassTheme.appleBlue : GlassTheme.textSecondary)
+                                .frame(width: 28, height: 28)
+                                .background(
+                                    Circle().fill(showOverviewInspector ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
+                                )
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("展开或收起任务摘要面板（⌘I）")
+
+                        Button {
+                            store.openCurrentRoomFolder()
+                        } label: {
+                            Image(systemName: "folder")
+                                .font(.system(size: 12.5, weight: .medium))
                                 .foregroundColor(GlassTheme.textSecondary)
                                 .frame(width: 28, height: 28)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .help("撤回上一轮文件改动")
-                        .transition(.scale(scale: 0.8).combined(with: .opacity))
+                        .help("在访达中打开当前任务文件夹")
+                    }
+                    .padding(.horizontal, 4)
+                    .frame(height: 32)
+                    .liquidGlassCapsule(interactive: false)
+                    .animation(.spring(response: 0.25, dampingFraction: 0.85), value: store.canUndoCurrentRoom)
+                }
+
+                // Dead-Center: 1:1 macOS iMessage Group Header Cluster
+                // Center Big Bubble = Orchestrator (click to switch) | Attached Small Bubbles = Crew Members (click to manage/invite)
+                VStack(spacing: 3) {
+                    IMessageGroupHeaderCluster(
+                        orchestrator: currentOrch,
+                        orchestratorName: activeOrchestratorName,
+                        orchestratorBusy: orchBusy,
+                        satellites: satellites,
+                        busyIds: busyIds,
+                        onTapOrchestrator: { showOrchestratorPicker.toggle() },
+                        onTapMembers: { showGroupMembersPopover.toggle() }
+                    )
+                    .popover(isPresented: $showOrchestratorPicker, arrowEdge: .bottom) {
+                        orchestratorDropdownList
                     }
 
-                    Button {
-                        store.openCurrentRoomFolder()
-                    } label: {
-                        Image(systemName: "folder")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(GlassTheme.textSecondary)
-                            .frame(width: 28, height: 28)
-                            .contentShape(Circle())
+                    // Compact iMessage-style dual caption pill right beneath the cluster
+                    HStack(spacing: 5) {
+                        Button {
+                            showOrchestratorPicker.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(activeOrchestratorName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(GlassTheme.textPrimary)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                                    .foregroundColor(GlassTheme.textTertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(currentOrch.map { "当前总控：\($0.name) · \(store.effectiveModelDisplay(for: $0).shortLabel)（点击切换总控）" } ?? "点击切换总控")
+
+                        Text("·")
+                            .font(.system(size: 11))
+                            .foregroundColor(GlassTheme.textTertiary)
+
+                        Button {
+                            showGroupMembersPopover.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("\(roomCrew.count) 位成员")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(GlassTheme.textSecondary)
+                                Image(systemName: "plus.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(GlassTheme.textTertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("管理本群成员、切换型号或邀请新同事")
+                        .popover(isPresented: $showGroupMembersPopover, arrowEdge: .bottom) {
+                            groupMembersPopover
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help("在访达中打开当前任务文件夹")
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .liquidGlassCapsule(interactive: true)
                 }
-                .padding(.horizontal, 4)
-                .frame(height: 32)
-                .liquidGlassCapsule(interactive: false)
-                .animation(.spring(response: 0.25, dampingFraction: 0.85), value: store.canUndoCurrentRoom)
             }
+        }
+    }
+
+    // MARK: - Checkpoint Undo Preview Popover (Transparent File Diff + Dual Mode)
+
+    private var undoCheckpointPopover: some View {
+        let preview = store.undoPreviewChanges
+        let actor = store.undoAttributionName
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(GlassTheme.appleBlue)
+                Text("检查点回退")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(GlassTheme.textPrimary)
+                Spacer()
+                if let actor, !actor.isEmpty {
+                    Text(actor)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(GlassTheme.textSecondary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
+                }
+            }
+
+            if preview.isEmpty {
+                Text("正在读取上一轮文件改动明细…")
+                    .font(.system(size: 11))
+                    .foregroundColor(GlassTheme.textTertiary)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("即将回退以下 \(preview.count) 处文件改动：")
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassTheme.textSecondary)
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(spacing: 4) {
+                            ForEach(preview.prefix(12), id: \.path) { change in
+                                HStack(spacing: 7) {
+                                    let badge = undoChangeBadge(for: change.kind)
+                                    Text(badge.label)
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .foregroundColor(badge.color)
+                                        .padding(.horizontal, 5.5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(badge.color.opacity(0.13)))
+                                        .fixedSize(horizontal: true, vertical: false)
+
+                                    Text((change.path as NSString).lastPathComponent)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(GlassTheme.textPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .help(change.path)
+
+                                    Spacer(minLength: 2)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(GlassTheme.subtlePillFill(scheme).opacity(0.6))
+                                )
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 140)
+                }
+            }
+
+            Divider()
+
+            VStack(spacing: 6) {
+                Button {
+                    showUndoCheckpointPopover = false
+                    store.undoLastRoundInCurrentRoom(includeChatTurn: true)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.uturn.backward.circle.fill")
+                            .font(.system(size: 12))
+                        Text("撤回文件 + 本轮对话")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(GlassTheme.userBubbleBlue(scheme)))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isUndoingInCurrentRoom)
+
+                Button {
+                    showUndoCheckpointPopover = false
+                    store.undoLastRoundInCurrentRoom(includeChatTurn: false)
+                } label: {
+                    Text("仅撤回文件改动（保留聊天记录）")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(GlassTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(GlassTheme.subtlePillFill(scheme))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isUndoingInCurrentRoom)
+
+                Text("回退后将自动同步刷新记忆星图与右侧任务摘要。")
+                    .font(.system(size: 10))
+                    .foregroundColor(GlassTheme.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(12)
+        .frame(width: 308)
+    }
+
+    private func undoChangeBadge(for kind: WorkspaceHistory.Change.Kind) -> (label: String, color: Color) {
+        switch kind {
+        case .added:    return ("删除新建", GlassTheme.appleRed)
+        case .modified: return ("恢复旧版", GlassTheme.appleBlue)
+        case .deleted:  return ("找回已删", GlassTheme.appleGreen)
         }
     }
 
@@ -654,27 +851,31 @@ struct MainWindowView: View {
                                     }
                                 }
 
-                                // 1-Click Inline Model + Thinking Depth Switcher Pills
+                                // 1-Click Inline Model + Thinking Depth Switcher Pills (flexible truncation so trailing "移出" never gets crushed)
                                 HStack(spacing: 5) {
                                     memberModelPickerMenu(for: member, displayLabel: modelInfo.shortLabel)
+                                        .layoutPriority(0)
                                     memberEffortPickerMenu(for: member)
+                                        .layoutPriority(1)
                                 }
                             }
-
-                            Spacer(minLength: 4)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                             if roomCrew.count > 1, let rId = room?.id {
                                 Button {
                                     store.removeMember(member.id, from: rId)
                                 } label: {
                                     Text("移出")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(GlassTheme.textTertiary)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(GlassTheme.textSecondary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
                                         .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
                                 }
                                 .buttonStyle(.plain)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(2)
                             }
                         }
                         .padding(.horizontal, 8)
@@ -797,7 +998,7 @@ struct MainWindowView: View {
             .padding(.bottom, 4)
         }
         .padding(8)
-        .frame(width: 380)
+        .frame(width: 416)
     }
 
     @ViewBuilder
@@ -822,8 +1023,7 @@ struct MainWindowView: View {
                     .foregroundColor(GlassTheme.textTertiary)
                     .lineLimit(1)
             }
-
-            Spacer(minLength: 4)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
             if let rId = roomId {
                 Button {
@@ -832,11 +1032,14 @@ struct MainWindowView: View {
                     Text("拉入群")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(.white)
+                        .lineLimit(1)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(Capsule().fill(GlassTheme.userBubbleBlue(scheme)))
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
             }
         }
         .padding(.horizontal, 8)
@@ -917,6 +1120,7 @@ struct MainWindowView: View {
                 .foregroundColor(GlassTheme.textSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .frame(maxWidth: 168, alignment: .leading)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(
@@ -969,6 +1173,7 @@ struct MainWindowView: View {
                         .foregroundColor(GlassTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .frame(maxWidth: 158, alignment: .leading)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundColor(GlassTheme.textTertiary)
@@ -981,7 +1186,6 @@ struct MainWindowView: View {
                 )
             }
             .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: true, vertical: false)
             .help("点击切换 \(member.name) 当前使用的模型（\(member.driver.shortBadge)）")
         }
     }
@@ -1103,11 +1307,13 @@ struct MainWindowView: View {
                             Group {
                                 if msg.isStreaming, let live = store.liveMessage(for: msg.id) {
                                     LiveMessageBubble(live: live, agent: agent, isOrchestrator: isOrchestrator,
+                                                      canvasWidth: detailWidth,
                                                       onOpenFile: store.openFileCard) {
                                         if followsLatest { scrollToBottom(proxy: proxy, animated: false) }
                                     }
                                 } else {
                                     MessageBubbleView(message: msg, agent: agent, isOrchestrator: isOrchestrator,
+                                                      canvasWidth: detailWidth,
                                                       onOpenFile: store.openFileCard)
                                 }
                             }
@@ -1115,9 +1321,8 @@ struct MainWindowView: View {
                         }
                     }
                 }
-                .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 22)
                 .padding(.top, 16)
                 .padding(.bottom, 16)
                 .scrollTargetLayout()
@@ -1421,7 +1626,7 @@ struct MainWindowView: View {
             .padding(.vertical, 6)
             .liquidGlassCard(cornerRadius: 24, interactive: false)
         }
-        .frame(maxWidth: 760)
+        .frame(maxWidth: .infinity)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: mentionCandidates.count)
     }
 
@@ -2222,7 +2427,7 @@ private struct SidebarRoomRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(room.title)
-                        .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
                         .foregroundColor(isSelected ? GlassTheme.textPrimary : GlassTheme.textSecondary)
                         .lineLimit(1)
 
@@ -2239,15 +2444,37 @@ private struct SidebarRoomRow: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.leading, isSelected ? 12 : 10)
+            .padding(.trailing, 10)
+            .padding(.vertical, 7.5)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? GlassTheme.sidebarRowSelectedFill(scheme)
-                            : (isHovered ? GlassTheme.sidebarRowHoverFill(scheme) : Color.clear)
-                    )
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            isSelected
+                                ? (scheme == .dark ? Color(white: 1.0, opacity: 0.12) : Color(white: 1.0, opacity: 0.88))
+                                : (isHovered ? GlassTheme.sidebarRowHoverFill(scheme) : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    isSelected ? GlassTheme.appleBlue.opacity(scheme == .dark ? 0.30 : 0.20) : Color.clear,
+                                    lineWidth: 0.75
+                                )
+                        )
+                        .shadow(
+                            color: isSelected && scheme == .light ? Color(red: 0.04, green: 0.24, blue: 0.62, opacity: 0.07) : .clear,
+                            radius: 5, x: 0, y: 1.5
+                        )
+
+                    if isSelected {
+                        Capsule()
+                            .fill(GlassTheme.appleBlue)
+                            .frame(width: 3, height: 22)
+                            .padding(.leading, 3.5)
+                            .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                    }
+                }
             )
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
@@ -2260,6 +2487,24 @@ private struct SidebarRoomRow: View {
             Divider()
             Button("删除任务群", role: .destructive) {
                 onDelete()
+            }
+        }
+    }
+}
+
+private struct CrackerMiniGlyph: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 3.8, style: .continuous)
+                .stroke(GlassTheme.textPrimary.opacity(0.86), lineWidth: 1.35)
+                .padding(1)
+            HStack(spacing: 2.6) {
+                Capsule()
+                    .fill(GlassTheme.textPrimary.opacity(0.88))
+                    .frame(width: 1.7, height: 4.2)
+                Capsule()
+                    .fill(GlassTheme.textPrimary.opacity(0.88))
+                    .frame(width: 1.7, height: 4.2)
             }
         }
     }
@@ -2290,5 +2535,152 @@ private struct SidebarRunningSpinner: View {
         .onDisappear {
             angle = 0
         }
+    }
+}
+
+// MARK: - 1:1 macOS iMessage Group Header Avatar Cluster (Center Big Orchestrator + Orbiting Member Satellites)
+
+// MARK: - Hybrid iMessage Group Header Cluster
+// <= 3 total AIs: Symmetrical triangle (big orchestrator on top, small wings behind).
+// >= 4 total AIs: Lower-right cradling arc ending at 6:30 (+5° / +55° / +105°), with all 3 small bubbles layered ON TOP of the big bubble.
+
+private struct IMessageGroupHeaderCluster: View {
+    let orchestrator: AgentConfig?
+    let orchestratorName: String
+    let orchestratorBusy: Bool
+    let satellites: [AgentConfig]
+    let busyIds: Set<String>
+    let onTapOrchestrator: () -> Void
+    let onTapMembers: () -> Void
+
+    @Environment(\.colorScheme) private var scheme
+
+    private let mainSize: CGFloat = 38
+
+    var body: some View {
+        let haloColor = GlassTheme.detailCanvasBackground(scheme)
+        let satCount = satellites.count
+
+        if satCount <= 2 {
+            // <= 3 total members: Classic symmetrical layout with big orchestrator bubble ON TOP
+            let satSize: CGFloat = 18
+            let mainYOffset: CGFloat = satCount > 0 ? -2 : 0
+            ZStack {
+                if satCount == 1 {
+                    satelliteAvatarButton(satellites[0], size: satSize, haloColor: haloColor)
+                        .offset(x: 22, y: 9)
+                } else if satCount == 2 {
+                    satelliteAvatarButton(satellites[0], size: satSize, haloColor: haloColor)
+                        .offset(x: -22, y: 9)
+                    satelliteAvatarButton(satellites[1], size: satSize, haloColor: haloColor)
+                        .offset(x: 22, y: 9)
+                }
+
+                heroOrchestratorButton(haloColor: haloColor)
+                    .offset(x: 0, y: mainYOffset)
+            }
+            .frame(width: satCount > 0 ? 74 : 44, height: 44)
+        } else {
+            // >= 4 total members: 3-slot cradling arc ending at 6:30 (+5° / +55° / +105°), ALL 3 small bubbles ON TOP of big bubble
+            let satSize: CGFloat = 17.5
+            let orbitRadius: CGFloat = 22.5
+            let angles: [Double] = [5, 55, 105]
+            let maxDirect = satCount > 3 ? 2 : 3
+            let visibleSats = Array(satellites.prefix(maxDirect))
+            let overflowCount = max(0, satCount - maxDirect)
+
+            let rawSatPoints: [CGPoint] = angles.map { deg in
+                let rad = deg * .pi / 180.0
+                return CGPoint(x: CGFloat(cos(rad)) * orbitRadius, y: CGFloat(sin(rad)) * orbitRadius)
+            }
+            let mainR = mainSize / 2 + 2
+            let satR = satSize / 2 + 1.6
+            let bounds = computeBounds(mainR: mainR, satR: satR, points: rawSatPoints)
+            let shiftX = -(bounds.minX + bounds.maxX) / 2
+            let shiftY = -(bounds.minY + bounds.maxY) / 2
+            let frameW = max(44, ceil(bounds.maxX - bounds.minX) + 4)
+            let frameH = max(44, ceil(bounds.maxY - bounds.minY) + 4)
+
+            ZStack {
+                // 1. Hero big bubble underneath
+                heroOrchestratorButton(haloColor: haloColor)
+                    .offset(x: shiftX, y: shiftY)
+
+                // 2. All 3 small bubbles layered ON TOP of the big bubble
+                ForEach(Array(visibleSats.enumerated()), id: \.element.id) { idx, member in
+                    let pt = rawSatPoints[idx]
+                    satelliteAvatarButton(member, size: satSize, haloColor: haloColor)
+                        .offset(x: pt.x + shiftX, y: pt.y + shiftY)
+                }
+
+                if overflowCount > 0, let pt = rawSatPoints.last {
+                    Button(action: onTapMembers) {
+                        Text("+\(overflowCount)")
+                            .font(.system(size: 8, weight: .bold).monospacedDigit())
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .frame(width: satSize, height: satSize)
+                            .background(Circle().fill(GlassTheme.incomingBubbleFill(scheme)))
+                            .overlay(Circle().strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6))
+                            .padding(1.5)
+                            .background(Circle().fill(haloColor))
+                            .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.12), radius: 3.5, x: 0, y: 1.5)
+                    }
+                    .buttonStyle(.plain)
+                    .offset(x: pt.x + shiftX, y: pt.y + shiftY)
+                    .help("还有 \(overflowCount) 位群成员（点击管理）")
+                }
+            }
+            .frame(width: frameW, height: frameH)
+        }
+    }
+
+    private func heroOrchestratorButton(haloColor: Color) -> some View {
+        Button(action: onTapOrchestrator) {
+            ModelBrandAvatarView(
+                agent: orchestrator,
+                fallbackName: orchestratorName,
+                size: mainSize,
+                isBusy: orchestratorBusy
+            )
+            .padding(2)
+            .background(Circle().fill(haloColor))
+            .overlay(
+                Circle().strokeBorder(
+                    orchestratorBusy ? GlassTheme.appleBlue.opacity(0.65) : GlassTheme.hairline(scheme),
+                    lineWidth: orchestratorBusy ? 1.5 : 0.7
+                )
+            )
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.38 : 0.13), radius: 6, x: 0, y: 2)
+        }
+        .buttonStyle(.plain)
+        .help("总控：\(orchestratorName)（点击切换总控）")
+    }
+
+    private func satelliteAvatarButton(_ member: AgentConfig, size: CGFloat, haloColor: Color) -> some View {
+        Button(action: onTapMembers) {
+            ModelBrandAvatarView(
+                agent: member,
+                fallbackName: member.name,
+                size: size,
+                isBusy: busyIds.contains(member.id)
+            )
+            .padding(1.5)
+            .background(Circle().fill(haloColor))
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.36 : 0.12), radius: 3.5, x: 0, y: 1.5)
+        }
+        .buttonStyle(.plain)
+        .help("\(member.name)（点击管理群成员）")
+    }
+
+    private func computeBounds(mainR: CGFloat, satR: CGFloat, points: [CGPoint]) -> CGRect {
+        var minX = -mainR, maxX = mainR
+        var minY = -mainR, maxY = mainR
+        for pt in points {
+            minX = min(minX, pt.x - satR)
+            maxX = max(maxX, pt.x + satR)
+            minY = min(minY, pt.y - satR)
+            maxY = max(maxY, pt.y + satR)
+        }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 }

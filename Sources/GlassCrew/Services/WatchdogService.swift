@@ -158,6 +158,21 @@ final class WatchdogService {
         ]
         guard reviewKeywords.contains(where: { lower.contains($0) }) else { return nil }
 
+        // Never hijack a multi-step collaboration / creation / editing workflow into a read-only single-turn review!
+        guard mentionedAgents.count <= 2 else { return nil }
+        let knownHandles = Set(allAgents.filter(\.isEnabled).map { $0.handle.lowercased() })
+        if WorkspaceManager.extractNaturalNumberedPlan(from: text, knownHandles: knownHandles).count >= 2 {
+            return nil
+        }
+        let writeOrCreateKeywords = [
+            "起草", "生成", "落盘", "写入", "修订", "修改", "改写", "合并", "补齐",
+            "更新", "创建", "新建", "写一份", "做一份", "分两步", "分三步", "分步",
+            "write", "edit", "fix", "create", "update"
+        ]
+        if writeOrCreateKeywords.contains(where: { lower.contains($0) }) {
+            return nil
+        }
+
         // Need an explicit supervisor (first mentioned agent, e.g. @gpt in "@gpt 审查 @neon")
         guard let supervisor = mentionedAgents.first else { return nil }
 

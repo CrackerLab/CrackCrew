@@ -572,7 +572,7 @@ struct SettingsSheetView: View {
                         .foregroundColor(GlassTheme.appleBlue)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: 220, alignment: .leading)
+                        .frame(maxWidth: 190, alignment: .leading)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundColor(GlassTheme.appleBlue.opacity(0.7))
@@ -585,7 +585,6 @@ struct SettingsSheetView: View {
                 )
             }
             .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: true, vertical: false)
             .help("点击切换 \(agent.name) 的模型")
         }
     }
