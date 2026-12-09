@@ -13,6 +13,7 @@ final class CrewRepository {
     private var lastHeader: Data?
     private var lastRooms: [TaskRoom] = []
     private var lastUsage: [UsageLedgerEntry] = []
+    private var legacyUsage: [UsageLedgerEntry] = []
     private var keys: [String: String] = [:]
     private var legacyCredentials: Set<String> = []
     private var stateLoaded = false
@@ -132,6 +133,7 @@ final class CrewRepository {
         var result: [UsageLedgerEntry] = []
         if try metadata("usage") == nil {
             result = try readLegacy([UsageLedgerEntry].self, file: usageJSON) ?? []
+            legacyUsage = result
         } else {
             try database.rows("SELECT payload FROM usage ORDER BY rowid") { row in
                 result.append(try decoder.decode(UsageLedgerEntry.self, from: LocalSQLite.data(row, 0)))
@@ -155,6 +157,18 @@ final class CrewRepository {
                 """, try changes.map { [.text($0.id.uuidString), .blob(try encoder.encode($0))] })
         }
         lastUsage = usage
+        legacyUsage.removeAll()
+    }
+
+    func appendUsage(_ entry: UsageLedgerEntry) throws {
+        guard usageLoaded else { throw LocalSQLite.Failure(message: "原用量数据尚未读取，保存已暂停。") }
+        if try metadata("usage") == nil {
+            try saveUsage(legacyUsage + [entry])
+            return
+        }
+        try database.run("INSERT OR IGNORE INTO usage(id, payload) VALUES (?, ?)",
+                         [.text(entry.id.uuidString), .blob(try encoder.encode(entry))])
+        if sqlite3_changes(database.handle) > 0 { lastUsage.append(entry) }
     }
 
     private func saveMessages(_ messages: [ChatMessage], previous: [ChatMessage], roomId: String) throws {

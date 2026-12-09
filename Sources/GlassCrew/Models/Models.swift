@@ -334,6 +334,10 @@ struct TokenUsageSnapshot: Codable, Equatable {
     }
 }
 
+enum UsagePurpose: String, Codable {
+    case conversation, title, compression, watchdog, watchdogRestart
+}
+
 struct UsageLedgerEntry: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var timestamp: Date = Date()
@@ -346,6 +350,8 @@ struct UsageLedgerEntry: Identifiable, Codable, Equatable {
     var usage: TokenUsageSnapshot
     var durationSeconds: Double
     var isFreePool: Bool = false
+    var purpose: UsagePurpose? = nil
+    var usageReported: Bool? = nil
 }
 
 struct ChatMessage: Identifiable, Codable, Equatable {
@@ -384,6 +390,7 @@ struct WatchdogConfig: Codable, Equatable {
 
 struct PendingWatchdogProposal: Identifiable, Equatable {
     var id: UUID = UUID()
+    let roomId: UUID
     var targetAgentId: String
     var targetName: String
     var supervisorAgentId: String
@@ -423,6 +430,29 @@ struct TaskTodoItem: Identifiable, Codable, Equatable {
     var title: String
     var status: TodoItemStatus = .pending
     var assigneeHandle: String? = nil
+
+    static func merging(_ incoming: [Self], into existing: [Self], replacingPlan: Bool) -> [Self] {
+        var plan = replacingPlan ? [] : existing
+        var matched = Set<UUID>()
+        for var step in incoming {
+            let candidates = existing.filter {
+                $0.title == step.title &&
+                    (step.assigneeHandle == nil || $0.assigneeHandle?.lowercased() == step.assigneeHandle?.lowercased())
+            }
+            if candidates.count == 1, let previous = candidates.first, matched.insert(previous.id).inserted {
+                step.id = previous.id
+                step.assigneeHandle = step.assigneeHandle ?? previous.assigneeHandle
+            } else if !replacingPlan && !candidates.isEmpty {
+                continue
+            }
+            if let position = plan.firstIndex(where: { $0.id == step.id }) {
+                plan[position] = step
+            } else {
+                plan.append(step)
+            }
+        }
+        return plan
+    }
 }
 
 // MARK: - Task Room (1 Room = 1 Isolated Shared Subdirectory)
@@ -438,6 +468,8 @@ struct TaskRoom: Identifiable, Codable, Equatable {
     var watchdog: WatchdogConfig?
     var snapshotCount: Int = 0
     var compressedUpToCount: Int? = nil
+    var verifiedCompressionThrough: Int? = nil
+    var verifiedCompressionBrief: String? = nil
     var memberIds: [String]? = nil // Per-room group roster (nil = all enabled agents for backwards compatibility)
     var hasAutoTitled: Bool? = nil // True once background auto-title summarization has run
     var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)

@@ -8,6 +8,8 @@ import Foundation
 ///   with the supervisor's correction prompt (capped by maxRestarts circuit breaker).
 @MainActor
 final class WatchdogService {
+    static let maximumIntervalMinutes = 365 * 24 * 60
+    static func validInterval(_ minutes: Int) -> Int { min(max(1, minutes), maximumIntervalMinutes) }
     private var timers: [UUID: Timer] = [:]
     private var sleepAssertion: NSObjectProtocol?
 
@@ -29,7 +31,7 @@ final class WatchdogService {
         onTick: @escaping @MainActor () -> Void
     ) {
         stop(roomId: roomId)
-        let seconds = max(30, TimeInterval(intervalMinutes * 60))
+        let seconds = TimeInterval(Self.validInterval(intervalMinutes) * 60)
         let timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: true) { _ in
             Task { @MainActor in
                 onTick()
@@ -90,8 +92,8 @@ final class WatchdogService {
     /// "@neon 帮我做 XX；@gpt 每隔1小时检查 neon 有没有死循环"
     static func detectWatchdogProposal(
         in text: String,
-        agents: [AgentConfig],
-        activeOrchestratorId: String
+        roomId: UUID,
+        agents: [AgentConfig]
     ) -> PendingWatchdogProposal? {
         let lower = text.lowercased()
         let watchdogKeywords = ["每隔", "每小时", "每1小时", "每 1 小时", "定时", "盯着", "监工", "巡检", "死循环", "检查当前状况", "卡死"]
@@ -101,9 +103,9 @@ final class WatchdogService {
         // Extract interval in minutes (supports "1小时", "2小时", "30分钟", "1分钟")
         var intervalMinutes = 60
         if let hourMatch = firstCapture(pattern: #"(\d+)\s*(?:个)?小时"#, in: text), let h = Int(hourMatch), h > 0 {
-            intervalMinutes = h * 60
+            intervalMinutes = min(h, maximumIntervalMinutes / 60) * 60
         } else if let minMatch = firstCapture(pattern: #"(\d+)\s*分钟"#, in: text), let m = Int(minMatch), m > 0 {
-            intervalMinutes = m
+            intervalMinutes = min(m, maximumIntervalMinutes)
         }
 
         // Find mentioned agents in order of appearance
@@ -129,6 +131,7 @@ final class WatchdogService {
         let supervisor = mentionedInOrder[1]
 
         return PendingWatchdogProposal(
+            roomId: roomId,
             targetAgentId: target.id,
             targetName: target.name,
             supervisorAgentId: supervisor.id,

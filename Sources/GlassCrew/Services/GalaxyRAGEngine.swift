@@ -253,10 +253,12 @@ final class GalaxyRAGEngine: @unchecked Sendable {
     }
 
     /// Incrementally re-indexes ~/GlassCrew/MEMORY.md, ~/GlassCrew/Skills/, and all TaskRooms & workspace docs.
-    func rebuildIndexAsync(rooms: [TaskRoom], changedRoomIDs: Set<UUID>? = nil) async -> GalaxySnapshot {
+    func rebuildIndexAsync(rooms: [TaskRoom], changedRoomIDs: Set<UUID>? = nil,
+                           invalidatedPaths: Set<String> = [], forceFileRefresh: Bool = false) async -> GalaxySnapshot {
         await withCheckedContinuation { cont in
             preparationQueue.async { [self] in
-                let prepared = prepareGraph(rooms: rooms, changedRoomIDs: changedRoomIDs)
+                let prepared = prepareGraph(rooms: rooms, changedRoomIDs: changedRoomIDs,
+                                            invalidatedPaths: invalidatedPaths, forceFileRefresh: forceFileRefresh)
                 queue.async { [self] in
                     if connection == nil { openAndBootstrapDatabase() }
                     do {
@@ -408,9 +410,13 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         let clusters: [GalaxyCluster]
     }
 
-    private func prepareGraph(rooms: [TaskRoom], changedRoomIDs: Set<UUID>?) -> PreparedGraph {
+    private func prepareGraph(rooms: [TaskRoom], changedRoomIDs: Set<UUID>?,
+                              invalidatedPaths: Set<String>, forceFileRefresh: Bool) -> PreparedGraph {
         let ws = workspace
         let fm = FileManager.default
+        let changedPaths = Set(invalidatedPaths.compactMap {
+            WorkspaceManager.relativePath(of: URL(fileURLWithPath: $0), inside: ws.rootURL)
+        })
         var drafts: [RawDraftNode] = []
 
         // 1. Index Global Long-Term Memory (split by markdown headings / bullets into semantic memory stars)
@@ -449,7 +455,8 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         for skillName in skillNames {
             let skillURL = ws.sharedSkillsURL.appendingPathComponent(skillName).appendingPathComponent("SKILL.md")
             let modified = (try? fm.attributesOfItem(atPath: skillURL.path)[.modificationDate] as? Date) ?? .distantPast
-            if let cached = indexedSkills[skillName], cached.0 == modified {
+            if !forceFileRefresh, !isInvalidated("Skills/\(skillName)/SKILL.md", by: changedPaths),
+               let cached = indexedSkills[skillName], cached.0 == modified {
                 drafts.append(cached.1)
                 continue
             }
@@ -537,7 +544,8 @@ final class GalaxyRAGEngine: @unchecked Sendable {
                     guard let rel = WorkspaceManager.relativePath(of: fileURL, inside: dir) else { continue }
                     let id = "doc-\(room.folderName)-\(rel)"
                     let date = vals.contentModificationDate ?? room.updatedAt
-                    if let cached = previousDocs[id], date == cached.updatedAt, former.first?.title == room.title {
+                    if !forceFileRefresh, !isInvalidated("Tasks/\(room.folderName)/\(rel)", by: changedPaths),
+                       let cached = previousDocs[id], date == cached.updatedAt, former.first?.title == room.title {
                         roomDrafts.append(cached)
                         continue
                     }
@@ -612,6 +620,15 @@ final class GalaxyRAGEngine: @unchecked Sendable {
             return PreparedRow(draft: draft, node: node)
         }
         return PreparedGraph(rows: rows, edges: edges, clusters: clusters)
+    }
+
+    private func isInvalidated(_ relativePath: String, by paths: Set<String>) -> Bool {
+        var candidate = relativePath
+        while !paths.isEmpty, !candidate.isEmpty {
+            if paths.contains(candidate) { return true }
+            candidate = (candidate as NSString).deletingLastPathComponent
+        }
+        return false
     }
 
     private func updateSemanticNeighbors(_ drafts: [RawDraftNode]) -> [[(Int, Double)]] {

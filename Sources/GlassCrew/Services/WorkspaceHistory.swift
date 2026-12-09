@@ -30,6 +30,7 @@ struct WorkspaceHistory {
 
     let directory: URL
     private let latest = "refs/crackcrew/latest"
+    private let legacyImported = "refs/crackcrew/legacy-imported"
 
     func initializeIfNeeded() throws {
         let fm = FileManager.default
@@ -45,6 +46,7 @@ struct WorkspaceHistory {
 
     func begin() throws -> Round {
         try initializeIfNeeded()
+        try importLegacyRoundsIfNeeded()
         let id = UUID()
         let previous = try reference(latest)
         let seed = try previous ?? reference("HEAD")
@@ -68,13 +70,14 @@ struct WorkspaceHistory {
 
     func hasUndo() -> Bool {
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) else { return false }
-        if (try? reference(latest)) != nil { return true }
-        return (try? reference("HEAD^")) != nil
+        try? importLegacyRoundsIfNeeded()
+        return (try? reference(latest)) != nil
     }
 
-    func undo() throws {
-        let newRound = try reference(latest)
-        guard let after = try newRound ?? reference("HEAD"), let before = try reference(after + "^1") else {
+    @discardableResult
+    func undo() throws -> [Change] {
+        try importLegacyRoundsIfNeeded()
+        guard let after = try reference(latest), let before = try reference(after + "^1") else {
             throw Failure.noRound
         }
         let changes = try changedPaths(from: before, to: after)
@@ -114,13 +117,45 @@ struct WorkspaceHistory {
         guard try changedPaths(from: before, to: restored).allSatisfy({ !paths.contains($0.path) }) else {
             throw Failure.verification
         }
-        if let newRound {
-            if let previous = try reference(after + "^2") {
-                try git(["update-ref", latest, previous, newRound])
-            } else {
-                try git(["update-ref", "-d", latest, newRound])
-            }
+        if let previous = try reference(after + "^2") {
+            try git(["update-ref", latest, previous, after])
+        } else {
+            try git(["update-ref", "-d", latest, after])
         }
+        return changes
+    }
+
+    private func importLegacyRoundsIfNeeded() throws {
+        guard try reference(latest) == nil, try reference(legacyImported) == nil, let head = try reference("HEAD"),
+              try string(["config", "--local", "--get", "user.email"], missingIsEmpty: true) == "local@glasscrew.app",
+              try string(["config", "--local", "--get", "user.name"], missingIsEmpty: true) == "GlassCrew" else { return }
+        let records = try string(["log", "--first-parent", "--format=%H%x09%P%x09%an%x09%ae%x09%s", head])
+            .split(separator: "\n").reversed()
+        var previous: String?
+        var sourceParent = ""
+        for record in records {
+            let fields = record.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
+            guard fields.count == 5, fields[1] == sourceParent, fields[2] == "GlassCrew",
+                  fields[3] == "local@glasscrew.app" else { return }
+            defer { sourceParent = String(fields[0]) }
+            let label = fields[4]
+            if sourceParent.isEmpty {
+                guard label == "init" else { return }
+                continue
+            }
+            if label.hasPrefix("before-"), label.count > 7 { continue }
+            guard (label.hasPrefix("after-") && label.count > 6) ||
+                    ["attach files", "compress-context", "watchdog-pre-kill"].contains(label) else { return }
+            let tree = try string(["rev-parse", String(fields[0]) + "^{tree}"])
+            guard try !changedPaths(from: sourceParent, to: tree).isEmpty else { continue }
+            let parents = [sourceParent] + (previous.map { [$0] } ?? [])
+            previous = try makeCommit(tree: tree, parents: parents, label: "CrackCrew imported \(label)")
+        }
+        var updates = "create \(legacyImported) \(head)\n"
+        if let previous {
+            updates += "create \(latest) \(previous)\n"
+        }
+        try git(["update-ref", "--stdin"], input: Data(updates.utf8))
     }
 
     func preserveRecoveryPoint(label: String) throws {

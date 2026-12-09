@@ -1,0 +1,21 @@
+name: macOS regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: macos-26
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run local regression checks
+        run: bash scripts/run-regression-checks.sh
+      - name: Build app
+        run: swift build -c release

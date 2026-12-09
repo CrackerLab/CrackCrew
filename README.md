@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CrackerLab/CrackCrew/releases/tag/v0.6.1">下载 v0.6.1</a> · <a href="assets/crackcrew-home.png">查看原始截屏</a> · <a href="CHANGELOG.md">更新日志</a>
+  <a href="https://github.com/CrackerLab/CrackCrew/releases/latest">下载最新版</a> · <a href="assets/crackcrew-home.png">查看原始截屏</a> · <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 <p align="center">
@@ -90,7 +90,7 @@ flowchart LR
 
 ### 安装预编译版本
 
-从 [v0.6.1 Releases](https://github.com/CrackerLab/CrackCrew/releases/tag/v0.6.1) 下载 `CrackCrew-0.6.1-arm64.zip`。适用于 Apple Silicon 和 macOS 15+。升级时先退出旧版，再解压并打开新版应用。应用会沿用本机任务目录，并保留旧版 JSON 记录。
+从 [GitHub Releases](https://github.com/CrackerLab/CrackCrew/releases/latest) 下载最新版的 `CrackCrew-*-arm64.zip`。适用于 Apple Silicon 和 macOS 15+。升级时先退出旧版，再解压并打开新版应用。应用会沿用本机任务目录，并保留旧版 JSON 记录。
 
 发布包使用 Ad-hoc 签名，尚未经过 Apple 公证。
 
@@ -129,6 +129,7 @@ open CrackCrew.app
 4. **v0.4.0 本地银河 RAG 与沙盒**：纯本地 SQLite FTS5 + Accelerate 向量 + PageRank 扩散星图，加上三档安全沙盒与隐式上下文压缩；
 5. **v0.5.0 全面打磨开源**：6 轮精修薄脆饼干吉祥物图标、全 CLI 型号与思考深度动态切换、前缀缓存保护、QuotaView 风格原生 Charts 与 52 周热力图、Codex 风格隐式 Todo 进度板。
 6. **v0.6.1 稳定性更新**：按任务轮次管理停止与撤回，聊天和用量使用 SQLite 保存，银河索引按变更更新，并修复长文本导致的启动和搜索闪退。
+7. **v0.6.2 协作可靠性**：修正 Git 撤回范围、长对话压缩、跨房间监工和 Todo 完工判定，补齐用量历史和文件索引更新。
 
 ---
 

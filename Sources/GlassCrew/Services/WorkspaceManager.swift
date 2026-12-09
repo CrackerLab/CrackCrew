@@ -115,6 +115,10 @@ final class WorkspaceManager: @unchecked Sendable {
         dispatchSave("用量记录") { try $0.saveUsage(entries) }
     }
 
+    func appendUsageAsync(_ entry: UsageLedgerEntry) {
+        dispatchSave("用量记录") { try $0.appendUsage(entry) }
+    }
+
     private func dispatchSave(_ name: String, _ operation: @escaping (CrewRepository) throws -> Void) {
         ioQueue.async { [self] in
             do {
@@ -351,7 +355,7 @@ final class WorkspaceManager: @unchecked Sendable {
     }
 
     /// Reads optional structured brief (`notes/BRIEF.md`) for lean cross-model context handoff.
-    func readWorkspaceBriefAsync(in room: TaskRoom) async -> String? {
+    func readWorkspaceBriefAsync(in room: TaskRoom, limit: Int? = 1600) async -> String? {
         let briefURL = roomDirectory(for: room).appendingPathComponent("notes/BRIEF.md")
         return await withCheckedContinuation { cont in
             ioQueue.async {
@@ -360,20 +364,26 @@ final class WorkspaceManager: @unchecked Sendable {
                     return
                 }
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                cont.resume(returning: trimmed.isEmpty ? nil : String(trimmed.prefix(1600)))
+                cont.resume(returning: trimmed.isEmpty ? nil : limit.map { String(trimmed.prefix($0)) } ?? trimmed)
             }
         }
     }
 
     /// Saves compressed consensus summary to `notes/BRIEF.md` and returns its FileCardItem.
-    func saveWorkspaceBriefAsync(_ text: String, in room: TaskRoom) async -> FileCardItem? {
+    func saveWorkspaceBriefAsync(_ text: String, in room: TaskRoom, replacing previousText: String?) async -> FileCardItem? {
         let notesDir = roomDirectory(for: room).appendingPathComponent("notes", isDirectory: true)
         let briefURL = notesDir.appendingPathComponent("BRIEF.md")
         return await withCheckedContinuation { cont in
             ioQueue.async {
                 let fm = FileManager.default
-                try? fm.createDirectory(at: notesDir, withIntermediateDirectories: true)
                 do {
+                    try fm.createDirectory(at: notesDir, withIntermediateDirectories: true)
+                    let current = fm.fileExists(atPath: briefURL.path)
+                        ? try String(contentsOf: briefURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                    guard current == (previousText ?? "") else {
+                        cont.resume(returning: nil)
+                        return
+                    }
                     try text.write(to: briefURL, atomically: true, encoding: .utf8)
                     let size = (try? fm.attributesOfItem(atPath: briefURL.path)[.size] as? Int64) ?? Int64(text.utf8.count)
                     cont.resume(returning: FileCardItem(fileName: "BRIEF.md", relativePath: "notes/BRIEF.md", sizeBytes: size))
@@ -693,7 +703,7 @@ final class WorkspaceManager: @unchecked Sendable {
         (try? await gitOperation(at: roomDirectory(for: room)) { $0.hasUndo() }) ?? false
     }
 
-    func undoLastRoundAsync(in room: TaskRoom) async throws {
+    func undoLastRoundAsync(in room: TaskRoom) async throws -> [WorkspaceHistory.Change] {
         try await gitOperation(at: roomDirectory(for: room)) { try $0.undo() }
     }
 

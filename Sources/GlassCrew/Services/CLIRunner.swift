@@ -607,7 +607,8 @@ final class CLIRunner: Sendable {
                 activities: [],
                 errorKind: kind,
                 errorMessage: kind == .cancelled ? "已停止" : "网络连接失败：\(error.localizedDescription)",
-                durationSeconds: Date().timeIntervalSince(start)
+                durationSeconds: Date().timeIntervalSince(start),
+                resolvedModel: reportedModel ?? requestedModel, usage: apiUsage
             )
         }
     }

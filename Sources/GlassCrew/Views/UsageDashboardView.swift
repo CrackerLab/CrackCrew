@@ -595,7 +595,7 @@ struct UsageDashboardView: View {
         ) {
             // Card 1: Total Tokens
             kpiCard(
-                title: "总 Token 消耗",
+                title: summary.unreportedCallCount > 0 ? "已报告 Token" : "总 Token 消耗",
                 icon: "chart.bar.fill",
                 iconColor: GlassTheme.appleBlue,
                 value: formatCompactTokens(summary.totalTokens),
@@ -656,7 +656,9 @@ struct UsageDashboardView: View {
                 icon: "arrow.triangle.2.circlepath",
                 iconColor: Color(red: 0.68, green: 0.36, blue: 0.96),
                 value: "\(summary.callCount)",
-                footnote: summary.thinkingTokens > 0
+                footnote: summary.unreportedCallCount > 0
+                    ? "其中 \(summary.unreportedCallCount) 次用量未知"
+                    : summary.thinkingTokens > 0
                     ? String(format: "均耗 %.1fs · 思考 %@", summary.avgDurationSeconds, formatCompactTokens(summary.thinkingTokens))
                     : String(format: "均耗 %.1fs · 免费分担 %d 次", summary.avgDurationSeconds, summary.freeCallCount)
             )
@@ -1394,6 +1396,7 @@ private struct AggregateMetrics {
     var cacheReadTokens: Int = 0
     var uncachedInputTokens: Int = 0
     var callCount: Int = 0
+    var unreportedCallCount: Int = 0
     var freeCallCount: Int = 0
     var avgDurationSeconds: Double = 0
     var estimatedCostUSD: Double = 0
@@ -1408,6 +1411,7 @@ private struct AggregateMetrics {
         self.callCount = entries.count
         var durSum: Double = 0
         for e in entries {
+            if e.usageReported == false { unreportedCallCount += 1 }
             totalTokens += e.usage.effectiveTotalTokens
             inputTokens += e.usage.inputTokens
             outputTokens += e.usage.outputTokens

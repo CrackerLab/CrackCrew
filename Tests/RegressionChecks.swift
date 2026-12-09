@@ -12,6 +12,7 @@ final class StabilityTests {
         try tests.run("subprocess timeout", tests.testSubprocessTimeout)
         try tests.run("round undo and preserving drafts", tests.testUndoDeletionAndPreserveUserDraft)
         try tests.run("overlapping edit conflict", tests.testUndoRefusesOverlappingEdit)
+        try tests.run("manual Git history and one-time legacy undo import", tests.testUndoHistoryOwnership)
         try tests.run("local skills and instructions", tests.testInfrastructureKeepsLocalSkillAndCustomInstructions)
         try tests.run("legacy import and incremental writes", tests.testRepositoryImportsLegacyAndPersistsIncrementalUpdates)
         try await tests.testGalaxyIncrementalDeleteAndRollback()
@@ -20,17 +21,174 @@ final class StabilityTests {
         print("PASS incremental graph matches full rebuild across token frequency change")
         try await tests.testGalaxyIndexesAndSearchesLongText()
         print("PASS galaxy startup rebuild, incremental update, and lexical search with long text")
+        try await tests.testSameTimestampGalaxyEdit()
+        print("PASS Galaxy reads changed files with unchanged timestamps")
         tests.testGalaxyEdgeIndexKeepsVisibleOrder()
         print("PASS galaxy edge selection order")
         try await tests.testPartialCLIFailure()
         print("PASS CLI preserves partial output and reports failure")
+        try await tests.testDriverEventContracts()
+        print("PASS synthesized agy, Codex and OpenCode event contracts")
         try tests.testWorkspacePermissions()
         print("PASS workspace sandbox read-only and automatic")
+        try tests.testUsageAppendAndMigration()
+        print("PASS usage imports old rows and retains more than 10,000 entries")
+        try await tests.testRoomWorkflow()
     }
 
     private func run(_ name: String, _ block: () throws -> Void) rethrows {
         try block()
         print("PASS \(name)")
+    }
+
+    func testUndoHistoryOwnership() throws {
+        for legacy in [false, true] {
+            let root = try fixture()
+            func git(_ arguments: [String]) throws {
+                let command = try Subprocess.run(
+                    executable: URL(fileURLWithPath: "/usr/bin/git"),
+                    arguments: ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"] + arguments,
+                    directory: root, stdout: { _ in }
+                )
+                checkEqual(command.status, 0)
+            }
+            try git(["init", "-q"])
+            try git(["config", "--local", "user.name", legacy ? "GlassCrew" : "Fixture"])
+            try git(["config", "--local", "user.email", legacy ? "local@glasscrew.app" : "demo@example.invalid"])
+            let file = root.appendingPathComponent("example.txt")
+            for (body, label) in [("one", "init"), ("two", "after-demo"), ("three", "after-demo")] {
+                try Data(body.utf8).write(to: file)
+                try git(["add", "--", "example.txt"])
+                try git(["commit", "-q", "-m", label])
+            }
+            let history = WorkspaceHistory(directory: root)
+            checkEqual(history.hasUndo(), legacy)
+            if legacy {
+                try history.undo()
+                checkEqual(try String(contentsOf: file, encoding: .utf8), "two")
+                try history.undo()
+                checkEqual(try String(contentsOf: file, encoding: .utf8), "one")
+            }
+            checkFalse(history.hasUndo())
+            do {
+                try history.undo()
+                check(false)
+            } catch WorkspaceHistory.Failure.noRound {}
+            checkEqual(try String(contentsOf: file, encoding: .utf8), legacy ? "one" : "three")
+        }
+    }
+
+    func testUsageAppendAndMigration() throws {
+        let root = try fixture()
+        let roomId = UUID()
+        let old = (0..<10_000).map { index in
+            UsageLedgerEntry(timestamp: Date(timeIntervalSince1970: Double(index)), roomId: roomId, roomTitle: "room",
+                             agentId: "agent", agentName: "agent", driver: .customCLI, modelId: "fixture",
+                             usage: TokenUsageSnapshot(totalTokens: 1), durationSeconds: 1)
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let json = try encoder.encode(old)
+        let legacyFile = root.appendingPathComponent("usage.json")
+        try json.write(to: legacyFile)
+        let repo = try CrewRepository(root: root)
+        checkEqual(try repo.loadUsage().count, 10_000)
+        var next = old[0]
+        next.id = UUID()
+        next.purpose = .watchdog
+        next.usageReported = false
+        try repo.appendUsage(next)
+        try repo.appendUsage(next)
+        let saved = try CrewRepository(root: root).loadUsage()
+        checkEqual(saved.count, 10_001)
+        checkEqual(saved.first?.id, old[0].id)
+        checkEqual(saved.last?.purpose, .watchdog)
+        checkEqual(saved.last?.usageReported, false)
+        checkEqual(try Data(contentsOf: legacyFile), json)
+    }
+
+    func testSameTimestampGalaxyEdit() async throws {
+        let workspace = WorkspaceManager(rootOverride: try fixture())
+        let room = TaskRoom(title: "draft", folderName: "draft")
+        let directory = workspace.roomDirectory(for: room)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let document = directory.appendingPathComponent("draft.txt")
+        let engine = GalaxyRAGEngine(workspace: workspace)
+        for (text, paths) in [("alpha text", Set<String>()), ("bravo text", [directory.path as String])] {
+            try Data(text.utf8).write(to: document, options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)],
+                                                  ofItemAtPath: document.path)
+            let snapshot = await engine.rebuildIndexAsync(rooms: [room], changedRoomIDs: [room.id], invalidatedPaths: paths)
+            checkEqual(snapshot.nodes.first(where: { $0.title == "draft.txt" })?.summary, text)
+        }
+    }
+
+    @MainActor func testRoomWorkflow() async throws {
+        check(ProcessInfo.processInfo.environment["CRACKCREW_SKIP_AUTOMATIC_DISCOVERY"] == "1")
+        let store = OrchestratorStore()
+        try await waitUntil { !store.isLoadingData }
+        var one = AgentConfig.defaultRoster()[0]
+        one.id = "one"
+        one.handle = "one"
+        one.driver = .customCLI
+        one.customCommandTemplate = "printf '%s\\n' 请补充资料"
+        var two = one
+        two.id = "two"
+        two.handle = "two"
+        store.agents = [one, two]
+        store.activeOrchestratorId = one.id
+        store.selectPermissionMode(.safe)
+        let a = store.createNewRoom(title: "fixture A", customMemberIds: [one.id, two.id])
+        store.rooms[0].hasAutoTitled = true
+        store.sendUserMessage("@one 汇总材料，@two 每隔1小时定时巡检")
+        let proposal = try require(store.pendingWatchdogProposal)
+        store.stopCurrentRoomRuns()
+        let b = store.createNewRoom(title: "fixture B", customMemberIds: [one.id, two.id])
+        store.rooms[0].hasAutoTitled = true
+        check(store.pendingWatchdogProposal == nil)
+        store.confirmWatchdogProposal(proposal)
+        check(store.rooms.first(where: { $0.id == a.id })?.watchdog?.isEnabled == true)
+        check(store.currentRoom?.watchdog == nil)
+        store.stopWatchdog(roomId: a.id)
+        let step = TaskTodoItem(title: "提交完整报告", status: .inProgress, assigneeHandle: one.handle)
+        store.rooms[0].todos = [step]
+        store.sendUserMessage("@one 请先告诉我还有哪些资料需要提供")
+        try await waitUntil { !store.anyAgentBusyInCurrentRoom }
+        checkEqual(store.currentRoom?.todos, [step])
+        store.agents[0].customCommandTemplate = "printf '%s\\n' '[[TODO-DONE: \(step.id.uuidString)]]'"
+        store.dispatchTodoItem(step, in: b.id)
+        try await waitUntil { !store.anyAgentBusyInCurrentRoom }
+        checkEqual(store.currentRoom?.todos?.first?.id, step.id)
+        checkEqual(store.currentRoom?.todos?.first?.status, .done)
+        print("PASS room-bound Watchdog and Todo completion")
+
+        store.rooms[0].messages = (0..<24).map { index in
+            ChatMessage(senderType: .user, senderName: "Tester",
+                        content: (index == 0 ? "EARLIEST_CONSTRAINT" : "") + String(repeating: "文x", count: 800))
+        }
+        store.rooms[0].compressedUpToCount = 24
+        store.rooms[0].agentSessions = [one.id: "previous-session"]
+        store.agents[0].customCommandTemplate = "printf failed; exit 1"
+        store.compressCurrentRoomContext()
+        try await waitUntil { !store.anyAgentBusyInCurrentRoom }
+        check(store.currentRoom?.verifiedCompressionThrough == nil)
+        checkEqual(store.currentRoom?.agentSessions[one.id], "previous-session")
+        store.agents[0].customCommandTemplate = "case {{prompt}} in *EARLIEST_CONSTRAINT*) printf EARLIEST_CONSTRAINT;; *) printf missing;; esac"
+        store.compressCurrentRoomContext()
+        try await waitUntil { !store.anyAgentBusyInCurrentRoom }
+        let brief = await WorkspaceManager.shared.readWorkspaceBriefAsync(in: try require(store.currentRoom))
+        checkEqual(brief, "EARLIEST_CONSTRAINT")
+        checkEqual(store.currentRoom?.verifiedCompressionThrough, 24)
+        check(store.currentRoom?.agentSessions.isEmpty == true)
+        check(store.usageEntries.contains { $0.purpose == .compression && $0.usageReported == false })
+        await store.prepareToQuit()
+        print("PASS compaction covers early messages and preserves sessions on failure")
+    }
+
+    @MainActor private func waitUntil(_ predicate: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        check(predicate())
     }
 
     func testPartialCLIFailure() async throws {
@@ -43,6 +201,48 @@ final class StabilityTests {
                                                onStreamDelta: { _ in }, onActivity: { _ in })
         checkEqual(result.finalText, "partial")
         check(result.errorKind != .none)
+    }
+
+    func testDriverEventContracts() async throws {
+        let fixtures: [(DriverType, String)] = [
+            (.agyCLI, """
+                {"event":"step_update","step_update":{"conversation_id":"fixture-session","step_type":"agent_response","text_delta":"hello"}}
+                {"event":"result","result":{"status":"OK","usage":{"input_tokens":12,"output_tokens":3}}}
+                """),
+            (.codexCLI, """
+                {"type":"thread.started","thread_id":"fixture-session"}
+                {"type":"item.completed","item":{"id":"message","type":"agent_message","text":"hello"}}
+                {"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":3}}
+                """),
+            (.opencodeCLI, """
+                {"type":"step_start","sessionID":"fixture-session"}
+                {"type":"text","part":{"type":"text","text":"hello"}}
+                {"type":"step_finish","part":{"reason":"stop","tokens":{"input":10,"output":3,"cache":{"read":2}}}}
+                """)
+        ]
+        let root = try fixture()
+        for (driver, events) in fixtures {
+            let executable = root.appendingPathComponent(driver.rawValue)
+            let script = """
+                #!/bin/sh
+                printf '%s\\n' '\(events)'
+                """
+            try Data(script.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            var agent = AgentConfig.defaultRoster()[0]
+            agent.driver = driver
+            agent.binaryPath = executable.path
+            let result = await CLIRunner.shared.run(agent: agent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+                                                   permissionMode: .safe, handle: ActiveRunHandle(agentId: agent.id, roomId: UUID()),
+                                                   onStreamDelta: { _ in }, onActivity: { _ in })
+            if result.errorKind != .none {
+                throw LocalSQLite.Failure(message: "\(driver.rawValue): \(result.errorMessage ?? "fixture failed")")
+            }
+            checkEqual(result.sessionId, "fixture-session")
+            checkEqual(result.finalText, "hello")
+            checkEqual(result.usage?.inputTokens, 12)
+            checkEqual(result.usage?.outputTokens, 3)
+        }
     }
 
     func testWorkspacePermissions() throws {
