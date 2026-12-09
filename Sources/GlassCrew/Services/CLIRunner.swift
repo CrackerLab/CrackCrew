@@ -8,7 +8,7 @@ final class ActiveRunHandle: @unchecked Sendable {
 
     private let lock = NSLock()
     private var process: Process?
-    private var urlTask: URLSessionDataTask?
+    private var cancelNetwork: (() -> Void)?
     private var _isCancelled = false
     private var _killedByWatchdog = false
     private var _lastOutputAt: Date = Date()
@@ -29,6 +29,18 @@ final class ActiveRunHandle: @unchecked Sendable {
         if cancelled {
             terminateProcess(process)
         }
+    }
+
+    func attachNetwork(_ cancel: @escaping () -> Void) {
+        let alreadyCancelled = lock.withLock {
+            cancelNetwork = cancel
+            return _isCancelled
+        }
+        if alreadyCancelled { cancel() }
+    }
+
+    func detachNetwork() {
+        lock.withLock { cancelNetwork = nil }
     }
 
     func recordActivity(_ text: String) {
@@ -77,10 +89,10 @@ final class ActiveRunHandle: @unchecked Sendable {
         _isCancelled = true
         if byWatchdog { _killedByWatchdog = true }
         let proc = process
-        let task = urlTask
+        let stopNetwork = cancelNetwork
         lock.unlock()
 
-        task?.cancel()
+        stopNetwork?()
         if let proc = proc {
             terminateProcess(proc)
         }
@@ -100,19 +112,15 @@ final class ActiveRunHandle: @unchecked Sendable {
     }
 
     private func terminateProcess(_ proc: Process) {
-        guard proc.isRunning else { return }
-        let pid = proc.processIdentifier
-        proc.terminate()
+        Subprocess.signal(proc, SIGTERM)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
-            if proc.isRunning && pid > 0 {
-                kill(pid, SIGKILL)
-            }
+            Subprocess.signal(proc, SIGKILL)
         }
     }
 }
 
 /// Executes agy, codex, opencode, custom CLI, and OpenAI-compatible API calls with live streaming.
-final class CLIRunner {
+final class CLIRunner: Sendable {
     static let shared = CLIRunner()
 
     private init() {}
@@ -128,15 +136,23 @@ final class CLIRunner {
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void
     ) async -> RunnerResult {
+        guard !handle.isCancelled, !Task.isCancelled else {
+            return RunnerResult(finalText: "", sessionId: sessionId, activities: [], errorKind: .cancelled,
+                                errorMessage: "已停止", durationSeconds: 0)
+        }
         switch agent.driver {
         case .openAIAPI:
-            return await runOpenAIAPI(
-                agent: agent,
-                prompt: prompt,
-                handle: handle,
-                onStreamDelta: onStreamDelta,
-                onActivity: onActivity
-            )
+            let task = Task {
+                await runOpenAIAPI(agent: agent, prompt: prompt, handle: handle,
+                                   onStreamDelta: onStreamDelta, onActivity: onActivity)
+            }
+            handle.attachNetwork { task.cancel() }
+            defer { handle.detachNetwork() }
+            return await withTaskCancellationHandler {
+                await task.value
+            } onCancel: {
+                handle.cancel()
+            }
         case .agyCLI, .codexCLI, .opencodeCLI, .customCLI:
             return await runLocalCLI(
                 agent: agent,
@@ -283,213 +299,159 @@ final class CLIRunner {
             return missingBinaryResult("内部驱动路由错误。", start: start)
         }
 
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executablePath)
-                process.arguments = arguments
-                process.currentDirectoryURL = workingDirectory
-                process.environment = EnvironmentResolver.shared.resolvedEnvironment()
-
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-
-                let stdinPipe = Pipe()
-                if stdinPrompt != nil {
-                    process.standardInput = stdinPipe
-                } else {
-                    process.standardInput = FileHandle.nullDevice
-                }
-
-                let parser = StreamEventParser(driver: agent.driver)
-                let stateLock = NSLock()
-                var capturedActivities: [ToolActivity] = []
-                var rawStderr = ""
-                var stdoutLineBuffer = Data()
-
-                stdoutPipe.fileHandleForReading.readabilityHandler = { fh in
-                    let data = fh.availableData
-                    if data.isEmpty {
-                        fh.readabilityHandler = nil
-                        return
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer {
+                        if let codexLastMsgURL { try? FileManager.default.removeItem(at: codexLastMsgURL) }
                     }
-                    stateLock.lock()
-                    stdoutLineBuffer.append(data)
-                    let lines = Self.drainLines(from: &stdoutLineBuffer)
-                    stateLock.unlock()
+                    let environment = EnvironmentResolver.shared.resolvedEnvironment()
+                    var launchURL = URL(fileURLWithPath: executablePath)
+                    var launchArguments = arguments
+                    if effectiveMode != .turbo && (agent.driver == .opencodeCLI || agent.driver == .customCLI) {
+                        guard let profile = WorkspaceSandbox.profile(mode: effectiveMode, directory: workingDirectory,
+                                                                     driver: agent.driver, environment: environment) else {
+                            continuation.resume(returning: self.missingBinaryResult("这个成员无法启用当前权限档位。请检查系统沙盒是否可用。", start: start))
+                            return
+                        }
+                        launchURL = WorkspaceSandbox.executable
+                        launchArguments = ["-p", profile, executablePath] + arguments
+                    }
 
-                    for line in lines {
+                    let parser = StreamEventParser(driver: agent.driver)
+                    var capturedActivities: [ToolActivity] = []
+                    var rawStderr = Data()
+                    var stdoutLineBuffer = Data()
+                    func consume(_ line: String) {
                         let parsed = parser.consume(line: line)
                         if let delta = parsed.textDelta, !delta.isEmpty {
                             handle.appendOutput(delta)
                             onStreamDelta(delta)
                         }
-                        if let act = parsed.activity, !act.isEmpty {
-                            handle.recordActivity(act)
-                            stateLock.lock()
-                            capturedActivities.append(ToolActivity(label: act))
-                            stateLock.unlock()
-                            onActivity(act)
+                        if let activity = parsed.activity, !activity.isEmpty {
+                            handle.recordActivity(activity)
+                            capturedActivities.append(ToolActivity(label: activity))
+                            onActivity(activity)
                         }
                     }
-                }
 
-                stderrPipe.fileHandleForReading.readabilityHandler = { fh in
-                    let data = fh.availableData
-                    if data.isEmpty {
-                        fh.readabilityHandler = nil
+                    let execution: Subprocess.Result
+                    do {
+                        guard !handle.isCancelled else {
+                            continuation.resume(returning: RunnerResult(finalText: "", sessionId: sessionId, activities: [],
+                                                                         errorKind: .cancelled, errorMessage: "已停止",
+                                                                         durationSeconds: Date().timeIntervalSince(start)))
+                            return
+                        }
+                        execution = try Subprocess.run(
+                            executable: launchURL, arguments: launchArguments, directory: workingDirectory,
+                            environment: environment, input: stdinPrompt.map { Data($0.utf8) },
+                            onLaunch: { handle.attach(process: $0) },
+                            stdout: { data in
+                                stdoutLineBuffer.append(data)
+                                for line in Self.drainLines(from: &stdoutLineBuffer) { consume(line) }
+                            },
+                            stderr: { data in
+                                rawStderr.append(data)
+                                if rawStderr.count > 64 * 1024 { rawStderr = Data(rawStderr.suffix(64 * 1024)) }
+                                handle.appendStderr(String(decoding: data, as: UTF8.self))
+                            }
+                        )
+                        if !stdoutLineBuffer.isEmpty {
+                            consume(String(decoding: stdoutLineBuffer, as: UTF8.self))
+                        }
+                    } catch {
+                        continuation.resume(returning: RunnerResult(
+                            finalText: parser.finalAccumulatedText(), sessionId: parser.capturedSessionId ?? sessionId,
+                            activities: capturedActivities, errorKind: .generic,
+                            errorMessage: "启动或读取 CLI 失败：\(error.localizedDescription)",
+                            durationSeconds: Date().timeIntervalSince(start)
+                        ))
                         return
                     }
-                    if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                        handle.appendStderr(text)
-                        stateLock.lock()
-                        rawStderr += text
-                        stateLock.unlock()
-                    }
-                }
 
-                do {
-                    try process.run()
-                    handle.attach(process: process)
-
-                    if let promptStr = stdinPrompt, let data = promptStr.data(using: .utf8) {
-                        stdinPipe.fileHandleForWriting.write(data)
-                        try? stdinPipe.fileHandleForWriting.close()
+                    var finalText = parser.finalAccumulatedText()
+                    if let tmpURL = codexLastMsgURL {
+                        if let saved = try? String(contentsOf: tmpURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                           !saved.isEmpty {
+                            finalText = saved
+                        }
                     }
 
-                    process.waitUntilExit()
-                } catch {
-                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                    stderrPipe.fileHandleForReading.readabilityHandler = nil
                     let elapsed = Date().timeIntervalSince(start)
-                    continuation.resume(returning: RunnerResult(
-                        finalText: "",
-                        sessionId: sessionId,
-                        activities: capturedActivities,
-                        errorKind: .generic,
-                        errorMessage: "启动 CLI 失败：\(error.localizedDescription)",
-                        durationSeconds: elapsed
-                    ))
-                    return
-                }
-
-                stdoutPipe.fileHandleForReading.readabilityHandler = nil
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-
-                // Drain any remaining stdout/stderr bytes after process exit
-                let remOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                stateLock.lock()
-                if !remOut.isEmpty {
-                    stdoutLineBuffer.append(remOut)
-                }
-                let remainingData = stdoutLineBuffer
-                stdoutLineBuffer.removeAll()
-                stateLock.unlock()
-
-                if !remainingData.isEmpty, let tail = String(data: remainingData, encoding: .utf8) {
-                    for line in tail.split(separator: "\n", omittingEmptySubsequences: true) {
-                        let parsed = parser.consume(line: String(line))
-                        if let delta = parsed.textDelta, !delta.isEmpty {
-                            handle.appendOutput(delta)
-                            onStreamDelta(delta)
+                    let exitCode = execution.status
+                    let resolvedModelId: String? = {
+                        if let captured = parser.capturedModel, !captured.isEmpty {
+                            return captured
                         }
-                        if let act = parsed.activity, !act.isEmpty {
-                            stateLock.lock()
-                            capturedActivities.append(ToolActivity(label: act))
-                            stateLock.unlock()
-                            onActivity(act)
+                        if !trimmedModel.isEmpty {
+                            return trimmedModel
                         }
+                        let eff = ModelCatalogService.shared.effectiveModelId(for: agent).modelId
+                        return eff.isEmpty ? nil : eff
+                    }()
+                    let resolvedEffort: String? = {
+                        if !trimmedEffort.isEmpty { return trimmedEffort }
+                        let eff = ModelCatalogService.shared.effectiveReasoningEffort(for: agent).level
+                        return eff.isEmpty ? nil : eff
+                    }()
+
+                    let capturedUsage = parser.capturedUsage
+
+                    if handle.isCancelled {
+                        continuation.resume(returning: RunnerResult(
+                            finalText: finalText,
+                            sessionId: parser.capturedSessionId ?? sessionId,
+                            activities: capturedActivities,
+                            errorKind: .cancelled,
+                            errorMessage: handle.killedByWatchdog ? "已被定时监工切断" : "已手动停止",
+                            durationSeconds: elapsed,
+                            resolvedModel: resolvedModelId,
+                            resolvedReasoningEffort: resolvedEffort,
+                            usage: capturedUsage
+                        ))
+                        return
                     }
-                }
 
-                let remErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                if let text = String(data: remErr, encoding: .utf8), !text.isEmpty {
-                    stateLock.lock()
-                    rawStderr += text
-                    stateLock.unlock()
-                }
+                    let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let parserErr = parser.capturedError
 
-                var finalText = parser.finalAccumulatedText()
-                if let tmpURL = codexLastMsgURL {
-                    if let saved = try? String(contentsOf: tmpURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-                       !saved.isEmpty {
-                        finalText = saved
+                    if exitCode != 0 || parserErr != nil || execution.outputTruncated {
+                        let combinedErr = [parserErr, execution.outputTruncated ? "子进程结束后输出流未正常关闭" : nil,
+                                           String(decoding: rawStderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)]
+                            .compactMap { $0 }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                        let kind = Self.classifyError(combinedErr)
+                        continuation.resume(returning: RunnerResult(
+                            finalText: trimmedFinal,
+                            sessionId: parser.capturedSessionId ?? sessionId,
+                            activities: capturedActivities,
+                            errorKind: kind,
+                            errorMessage: Self.humanReadableError(kind: kind, raw: combinedErr, exitCode: exitCode),
+                            durationSeconds: elapsed,
+                            resolvedModel: resolvedModelId,
+                            resolvedReasoningEffort: resolvedEffort,
+                            usage: capturedUsage
+                        ))
+                        return
                     }
-                    try? FileManager.default.removeItem(at: tmpURL)
-                }
 
-                let elapsed = Date().timeIntervalSince(start)
-                let exitCode = process.terminationStatus
-                let resolvedModelId: String? = {
-                    if let captured = parser.capturedModel, !captured.isEmpty {
-                        return captured
-                    }
-                    if !trimmedModel.isEmpty {
-                        return trimmedModel
-                    }
-                    let eff = ModelCatalogService.shared.effectiveModelId(for: agent).modelId
-                    return eff.isEmpty ? nil : eff
-                }()
-                let resolvedEffort: String? = {
-                    if !trimmedEffort.isEmpty { return trimmedEffort }
-                    let eff = ModelCatalogService.shared.effectiveReasoningEffort(for: agent).level
-                    return eff.isEmpty ? nil : eff
-                }()
-
-                let capturedUsage = parser.capturedUsage
-
-                if handle.isCancelled {
                     continuation.resume(returning: RunnerResult(
-                        finalText: finalText,
+                        finalText: trimmedFinal,
                         sessionId: parser.capturedSessionId ?? sessionId,
                         activities: capturedActivities,
-                        errorKind: .cancelled,
-                        errorMessage: handle.killedByWatchdog ? "已被定时监工切断" : "已手动停止",
+                        errorKind: .none,
+                        errorMessage: nil,
                         durationSeconds: elapsed,
                         resolvedModel: resolvedModelId,
                         resolvedReasoningEffort: resolvedEffort,
                         usage: capturedUsage
                     ))
-                    return
                 }
-
-                let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let parserErr = parser.capturedError
-
-                if trimmedFinal.isEmpty && (exitCode != 0 || parserErr != nil) {
-                    let combinedErr = [parserErr, rawStderr.trimmingCharacters(in: .whitespacesAndNewlines)]
-                        .compactMap { $0 }
-                        .filter { !$0.isEmpty }
-                        .joined(separator: "\n")
-                    let kind = Self.classifyError(combinedErr)
-                    continuation.resume(returning: RunnerResult(
-                        finalText: "",
-                        sessionId: parser.capturedSessionId ?? sessionId,
-                        activities: capturedActivities,
-                        errorKind: kind,
-                        errorMessage: Self.humanReadableError(kind: kind, raw: combinedErr, exitCode: exitCode),
-                        durationSeconds: elapsed,
-                        resolvedModel: resolvedModelId,
-                        resolvedReasoningEffort: resolvedEffort,
-                        usage: capturedUsage
-                    ))
-                    return
-                }
-
-                continuation.resume(returning: RunnerResult(
-                    finalText: trimmedFinal,
-                    sessionId: parser.capturedSessionId ?? sessionId,
-                    activities: capturedActivities,
-                    errorKind: .none,
-                    errorMessage: nil,
-                    durationSeconds: elapsed,
-                    resolvedModel: resolvedModelId,
-                    resolvedReasoningEffort: resolvedEffort,
-                    usage: capturedUsage
-                ))
             }
+        } onCancel: {
+            handle.cancel()
         }
     }
 
@@ -508,7 +470,8 @@ final class CLIRunner {
         while base.hasSuffix("/") { base.removeLast() }
         let endpoint = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
 
-        guard let url = URL(string: endpoint) else {
+        guard let url = URL(string: endpoint), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), url.host != nil else {
             return missingBinaryResult("API Base URL 无效：\(endpoint)", start: start)
         }
         guard !agent.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -540,11 +503,15 @@ final class CLIRunner {
         var accumulated = ""
         var reportedModel: String? = nil
         var apiUsage: TokenUsageSnapshot? = nil
+        var finished = false
         do {
             let (bytes, response) = try await URLSession.shared.bytes(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 var errBody = ""
-                for try await line in bytes.lines { errBody += line }
+                for try await line in bytes.lines {
+                    errBody += line
+                    if errBody.utf8.count >= 4096 { break }
+                }
                 let kind: RunnerErrorKind = http.statusCode == 429 ? .rateLimited : (http.statusCode == 401 || http.statusCode == 403 ? .authExpired : .generic)
                 return RunnerResult(
                     finalText: "",
@@ -572,9 +539,24 @@ final class CLIRunner {
                 }
                 guard line.hasPrefix("data:") else { continue }
                 let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if payloadStr == "[DONE]" { break }
+                if payloadStr == "[DONE]" {
+                    finished = true
+                    break
+                }
                 guard let data = payloadStr.data(using: .utf8),
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                if let error = json["error"] {
+                    let message = (error as? [String: Any])?["message"] as? String ?? String(describing: error)
+                    let kind = Self.classifyError(message)
+                    return RunnerResult(finalText: accumulated, sessionId: nil, activities: [], errorKind: kind,
+                                        errorMessage: Self.humanReadableError(kind: kind, raw: message, exitCode: 0),
+                                        durationSeconds: Date().timeIntervalSince(start), resolvedModel: reportedModel ?? requestedModel,
+                                        usage: apiUsage)
+                }
+                if let choices = json["choices"] as? [[String: Any]],
+                   let reason = choices.first?["finish_reason"] as? String, !reason.isEmpty {
+                    finished = true
+                }
                 if reportedModel == nil, let m = json["model"] as? String, !m.isEmpty {
                     reportedModel = m
                 }
@@ -611,20 +593,20 @@ final class CLIRunner {
                 finalText: accumulated.trimmingCharacters(in: .whitespacesAndNewlines),
                 sessionId: nil,
                 activities: [],
-                errorKind: .none,
-                errorMessage: nil,
+                errorKind: finished ? .none : .network,
+                errorMessage: finished ? nil : "API 输出在结束前断开，已保留收到的内容。",
                 durationSeconds: Date().timeIntervalSince(start),
                 resolvedModel: reportedModel ?? requestedModel,
                 usage: apiUsage
             )
         } catch {
-            let kind: RunnerErrorKind = handle.isCancelled ? .cancelled : .network
+            let kind: RunnerErrorKind = (handle.isCancelled || Task.isCancelled) ? .cancelled : .network
             return RunnerResult(
                 finalText: accumulated,
                 sessionId: nil,
                 activities: [],
                 errorKind: kind,
-                errorMessage: handle.isCancelled ? "已停止" : "网络连接失败：\(error.localizedDescription)",
+                errorMessage: kind == .cancelled ? "已停止" : "网络连接失败：\(error.localizedDescription)",
                 durationSeconds: Date().timeIntervalSince(start)
             )
         }
@@ -646,14 +628,14 @@ final class CLIRunner {
     private static func drainLines(from buffer: inout Data) -> [String] {
         var result: [String] = []
         let newline = UInt8(ascii: "\n")
-        while let idx = buffer.firstIndex(of: newline) {
-            let lineData = buffer[..<idx]
-            buffer.removeSubrange(...idx)
-            if let str = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !str.isEmpty {
-                result.append(str)
-            }
+        var start = buffer.startIndex
+        for end in buffer.indices where buffer[end] == newline {
+            let line = String(decoding: buffer[start..<end], as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { result.append(line) }
+            start = buffer.index(after: end)
         }
+        buffer.removeSubrange(buffer.startIndex..<start)
         return result
     }
 

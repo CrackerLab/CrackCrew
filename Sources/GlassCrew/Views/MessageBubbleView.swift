@@ -1,5 +1,18 @@
 import SwiftUI
 
+struct LiveMessageBubble: View {
+    @ObservedObject var live: LiveChatMessage
+    let agent: AgentConfig?
+    let isOrchestrator: Bool
+    let onOpenFile: (FileCardItem) -> Void
+    let onVisibleOutput: () -> Void
+
+    var body: some View {
+        MessageBubbleView(message: live.message, agent: agent, isOrchestrator: isOrchestrator, onOpenFile: onOpenFile)
+            .onReceive(live.$message.dropFirst()) { _ in onVisibleOutput() }
+    }
+}
+
 struct MessageBubbleView: View {
     let message: ChatMessage
     let agent: AgentConfig?
@@ -367,14 +380,29 @@ struct MessageBubbleView: View {
 
     // MARK: - Formatting Helpers
 
+    private final class FormattedMessage {
+        let text: AttributedString
+        init(_ text: AttributedString) { self.text = text }
+    }
+
+    private static let formattedMessages: NSCache<NSString, FormattedMessage> = {
+        let cache = NSCache<NSString, FormattedMessage>()
+        cache.countLimit = 160
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
     private func markdownAttributed(_ text: String) -> AttributedString {
-        if let parsed = try? AttributedString(
+        let key = text as NSString
+        if !message.isStreaming, let cached = Self.formattedMessages.object(forKey: key) { return cached.text }
+        let formatted = (try? AttributedString(
             markdown: text,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return parsed
+        )) ?? AttributedString(text)
+        if !message.isStreaming {
+            Self.formattedMessages.setObject(FormattedMessage(formatted), forKey: key, cost: text.utf8.count * 3)
         }
-        return AttributedString(text)
+        return formatted
     }
 
     private func formatTime(_ date: Date) -> String {

@@ -23,9 +23,12 @@ struct GalaxyView: View {
 
     @State private var selectedNode: GalaxyNode? = nil
     @State private var hoveredNodeId: String? = nil
-    @State private var isReindexing: Bool = false
+    private var isReindexing: Bool { store.isGalaxyRefreshing }
 
     @State private var quadtree: GalaxyQuadtree? = nil
+    @State private var edgeIndex: GalaxyEdgeIndex?
+    @State private var indexedNodes: [String: GalaxyNode] = [:]
+    @State private var spatialTask: Task<Void, Never>?
     @State private var searchTask: Task<Void, Never>? = nil
 
     // Deterministic ambient dust for serene Apple Astronomy feel
@@ -139,7 +142,7 @@ struct GalaxyView: View {
         .onAppear {
             rebuildQuadtree()
             let indexedTaskCount = snapshot.nodes.filter { $0.kind == .task }.count
-            if snapshot.nodes.isEmpty || indexedTaskCount != store.rooms.count {
+            if !isReindexing && (snapshot.nodes.isEmpty || indexedTaskCount != store.rooms.count) {
                 triggerReindex()
             }
         }
@@ -665,14 +668,14 @@ struct GalaxyView: View {
         var focusNeighbors: Set<String> = []
         if let fId = focusId {
             focusNeighbors.insert(fId)
-            for e in snapshot.edges {
+            for e in edgeIndex?.incident(to: fId) ?? snapshot.edges {
                 if e.sourceId == fId { focusNeighbors.insert(e.targetId) }
                 if e.targetId == fId { focusNeighbors.insert(e.sourceId) }
             }
         }
 
         // 4. Draw Constellation Edges
-        for edge in snapshot.edges {
+        for edge in edgeIndex?.visible(Set(visibleMap.keys)) ?? snapshot.edges {
             guard let a = visibleMap[edge.sourceId], let b = visibleMap[edge.targetId] else { continue }
             let pa = worldToScreen(a.posX, a.posY, size: size)
             let pb = worldToScreen(b.posX, b.posY, size: size)
@@ -795,9 +798,10 @@ struct GalaxyView: View {
     }
 
     private func connectedNeighbors(of node: GalaxyNode) -> [(node: GalaxyNode, relation: String)] {
-        let map = Dictionary(uniqueKeysWithValues: snapshot.nodes.map { ($0.id, $0) })
+        let map = indexedNodes.isEmpty
+            ? Dictionary(snapshot.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) : indexedNodes
         var out: [(GalaxyNode, String)] = []
-        for e in snapshot.edges {
+        for e in edgeIndex?.incident(to: node.id) ?? snapshot.edges {
             if e.sourceId == node.id, let target = map[e.targetId] {
                 out.append((target, e.relation))
             } else if e.targetId == node.id, let src = map[e.sourceId] {
@@ -808,25 +812,28 @@ struct GalaxyView: View {
     }
 
     private func rebuildQuadtree() {
-        let tree = GalaxyQuadtree(bounds: .init(minX: -5000, minY: -5000, maxX: 5000, maxY: 5000), capacity: 24)
-        for n in snapshot.nodes {
-            tree.insert(n)
+        spatialTask?.cancel()
+        let current = snapshot
+        quadtree = nil
+        edgeIndex = nil
+        indexedNodes = [:]
+        let build = Task.detached(priority: .utility) {
+            let tree = GalaxyQuadtree(bounds: .init(minX: -5000, minY: -5000, maxX: 5000, maxY: 5000), capacity: 24)
+            for n in current.nodes { tree.insert(n) }
+            let map = Dictionary(current.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            return (tree, GalaxyEdgeIndex(edges: current.edges), map)
         }
-        quadtree = tree
+        spatialTask = Task {
+            let (tree, index, map) = await build.value
+            guard !Task.isCancelled, snapshot.indexedAt == current.indexedAt else { return }
+            quadtree = tree
+            edgeIndex = index
+            indexedNodes = map
+        }
     }
 
     private func triggerReindex() {
-        guard !isReindexing else { return }
-        isReindexing = true
-        let rooms = store.rooms
-        Task {
-            let snap = await GalaxyRAGEngine.shared.rebuildIndexAsync(rooms: rooms)
-            await MainActor.run {
-                store.galaxySnapshot = snap
-                isReindexing = false
-                rebuildQuadtree()
-            }
-        }
+        store.refreshGalaxyIndexInBackground()
     }
 
     private func runDebouncedSearch(_ q: String) {
@@ -840,9 +847,8 @@ struct GalaxyView: View {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
             let hits = await GalaxyRAGEngine.shared.searchAsync(query: trimmed, limit: 8)
-            await MainActor.run {
-                self.searchHits = hits
-            }
+            guard !Task.isCancelled else { return }
+            self.searchHits = hits
         }
     }
 

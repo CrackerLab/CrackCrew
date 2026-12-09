@@ -52,9 +52,9 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.cracker.crackcrew</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>7</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.0</string>
+    <string>0.6.1</string>
     <key>CFBundleExecutable</key>
     <string>CrackCrew</string>
     <key>CFBundlePackageType</key>

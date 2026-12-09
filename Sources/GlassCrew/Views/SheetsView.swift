@@ -309,6 +309,7 @@ struct WatchdogSetupSheet: View {
     @State private var intervalMinutes: Int = 60
     @State private var maxRestarts: Int = 3
     @State private var goalText: String = ""
+    @State private var localFirst = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -355,6 +356,7 @@ struct WatchdogSetupSheet: View {
                     Text("每 2 小时").tag(120)
                 }
                 Stepper("最大自动重启：\(maxRestarts) 次", value: $maxRestarts, in: 1...10)
+                Toggle("先检查本机活动，异常时交给模型复核", isOn: $localFirst)
                 TextField("任务目标（供监工判断是否偏离）", text: $goalText, axis: .vertical)
                     .lineLimit(2...4)
             }
@@ -377,7 +379,8 @@ struct WatchdogSetupSheet: View {
                         supervisorAgentId: supervisorId,
                         intervalMinutes: intervalMinutes,
                         maxRestarts: maxRestarts,
-                        goal: goal
+                        goal: goal,
+                        localFirst: localFirst
                     )
                     dismiss()
                 } label: {
@@ -403,6 +406,7 @@ struct WatchdogSetupSheet: View {
                 intervalMinutes = existing.intervalMinutes
                 maxRestarts = existing.maxRestarts
                 goalText = existing.originalGoal
+                localFirst = existing.localFirst ?? false
             } else {
                 let enabled = store.agents.filter(\.isEnabled)
                 targetId = enabled.first?.id ?? "neon"

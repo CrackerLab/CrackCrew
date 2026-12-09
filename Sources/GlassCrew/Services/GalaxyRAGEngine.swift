@@ -90,7 +90,7 @@ struct GalaxySnapshot {
 
 // MARK: - Spatial Quadtree for 120fps Viewport Culling (10,000+ Nodes)
 
-final class GalaxyQuadtree {
+final class GalaxyQuadtree: @unchecked Sendable {
     struct Rect {
         let minX: Double, minY: Double, maxX: Double, maxY: Double
         func contains(x: Double, y: Double) -> Bool {
@@ -172,6 +172,38 @@ final class GalaxyQuadtree {
     }
 }
 
+struct GalaxyEdgeIndex: Sendable {
+    private let edges: [GalaxyEdge]
+    private let outgoing: [String: [Int]]
+    private let incoming: [String: [Int]]
+
+    init(edges: [GalaxyEdge]) {
+        self.edges = edges
+        var outgoing: [String: [Int]] = [:]
+        var incoming: [String: [Int]] = [:]
+        for (index, edge) in edges.enumerated() {
+            outgoing[edge.sourceId, default: []].append(index)
+            incoming[edge.targetId, default: []].append(index)
+        }
+        self.outgoing = outgoing
+        self.incoming = incoming
+    }
+
+    func visible(_ ids: Set<String>) -> [GalaxyEdge] {
+        var indices: [Int] = []
+        for id in ids {
+            for index in outgoing[id, default: []] where ids.contains(edges[index].targetId) {
+                indices.append(index)
+            }
+        }
+        return indices.sorted().map { edges[$0] }
+    }
+
+    func incident(to id: String) -> [GalaxyEdge] {
+        (outgoing[id, default: []] + incoming[id, default: []]).sorted().map { edges[$0] }
+    }
+}
+
 // MARK: - Production Local Hybrid RAG + Multi-Hop PPR Engine (Single-File SQLite)
 
 /// Combines:
@@ -184,26 +216,30 @@ final class GalaxyRAGEngine: @unchecked Sendable {
     static let shared = GalaxyRAGEngine()
 
     private let dbURL: URL
+    private let workspace: WorkspaceManager
     private let queue = DispatchQueue(label: "com.cracker.glasscrew.galaxy-rag", qos: .utility)
-    private var db: OpaquePointer?
+    private let preparationQueue = DispatchQueue(label: "com.cracker.glasscrew.galaxy-preparation", qos: .utility)
+    private var connection: LocalSQLite?
+    private var db: OpaquePointer? { connection?.handle }
+    private var publishedRows: [String: PreparedRow]?
+    private var indexedRooms: [UUID: [RawDraftNode]] = [:]
+    private var indexedMemory: (String, [RawDraftNode])?
+    private var semanticCache: SemanticCache?
+    private var indexedSkills: [String: (Date, RawDraftNode)] = [:]
+    private var cachedNodeById: [String: GalaxyNode] = [:]
 
     private let vectorDim = 128
     private var cachedSnapshot: GalaxySnapshot = GalaxySnapshot(nodes: [], edges: [], clusters: [], indexedAt: .distantPast)
     private var cachedVectors: [String: [Float]] = [:]
     private var cachedAdjacency: [String: [(String, Double)]] = [:]
 
-    private init() {
-        let root = WorkspaceManager.shared.rootURL
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        self.dbURL = root.appendingPathComponent("galaxy.db")
-        queue.sync {
+    init(workspace: WorkspaceManager = .shared) {
+        self.workspace = workspace
+        dbURL = workspace.rootURL.appendingPathComponent("galaxy.db")
+        queue.async { [self] in
             openAndBootstrapDatabase()
             loadCacheFromDB()
         }
-    }
-
-    deinit {
-        if let db { sqlite3_close(db) }
     }
 
     // MARK: - Public Async API
@@ -217,11 +253,19 @@ final class GalaxyRAGEngine: @unchecked Sendable {
     }
 
     /// Incrementally re-indexes ~/GlassCrew/MEMORY.md, ~/GlassCrew/Skills/, and all TaskRooms & workspace docs.
-    func rebuildIndexAsync(rooms: [TaskRoom]) async -> GalaxySnapshot {
+    func rebuildIndexAsync(rooms: [TaskRoom], changedRoomIDs: Set<UUID>? = nil) async -> GalaxySnapshot {
         await withCheckedContinuation { cont in
-            queue.async { [self] in
-                performFullSync(rooms: rooms)
-                cont.resume(returning: cachedSnapshot)
+            preparationQueue.async { [self] in
+                let prepared = prepareGraph(rooms: rooms, changedRoomIDs: changedRoomIDs)
+                queue.async { [self] in
+                    if connection == nil { openAndBootstrapDatabase() }
+                    do {
+                        try publish(prepared)
+                    } catch {
+                        NSLog("CrackCrew galaxy index transaction failed: %@", error.localizedDescription)
+                    }
+                    cont.resume(returning: cachedSnapshot)
+                }
             }
         }
     }
@@ -257,8 +301,8 @@ final class GalaxyRAGEngine: @unchecked Sendable {
     // MARK: - SQLite Bootstrap
 
     private func openAndBootstrapDatabase() {
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK else { return }
+        connection = try? LocalSQLite(url: dbURL)
+        guard connection != nil else { return }
 
         execSQL("PRAGMA journal_mode=WAL;")
         execSQL("PRAGMA synchronous=NORMAL;")
@@ -323,7 +367,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
 
     // MARK: - Ingestion, Incremental Graph & Community Clustering
 
-    private struct RawDraftNode {
+    private struct RawDraftNode: Equatable {
         let id: String
         let kind: GalaxyNodeKind
         let title: String
@@ -339,40 +383,81 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         var importance: Double = 1.0
     }
 
-    private func performFullSync(rooms: [TaskRoom]) {
-        let ws = WorkspaceManager.shared
+    private struct PreparedRow: Equatable {
+        let draft: RawDraftNode
+        let node: GalaxyNode
+    }
+
+    private struct SemanticCache {
+        let ids: [String]
+        var sourceTokens: [[String]]
+        var vectors: [[Float]]
+        var keywords: [[String]]
+        var postings: [String: [Int]]
+        var neighbors: [[(Int, Double)]]
+    }
+
+    private struct EdgeKey: Hashable {
+        let first: String
+        let second: String
+    }
+
+    private struct PreparedGraph {
+        let rows: [PreparedRow]
+        let edges: [GalaxyEdge]
+        let clusters: [GalaxyCluster]
+    }
+
+    private func prepareGraph(rooms: [TaskRoom], changedRoomIDs: Set<UUID>?) -> PreparedGraph {
+        let ws = workspace
         let fm = FileManager.default
         var drafts: [RawDraftNode] = []
 
         // 1. Index Global Long-Term Memory (split by markdown headings / bullets into semantic memory stars)
         let memoryText = ws.readGlobalMemory()
-        let memorySections = splitMemoryIntoUnits(memoryText)
-        for (idx, sec) in memorySections.enumerated() {
-            let full = "\(sec.title)\n\(sec.body)"
-            let toks = extractTokens(full)
-            drafts.append(RawDraftNode(
-                id: "mem-\(idx)",
-                kind: .memory,
-                title: sec.title,
-                summary: String(sec.body.prefix(180)),
-                body: sec.body,
-                roomId: nil,
-                filePath: ws.globalMemoryURL.path,
-                updatedAt: Date(),
-                tokens: toks,
-                vector: computeSemanticVector(text: full, tokens: toks),
-                importance: 1.55
-            ))
+        if let indexedMemory, indexedMemory.0 == memoryText {
+            drafts.append(contentsOf: indexedMemory.1)
+        } else {
+            var memoryNodes: [RawDraftNode] = []
+            let memorySections = splitMemoryIntoUnits(memoryText)
+            for (idx, sec) in memorySections.enumerated() {
+                let full = "\(sec.title)\n\(sec.body)"
+                let toks = extractTokens(full)
+                memoryNodes.append(RawDraftNode(
+                    id: "mem-\(idx)",
+                    kind: .memory,
+                    title: sec.title,
+                    summary: String(sec.body.prefix(180)),
+                    body: sec.body,
+                    roomId: nil,
+                    filePath: ws.globalMemoryURL.path,
+                    updatedAt: Date(),
+                    tokens: toks,
+                    vector: computeSemanticVector(text: full, tokens: toks),
+                    importance: 1.55
+                ))
+            }
+
+            indexedMemory = (memoryText, memoryNodes)
+            drafts.append(contentsOf: memoryNodes)
         }
 
         // 2. Index Shared Skills (~/GlassCrew/Skills/*/SKILL.md)
-        for skillName in ws.listSharedSkillNames() {
+        let skillNames = ws.listSharedSkillNames()
+        let currentSkillNames = Set(skillNames)
+        indexedSkills = indexedSkills.filter { currentSkillNames.contains($0.key) }
+        for skillName in skillNames {
             let skillURL = ws.sharedSkillsURL.appendingPathComponent(skillName).appendingPathComponent("SKILL.md")
+            let modified = (try? fm.attributesOfItem(atPath: skillURL.path)[.modificationDate] as? Date) ?? .distantPast
+            if let cached = indexedSkills[skillName], cached.0 == modified {
+                drafts.append(cached.1)
+                continue
+            }
             let raw = (try? String(contentsOf: skillURL, encoding: .utf8)) ?? ""
             let desc = extractSkillDescription(from: raw) ?? "全员共享技能"
             let full = "\(skillName)\n\(desc)\n\(String(raw.prefix(1500)))"
             let toks = extractTokens(full)
-            drafts.append(RawDraftNode(
+            let node = RawDraftNode(
                 id: "skill-\(skillName)",
                 kind: .skill,
                 title: skillName,
@@ -380,24 +465,35 @@ final class GalaxyRAGEngine: @unchecked Sendable {
                 body: String(raw.prefix(2500)),
                 roomId: nil,
                 filePath: skillURL.path,
-                updatedAt: (try? fm.attributesOfItem(atPath: skillURL.path)[.modificationDate] as? Date) ?? Date(),
+                updatedAt: modified,
                 tokens: toks,
                 vector: computeSemanticVector(text: full, tokens: toks),
                 importance: 1.35
-            ))
+            )
+            indexedSkills[skillName] = (modified, node)
+            drafts.append(node)
         }
 
         // 3. Index Task Rooms & Workspace Documents
         let readableExts: Set<String> = ["md", "txt", "json", "csv", "swift", "py", "ts", "js", "html", "yaml", "yml", "toml"]
         let ignoredFiles: Set<String> = ["AGENTS.md", "GEMINI.md", "CLAUDE.md", ".DS_Store"]
 
+        let roomIDs = Set(rooms.map(\.id))
+        indexedRooms = indexedRooms.filter { roomIDs.contains($0.key) }
         for room in rooms {
+            if let changedRoomIDs, !changedRoomIDs.contains(room.id), let cached = indexedRooms[room.id] {
+                drafts.append(contentsOf: cached)
+                continue
+            }
+            let former = indexedRooms[room.id] ?? []
+            let previousDocs = Dictionary(uniqueKeysWithValues: former.dropFirst().map { ($0.id, $0) })
+            var roomDrafts: [RawDraftNode] = []
             let dir = ws.roomDirectory(for: room)
             let briefURL = dir.appendingPathComponent("notes/BRIEF.md")
             let briefText = (try? String(contentsOf: briefURL, encoding: .utf8)) ?? ""
-            let msgDigest = room.messages
-                .filter { $0.senderType != .system }
-                .suffix(8)
+            let msgDigest = room.messages.reversed().lazy
+                .filter { $0.senderType != .system && !$0.isStreaming }
+                .prefix(8).reversed()
                 .map { "\($0.senderName): \(String($0.content.prefix(280)))" }
                 .joined(separator: "\n")
 
@@ -413,7 +509,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
             let full = "\(room.title)\n\(roomBody)"
             let toks = extractTokens(full)
             let roomNodeId = "room-\(room.id.uuidString)"
-            drafts.append(RawDraftNode(
+            roomDrafts.append(RawDraftNode(
                 id: roomNodeId,
                 kind: .task,
                 title: room.title,
@@ -438,8 +534,13 @@ final class GalaxyRAGEngine: @unchecked Sendable {
                           vals.isRegularFile == true else { continue }
                     let name = fileURL.lastPathComponent
                     if ignoredFiles.contains(name) { continue }
-                    let rel = fileURL.path.replacingOccurrences(of: dir.path + "/", with: "")
-                    if rel.hasPrefix(".") { continue }
+                    guard let rel = WorkspaceManager.relativePath(of: fileURL, inside: dir) else { continue }
+                    let id = "doc-\(room.folderName)-\(rel)"
+                    let date = vals.contentModificationDate ?? room.updatedAt
+                    if let cached = previousDocs[id], date == cached.updatedAt, former.first?.title == room.title {
+                        roomDrafts.append(cached)
+                        continue
+                    }
 
                     let ext = fileURL.pathExtension.lowercased()
                     var contentText = ""
@@ -449,29 +550,31 @@ final class GalaxyRAGEngine: @unchecked Sendable {
                     let summary = contentText.isEmpty ? "任务「\(room.title)」附件文件" : cleanOneLine(contentText, limit: 160)
                     let docFull = "\(name) \(room.title)\n\(String(contentText.prefix(2000)))"
                     let docToks = extractTokens(docFull)
-                    drafts.append(RawDraftNode(
-                        id: "doc-\(room.folderName)-\(rel)",
+                    roomDrafts.append(RawDraftNode(
+                        id: id,
                         kind: .doc,
                         title: name,
                         summary: summary,
                         body: String(contentText.prefix(3500)),
                         roomId: room.id.uuidString,
                         filePath: fileURL.path,
-                        updatedAt: vals.contentModificationDate ?? room.updatedAt,
+                        updatedAt: date,
                         tokens: docToks,
                         vector: computeSemanticVector(text: docFull, tokens: docToks),
                         importance: name == "BRIEF.md" ? 1.25 : 0.95
                     ))
                 }
             }
+            indexedRooms[room.id] = roomDrafts
+            drafts.append(contentsOf: roomDrafts)
         }
 
         // 4. Build Structural + Semantic Edges (LightRAG incremental edge construction)
         var edges: [GalaxyEdge] = []
-        var edgeSet: Set<String> = []
+        var edgeSet: Set<EdgeKey> = []
         func addEdge(_ a: String, _ b: String, weight: Double, relation: String) {
             guard a != b else { return }
-            let key = a < b ? "\(a)|\(b)" : "\(b)|\(a)"
+            let key = a < b ? EdgeKey(first: a, second: b) : EdgeKey(first: b, second: a)
             if edgeSet.insert(key).inserted {
                 edges.append(GalaxyEdge(sourceId: a, targetId: b, weight: weight, relation: relation))
             }
@@ -484,44 +587,10 @@ final class GalaxyRAGEngine: @unchecked Sendable {
             }
         }
 
-        // 4b. Semantic & Shared-Keyword Top-K edges (capped at top 3 neighbors per node -> O(N) graph density!)
-        let count = drafts.count
-        let maxSemanticPairs = min(count, 1800) // Guard against O(N^2) on extreme scale; use token inverted index beyond
-        var tokenIndex: [String: [Int]] = [:]
-        for (i, d) in drafts.enumerated() {
-            for tok in Set(d.tokens).prefix(25) {
-                tokenIndex[tok, default: []].append(i)
-            }
-        }
-
-        for i in 0..<count {
-            var candidateIndices: Set<Int> = []
-            if count <= 300 {
-                for j in 0..<count where j != i { candidateIndices.insert(j) }
-            } else {
-                // Fast inverted-index candidate generation (scales cleanly to 50,000+ nodes!)
-                for tok in Set(drafts[i].tokens).prefix(18) {
-                    if let list = tokenIndex[tok], list.count <= 80 {
-                        for idx in list where idx != i { candidateIndices.insert(idx) }
-                    }
-                    if candidateIndices.count >= 60 { break }
-                }
-                if candidateIndices.isEmpty && i < maxSemanticPairs {
-                    for j in max(0, i - 15)..<min(count, i + 15) where j != i { candidateIndices.insert(j) }
-                }
-            }
-
-            var scored: [(Int, Double)] = []
-            let vecA = drafts[i].vector
-            for j in candidateIndices {
-                let sim = dotProductSIMD(vecA, drafts[j].vector)
-                if sim >= 0.30 {
-                    scored.append((j, Double(sim)))
-                }
-            }
-            scored.sort { $0.1 > $1.1 }
-            for (j, sim) in scored.prefix(3) {
-                addEdge(drafts[i].id, drafts[j].id, weight: sim, relation: "语义关联")
+        let semanticNeighbors = updateSemanticNeighbors(drafts)
+        for (i, neighbors) in semanticNeighbors.enumerated() {
+            for (j, similarity) in neighbors {
+                addEdge(drafts[i].id, drafts[j].id, weight: similarity, relation: "语义关联")
             }
         }
 
@@ -534,9 +603,99 @@ final class GalaxyRAGEngine: @unchecked Sendable {
 
         let (clusteredDrafts, clusters, positions) = computeHierarchicalGalaxyLayout(drafts: drafts, edges: edges, degreeMap: degreeMap)
 
-        // 6. Persist atomically into SQLite (nodes + nodes_fts + edges + clusters)
-        persistToSQLite(drafts: clusteredDrafts, edges: edges, clusters: clusters, positions: positions, degreeMap: degreeMap)
-        loadCacheFromDB()
+        let rows = clusteredDrafts.map { draft in
+            let position = positions[draft.id] ?? (0, 0)
+            let node = GalaxyNode(id: draft.id, kind: draft.kind, title: draft.title, summary: draft.summary,
+                                  roomId: draft.roomId, filePath: draft.filePath, clusterId: draft.clusterId,
+                                  clusterLabel: draft.clusterLabel, posX: position.0, posY: position.1,
+                                  importance: draft.importance, updatedAt: draft.updatedAt, degree: degreeMap[draft.id] ?? 0)
+            return PreparedRow(draft: draft, node: node)
+        }
+        return PreparedGraph(rows: rows, edges: edges, clusters: clusters)
+    }
+
+    private func updateSemanticNeighbors(_ drafts: [RawDraftNode]) -> [[(Int, Double)]] {
+        let ids = drafts.map(\.id)
+        let count = ids.count
+
+        var cache: SemanticCache
+        var sources: Set<Int> = []
+        if let previous = semanticCache, previous.ids == ids {
+            cache = previous
+            semanticCache = nil
+            let changed = drafts.indices.filter { index in
+                drafts[index].tokens != cache.sourceTokens[index] || drafts[index].vector != cache.vectors[index]
+            }
+            for index in changed {
+                let former = Set(cache.keywords[index])
+                let updated = firstDistinctTerms(drafts[index].tokens, limit: 25)
+                let newer = Set(updated)
+                sources.insert(index)
+                if count <= 300 {
+                    sources.formUnion(drafts.indices)
+                } else {
+                    // A changed vector can also affect the fallback neighborhood of nearby nodes.
+                    let lower = max(0, index - 14)
+                    let upper = min(count, 1800, index + 16)
+                    if lower < upper { sources.formUnion(lower..<upper) }
+                }
+                for word in former.union(newer) {
+                    let before = cache.postings[word, default: []]
+                    let removed = !newer.contains(word)
+                    let added = !former.contains(word)
+                    if removed { cache.postings[word]?.removeAll { $0 == index } }
+                    if added {
+                        cache.postings[word, default: []].append(index)
+                        cache.postings[word]?.sort()
+                    }
+                    let after = cache.postings[word, default: []]
+                    // A token crossing the frequency cap invalidates both its prior and current sources.
+                    if before.count <= 80 || after.count <= 80 {
+                        sources.formUnion(before)
+                        sources.formUnion(after)
+                    }
+                }
+                cache.sourceTokens[index] = drafts[index].tokens
+                cache.keywords[index] = updated
+                cache.vectors[index] = drafts[index].vector
+            }
+        } else {
+            let tokens = drafts.map(\.tokens)
+            let keysets = tokens.map { firstDistinctTerms($0, limit: 25) }
+            var postings: [String: [Int]] = [:]
+            for (index, words) in keysets.enumerated() {
+                for word in words { postings[word, default: []].append(index) }
+            }
+            cache = SemanticCache(ids: ids, sourceTokens: tokens, vectors: drafts.map(\.vector),
+                                  keywords: keysets, postings: postings, neighbors: Array(repeating: [], count: count))
+            sources = Set(drafts.indices)
+        }
+
+        for i in sources {
+            var candidates: Set<Int> = []
+            if count <= 300 {
+                candidates = Set(drafts.indices)
+                candidates.remove(i)
+            } else {
+                for word in cache.keywords[i].prefix(18) {
+                    if let postings = cache.postings[word], postings.count <= 80 {
+                        candidates.formUnion(postings.lazy.filter { $0 != i })
+                    }
+                    if candidates.count >= 60 { break }
+                }
+                if candidates.isEmpty && i < 1800 {
+                    candidates.formUnion(max(0, i - 15)..<min(count, i + 15))
+                    candidates.remove(i)
+                }
+            }
+            let vector = cache.vectors[i]
+            cache.neighbors[i] = Array(candidates.compactMap { j -> (Int, Double)? in
+                let similarity = dotProductSIMD(vector, cache.vectors[j])
+                return similarity >= 0.30 ? (j, Double(similarity)) : nil
+            }.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }.prefix(3))
+        }
+        semanticCache = cache
+        return cache.neighbors
     }
 
     private func computeHierarchicalGalaxyLayout(
@@ -551,6 +710,8 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         // - Global memories -> "c-memory" ("核心记忆")
         // - Shared skills -> "c-skills" ("共享技能")
         // - Tasks & their docs -> clustered by room/topic (merges small singletons into top keyword communities when many rooms exist)
+        let roomTitleByNodeID = Dictionary(outDrafts.lazy.filter { $0.kind == .task }.map { ($0.id, $0.title) },
+                                           uniquingKeysWith: { first, _ in first })
         var clusterBuckets: [String: (label: String, indices: [Int])] = [:]
 
         for i in 0..<outDrafts.count {
@@ -566,7 +727,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
                 clabel = "共享 Skill"
             case .task, .doc:
                 if let rid = d.roomId {
-                    let roomTitle = outDrafts.first(where: { $0.id == "room-\(rid)" })?.title ?? d.title
+                    let roomTitle = roomTitleByNodeID["room-\(rid)"] ?? d.title
                     cid = "c-room-\(rid.prefix(8))"
                     clabel = String(roomTitle.prefix(12))
                 } else {
@@ -586,7 +747,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         // If clusters exceed 16 (e.g. hundreds of historical rooms), merge smallest tail clusters by dominant token
         // so L0 Macro Galaxy view ALWAYS stays clean (8–18 nebulae even at 50,000 stars!)
         var orderedClusters = clusterBuckets.map { (id: $0.key, label: $0.value.label, indices: $0.value.indices) }
-            .sorted { $0.indices.count > $1.indices.count }
+            .sorted { $0.indices.count != $1.indices.count ? $0.indices.count > $1.indices.count : $0.id < $1.id }
 
         if orderedClusters.count > 16 {
             let head = Array(orderedClusters.prefix(15))
@@ -625,7 +786,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
             let sortedIndices = bucket.indices.sorted { a, b in
                 let scoreA = outDrafts[a].importance + Double(degreeMap[outDrafts[a].id] ?? 0) * 0.15
                 let scoreB = outDrafts[b].importance + Double(degreeMap[outDrafts[b].id] ?? 0) * 0.15
-                return scoreA > scoreB
+                return scoreA != scoreB ? scoreA > scoreB : outDrafts[a].id < outDrafts[b].id
             }
 
             for (localIdx, nodeIdx) in sortedIndices.enumerated() {
@@ -649,99 +810,71 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         return (outDrafts, clusters, positions)
     }
 
-    private func persistToSQLite(
-        drafts: [RawDraftNode],
-        edges: [GalaxyEdge],
-        clusters: [GalaxyCluster],
-        positions: [String: (Double, Double)],
-        degreeMap: [String: Int]
-    ) {
-        guard let db else { return }
-        execSQL("BEGIN TRANSACTION;")
-        execSQL("DELETE FROM nodes;")
-        execSQL("DELETE FROM nodes_fts;")
-        execSQL("DELETE FROM edges;")
-        execSQL("DELETE FROM clusters;")
+    private func publish(_ graph: PreparedGraph) throws {
+        guard let connection else { throw LocalSQLite.Failure(message: "银河索引数据库无法打开") }
+        let oldRows = publishedRows
+        let newRows = Dictionary(graph.rows.map { ($0.node.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let removed = oldRows?.keys.filter { newRows[$0] == nil } ?? []
+        let changed = graph.rows.filter { oldRows?[$0.node.id] != $0 }
+        let searchable = changed.filter { row in
+            guard let previous = oldRows?[row.node.id]?.draft else { return true }
+            return previous.title != row.draft.title || previous.summary != row.draft.summary || previous.tokens != row.draft.tokens
+        }
+        let oldEdges = oldRows == nil ? Set<GalaxyEdge>() : Set(cachedSnapshot.edges)
+        let newEdges = Set(graph.edges)
+        let oldClusters = oldRows == nil ? Set<GalaxyCluster>() : Set(cachedSnapshot.clusters)
+        let newClusters = Set(graph.clusters)
+        let removedEdges = oldEdges.subtracting(newEdges)
+        let addedEdges = newEdges.subtracting(oldEdges)
+        let removedClusters = oldClusters.subtracting(newClusters)
+        let addedClusters = newClusters.subtracting(oldClusters)
+        let replacedSearchIDs = searchable.filter { oldRows?[$0.node.id] != nil }.map(\.node.id)
 
-        let insertNodeSQL = """
-        INSERT OR REPLACE INTO nodes
-        (id, kind, title, summary, body, room_id, file_path, cluster_id, cluster_label, pos_x, pos_y, importance, updated_at, embedding)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-        """
-        var nodeStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, insertNodeSQL, -1, &nodeStmt, nil) == SQLITE_OK {
-            for d in drafts {
-                let pos = positions[d.id] ?? (0, 0)
-                sqlite3_reset(nodeStmt)
-                bindText(nodeStmt, 1, d.id)
-                bindText(nodeStmt, 2, d.kind.rawValue)
-                bindText(nodeStmt, 3, d.title)
-                bindText(nodeStmt, 4, d.summary)
-                bindText(nodeStmt, 5, d.body)
-                bindOptionalText(nodeStmt, 6, d.roomId)
-                bindOptionalText(nodeStmt, 7, d.filePath)
-                bindText(nodeStmt, 8, d.clusterId)
-                bindText(nodeStmt, 9, d.clusterLabel)
-                sqlite3_bind_double(nodeStmt, 10, pos.0)
-                sqlite3_bind_double(nodeStmt, 11, pos.1)
-                sqlite3_bind_double(nodeStmt, 12, d.importance)
-                sqlite3_bind_double(nodeStmt, 13, d.updatedAt.timeIntervalSince1970)
-                d.vector.withUnsafeBytes { rawBuf in
-                    if let base = rawBuf.baseAddress {
-                        sqlite3_bind_blob(nodeStmt, 14, base, Int32(rawBuf.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-                    }
+        try connection.transaction {
+            if oldRows == nil {
+                for table in ["nodes", "nodes_fts", "edges", "clusters"] {
+                    try connection.run("DELETE FROM " + table)
                 }
-                sqlite3_step(nodeStmt)
+            } else {
+                try connection.changes("DELETE FROM nodes_fts WHERE id = ?", (removed + replacedSearchIDs).map { [.text($0)] })
+                try connection.changes("DELETE FROM nodes WHERE id = ?", removed.map { [.text($0)] })
+                try connection.changes("DELETE FROM edges WHERE source_id = ? AND target_id = ?",
+                                       removedEdges.map { [.text($0.sourceId), .text($0.targetId)] })
+                try connection.changes("DELETE FROM clusters WHERE id = ?", removedClusters.map { [.text($0.id)] })
             }
-            sqlite3_finalize(nodeStmt)
+            try connection.changes("""
+                INSERT OR REPLACE INTO nodes
+                (id, kind, title, summary, body, room_id, file_path, cluster_id, cluster_label, pos_x, pos_y, importance, updated_at, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, changed.map { row in
+                    let d = row.draft
+                    let embedding = d.vector.withUnsafeBytes { Data($0) }
+                    return [.text(d.id), .text(d.kind.rawValue), .text(d.title), .text(d.summary), .text(d.body),
+                            .textOrNull(d.roomId), .textOrNull(d.filePath), .text(d.clusterId), .text(d.clusterLabel),
+                            .real(row.node.posX), .real(row.node.posY), .real(d.importance),
+                            .real(d.updatedAt.timeIntervalSince1970), .blob(embedding)]
+                })
+            try connection.changes("INSERT INTO nodes_fts (id, title, summary, tokens) VALUES (?, ?, ?, ?)",
+                                   searchable.map { [.text($0.draft.id), .text($0.draft.title), .text($0.draft.summary), .text($0.draft.tokens.joined(separator: " "))] })
+            try connection.changes("INSERT OR REPLACE INTO edges (source_id, target_id, weight, relation) VALUES (?, ?, ?, ?)",
+                                   addedEdges.map { [.text($0.sourceId), .text($0.targetId), .real($0.weight), .text($0.relation)] })
+            try connection.changes("""
+                INSERT OR REPLACE INTO clusters (id, label, color_index, center_x, center_y, radius, node_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, addedClusters.map { [.text($0.id), .text($0.label), .integer(Int64($0.colorIndex)),
+                                          .real($0.centerX), .real($0.centerY), .real($0.radius), .integer(Int64($0.nodeCount))] })
         }
 
-        let insertFtsSQL = "INSERT INTO nodes_fts (id, title, summary, tokens) VALUES (?, ?, ?, ?);"
-        var ftsStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, insertFtsSQL, -1, &ftsStmt, nil) == SQLITE_OK {
-            for d in drafts {
-                sqlite3_reset(ftsStmt)
-                bindText(ftsStmt, 1, d.id)
-                bindText(ftsStmt, 2, d.title)
-                bindText(ftsStmt, 3, d.summary)
-                bindText(ftsStmt, 4, d.tokens.joined(separator: " "))
-                sqlite3_step(ftsStmt)
-            }
-            sqlite3_finalize(ftsStmt)
+        var adjacency: [String: [(String, Double)]] = [:]
+        for edge in graph.edges {
+            adjacency[edge.sourceId, default: []].append((edge.targetId, edge.weight))
+            adjacency[edge.targetId, default: []].append((edge.sourceId, edge.weight))
         }
-
-        let insertEdgeSQL = "INSERT OR REPLACE INTO edges (source_id, target_id, weight, relation) VALUES (?, ?, ?, ?);"
-        var edgeStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, insertEdgeSQL, -1, &edgeStmt, nil) == SQLITE_OK {
-            for e in edges {
-                sqlite3_reset(edgeStmt)
-                bindText(edgeStmt, 1, e.sourceId)
-                bindText(edgeStmt, 2, e.targetId)
-                sqlite3_bind_double(edgeStmt, 3, e.weight)
-                bindText(edgeStmt, 4, e.relation)
-                sqlite3_step(edgeStmt)
-            }
-            sqlite3_finalize(edgeStmt)
-        }
-
-        let insertClusterSQL = "INSERT OR REPLACE INTO clusters (id, label, color_index, center_x, center_y, radius, node_count) VALUES (?, ?, ?, ?, ?, ?, ?);"
-        var clusterStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, insertClusterSQL, -1, &clusterStmt, nil) == SQLITE_OK {
-            for c in clusters {
-                sqlite3_reset(clusterStmt)
-                bindText(clusterStmt, 1, c.id)
-                bindText(clusterStmt, 2, c.label)
-                sqlite3_bind_int(clusterStmt, 3, Int32(c.colorIndex))
-                sqlite3_bind_double(clusterStmt, 4, c.centerX)
-                sqlite3_bind_double(clusterStmt, 5, c.centerY)
-                sqlite3_bind_double(clusterStmt, 6, c.radius)
-                sqlite3_bind_int(clusterStmt, 7, Int32(c.nodeCount))
-                sqlite3_step(clusterStmt)
-            }
-            sqlite3_finalize(clusterStmt)
-        }
-
-        execSQL("COMMIT;")
+        publishedRows = newRows
+        cachedNodeById = newRows.mapValues(\.node)
+        cachedVectors = newRows.mapValues { $0.draft.vector }
+        cachedAdjacency = adjacency
+        cachedSnapshot = GalaxySnapshot(nodes: graph.rows.map(\.node), edges: graph.edges, clusters: graph.clusters, indexedAt: Date())
     }
 
     private func loadCacheFromDB() {
@@ -835,6 +968,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
             sqlite3_finalize(clusterStmt)
         }
 
+        self.cachedNodeById = Dictionary(loadedNodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.cachedVectors = vectors
         self.cachedAdjacency = adj
         self.cachedSnapshot = GalaxySnapshot(nodes: loadedNodes, edges: loadedEdges, clusters: loadedClusters, indexedAt: Date())
@@ -844,7 +978,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
 
     private func performHybridPPRSearch(query: String, limit: Int, excludingRoomId: String?) -> [GalaxySearchHit] {
         guard !cachedSnapshot.nodes.isEmpty else { return [] }
-        let nodeById = Dictionary(uniqueKeysWithValues: cachedSnapshot.nodes.map { ($0.id, $0) })
+        let nodeById = cachedNodeById
 
         let queryTokens = extractTokens(query)
         let queryVec = computeSemanticVector(text: query, tokens: queryTokens)
@@ -852,7 +986,9 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         // 1. Lexical FTS5 BM25 Top-30
         var bm25Ranks: [String: Int] = [:]
         if let db, !queryTokens.isEmpty {
-            let ftsTerms = Array(Set(queryTokens)).prefix(8).map { "\"\($0.replacingOccurrences(of: "\"", with: ""))\"" }.joined(separator: " OR ")
+            let ftsTerms = firstDistinctTerms(queryTokens, limit: 8)
+                .map { "\"\($0.replacingOccurrences(of: "\"", with: ""))\"" }
+                .joined(separator: " OR ")
             let sql = "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY bm25(nodes_fts) LIMIT 30;"
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -927,11 +1063,25 @@ final class GalaxyRAGEngine: @unchecked Sendable {
             hits.append(GalaxySearchHit(node: node, score: score, matchSource: sourceTag))
         }
 
-        hits.sort { $0.score > $1.score }
+        hits.sort { $0.score != $1.score ? $0.score > $1.score : $0.id < $1.id }
         return Array(hits.prefix(limit))
     }
 
     // MARK: - NLP Tokenization & Accelerate vDSP Vector Math
+
+    private func firstDistinctTerms(_ tokens: [String], limit: Int) -> [String] {
+        let capacity = min(tokens.count, limit)
+        guard capacity > 0 else { return [] }
+        var seen = Set<String>(minimumCapacity: capacity)
+        var terms: [String] = []
+        terms.reserveCapacity(capacity)
+        // A lazy collection can reevaluate its predicate while deriving slice bounds.
+        for token in tokens where seen.insert(token).inserted {
+            terms.append(token)
+            if terms.count == limit { break }
+        }
+        return terms
+    }
 
     private func extractTokens(_ text: String) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)

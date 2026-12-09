@@ -479,28 +479,13 @@ final class ModelCatalogService: @unchecked Sendable {
     // MARK: - Subprocess Helper with Hard Timeout
 
     private func runQuickCLI(executable: String, arguments: [String], timeoutSeconds: TimeInterval) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        process.environment = EnvironmentResolver.shared.resolvedEnvironment()
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
+        var output = Data()
         do {
-            try process.run()
-            let deadline = Date().addingTimeInterval(timeoutSeconds)
-            while process.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if process.isRunning {
-                process.terminate()
-                return nil
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8)
+            let result = try Subprocess.run(executable: URL(fileURLWithPath: executable), arguments: arguments,
+                                             environment: EnvironmentResolver.shared.resolvedEnvironment(),
+                                             timeout: .seconds(timeoutSeconds), stdout: { output.append($0) })
+            guard result.status == 0, !result.timedOut, !result.outputTruncated else { return nil }
+            return String(data: output, encoding: .utf8)
         } catch {
             return nil
         }

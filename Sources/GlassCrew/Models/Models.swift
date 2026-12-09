@@ -379,6 +379,7 @@ struct WatchdogConfig: Codable, Equatable {
     var lastCheckAt: Date?
     var nextCheckAt: Date?
     var lastVerdict: String?
+    var localFirst: Bool? = nil
 }
 
 struct PendingWatchdogProposal: Identifiable, Equatable {

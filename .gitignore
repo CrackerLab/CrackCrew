@@ -19,6 +19,9 @@ DerivedData/
 # Local runtime state, databases & secrets (never commit!)
 state.json
 usage.json
+crew.sqlite3
+crew.sqlite3-shm
+crew.sqlite3-wal
 galaxy.db
 galaxy.db-shm
 galaxy.db-wal

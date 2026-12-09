@@ -21,45 +21,34 @@ final class WorkspaceManager: @unchecked Sendable {
     private let gitQueue = DispatchQueue(label: "app.glasscrew.workspace.git", qos: .utility)
     private let initLock = NSLock()
     private var pendingRoomInits: [String: Task<Void, Never>] = [:]
+    private var repository: CrewRepository?
+    static let storageFailure = Notification.Name("CrackCrew.workspace.storageFailure")
 
-    private init() {
+    init(rootOverride: URL? = nil) {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let legacyRoot = home.appendingPathComponent("GlassCrew", isDirectory: true)
-        let targetRoot = home.appendingPathComponent("CrackCrew", isDirectory: true)
+        let overridden = rootOverride ?? ProcessInfo.processInfo.environment["CRACKCREW_DATA_ROOT"]
+            .flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil }
+        let targetRoot = overridden ?? home.appendingPathComponent("CrackCrew", isDirectory: true)
 
-        // Seamless lossless migration from ~/GlassCrew -> ~/CrackCrew
-        if fm.fileExists(atPath: legacyRoot.path) && !fm.fileExists(atPath: targetRoot.path) {
+        if overridden == nil && fm.fileExists(atPath: legacyRoot.path) && !fm.fileExists(atPath: targetRoot.path) {
             try? fm.moveItem(at: legacyRoot, to: targetRoot)
         }
 
-        self.rootURL = targetRoot
+        self.rootURL = targetRoot.resolvingSymlinksInPath()
         self.tasksRootURL = rootURL.appendingPathComponent("Tasks", isDirectory: true)
         self.sharedSkillsURL = rootURL.appendingPathComponent("Skills", isDirectory: true)
         self.globalMemoryURL = rootURL.appendingPathComponent("MEMORY.md")
         self.stateFileURL = rootURL.appendingPathComponent("state.json")
         self.usageLedgerURL = rootURL.appendingPathComponent("usage.json")
 
-        // Ensure top-level directories exist fast, seed starter docs & repair legacy symlinks asynchronously
+        // Existing room links are checked when their workspace is opened.
         try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try? fm.createDirectory(at: tasksRootURL, withIntermediateDirectories: true)
         try? fm.createDirectory(at: sharedSkillsURL, withIntermediateDirectories: true)
         ioQueue.async { [self] in
             seedStarterFilesIfNeeded()
-            repairLegacySkillSymlinks()
-        }
-    }
-
-    private func repairLegacySkillSymlinks() {
-        let fm = FileManager.default
-        guard let folders = try? fm.contentsOfDirectory(at: tasksRootURL, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
-        for dir in folders {
-            if fm.fileExists(atPath: dir.appendingPathComponent(".agents").path) {
-                ensureSymlink(at: dir.appendingPathComponent(".agents/skills"), destination: sharedSkillsURL)
-            }
-            if fm.fileExists(atPath: dir.appendingPathComponent(".claude").path) {
-                ensureSymlink(at: dir.appendingPathComponent(".claude/skills"), destination: sharedSkillsURL)
-            }
         }
     }
 
@@ -91,47 +80,58 @@ final class WorkspaceManager: @unchecked Sendable {
 
     // MARK: - State Persistence
 
-    func loadState() -> PersistedAppState? {
-        guard let data = try? Data(contentsOf: stateFileURL) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(PersistedAppState.self, from: data)
+    struct StartupData {
+        var state: PersistedAppState?
+        var usage: [UsageLedgerEntry] = []
+        var errors: [String] = []
     }
 
-    /// Serialized, atomic, non-blocking background persistence (never blocks MainActor).
-    func saveStateAsync(_ state: PersistedAppState) {
-        ioQueue.async { [stateFileURL] in
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
-            if let data = try? encoder.encode(state) {
-                try? data.write(to: stateFileURL, options: .atomic)
+    func loadStartupData() async -> StartupData {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [self] in
+                var data = StartupData()
+                do {
+                    let repository = try CrewRepository(root: rootURL)
+                    self.repository = repository
+                    do {
+                        data.state = try repository.loadState()
+                    } catch { data.errors.append("聊天记录：\(error.localizedDescription)") }
+                    do {
+                        data.usage = try repository.loadUsage()
+                    } catch { data.errors.append("用量：\(error.localizedDescription)") }
+                } catch {
+                    data.errors.append(error.localizedDescription)
+                }
+                continuation.resume(returning: data)
             }
         }
     }
 
-    /// Synchronous fallback kept for compatibility; prefer `saveStateAsync(_:)`.
-    func saveState(_ state: PersistedAppState) {
-        saveStateAsync(state)
-    }
-
-    // MARK: - Persistent Usage Ledger (~/CrackCrew/usage.json)
-
-    func loadUsageLedger() -> [UsageLedgerEntry] {
-        guard let data = try? Data(contentsOf: usageLedgerURL) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([UsageLedgerEntry].self, from: data)) ?? []
+    func saveStateAsync(_ state: PersistedAppState) {
+        dispatchSave("聊天记录") { try $0.saveState(state) }
     }
 
     func saveUsageLedgerAsync(_ entries: [UsageLedgerEntry]) {
-        ioQueue.async { [usageLedgerURL] in
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            encoder.dateEncodingStrategy = .iso8601
-            if let data = try? encoder.encode(entries) {
-                try? data.write(to: usageLedgerURL, options: .atomic)
+        dispatchSave("用量记录") { try $0.saveUsage(entries) }
+    }
+
+    private func dispatchSave(_ name: String, _ operation: @escaping (CrewRepository) throws -> Void) {
+        ioQueue.async { [self] in
+            do {
+                guard let repository else { throw LocalSQLite.Failure(message: "存储不可用") }
+                try operation(repository)
+            } catch {
+                let detail = "\(name)未保存：\(error.localizedDescription)"
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Self.storageFailure, object: detail)
+                }
             }
+        }
+    }
+
+    func flushPersistence() async {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { continuation.resume() }
         }
     }
 
@@ -189,6 +189,15 @@ final class WorkspaceManager: @unchecked Sendable {
         tasksRootURL.appendingPathComponent(room.folderName, isDirectory: true)
     }
 
+    static func relativePath(of file: URL, inside directory: URL) -> String? {
+        let prefix = directory.path + "/"
+        if file.path.hasPrefix(prefix) { return String(file.path.dropFirst(prefix.count)) }
+        let resolvedPrefix = directory.resolvingSymlinksInPath().path + "/"
+        let resolvedPath = file.resolvingSymlinksInPath().path
+        guard resolvedPath.hasPrefix(resolvedPrefix) else { return nil }
+        return String(resolvedPath.dropFirst(resolvedPrefix.count))
+    }
+
     /// Pure in-memory folder name generator (<0.1ms, zero I/O).
     func generateRoomFolderName() -> String {
         let formatter = DateFormatter()
@@ -207,7 +216,7 @@ final class WorkspaceManager: @unchecked Sendable {
             try? fm.createDirectory(at: dir.appendingPathComponent("notes", isDirectory: true), withIntermediateDirectories: true)
             try? fm.createDirectory(at: dir.appendingPathComponent("attachments", isDirectory: true), withIntermediateDirectories: true)
             syncRoomInfrastructure(at: dir, agents: agents)
-            initializeSilentGit(at: dir)
+            _ = try? await gitOperation(at: dir) { try $0.initializeIfNeeded() }
         }
 
         storePendingInit(task, for: folderName)
@@ -332,7 +341,9 @@ final class WorkspaceManager: @unchecked Sendable {
         // Prompt-Cache Preservation: NEVER rewrite AGENTS.md if content is byte-identical!
         // Preserving file mtime & exact bytes keeps every CLI's System Prompt prefix cache hot.
         let existingDoc = try? String(contentsOf: agentsMD, encoding: .utf8)
-        if existingDoc != agentsDoc {
+        if existingDoc != agentsDoc,
+           existingDoc == nil || existingDoc?.hasPrefix("# CrackCrew 协作规范") == true
+               || existingDoc?.hasPrefix("# GlassCrew 协作规范") == true {
             try? agentsDoc.write(to: agentsMD, atomically: true, encoding: .utf8)
         }
         ensureSymlink(at: dir.appendingPathComponent("GEMINI.md"), destination: agentsMD)
@@ -597,7 +608,7 @@ final class WorkspaceManager: @unchecked Sendable {
         for case let fileURL as URL in enumerator {
             guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
                   vals.isRegularFile == true else { continue }
-            let rel = fileURL.path.replacingOccurrences(of: dir.path + "/", with: "")
+            guard let rel = Self.relativePath(of: fileURL, inside: dir) else { continue }
             if ignoredNames.contains(rel) || rel.hasPrefix(".") { continue }
             map[rel] = vals.contentModificationDate ?? .distantPast
         }
@@ -619,8 +630,7 @@ final class WorkspaceManager: @unchecked Sendable {
         var changed: [FileCardItem] = []
 
         for (rel, modDate) in after {
-            let prev = before[rel]
-            if prev == nil || modDate > prev! {
+            if modDate != before[rel] {
                 let fullURL = dir.appendingPathComponent(rel)
                 let size = (try? fm.attributesOfItem(atPath: fullURL.path)[.size] as? Int64) ?? 0
                 changed.append(FileCardItem(fileName: fullURL.lastPathComponent, relativePath: rel, sizeBytes: size))
@@ -641,108 +651,65 @@ final class WorkspaceManager: @unchecked Sendable {
         Array(snapshotFileModificationDates(in: room).keys).sorted()
     }
 
-    // MARK: - Silent Version Snapshots (Async off MainActor — zero UI jank)
+    // MARK: - Workspace history
 
-    private func initializeSilentGit(at dir: URL) {
-        let gitignore = """
-        .agents/
-        .claude/
-        GEMINI.md
-        CLAUDE.md
-        .DS_Store
-        """
-        try? gitignore.write(to: dir.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
-        runGit(["init", "-q"], in: dir)
-        runGit(["config", "user.name", "GlassCrew"], in: dir)
-        runGit(["config", "user.email", "local@glasscrew.app"], in: dir)
-        runGit(["add", "-A"], in: dir)
-        runGit(["commit", "-q", "-m", "init", "--allow-empty"], in: dir)
+    private func gitOperation<T>(at directory: URL, _ operation: @escaping (WorkspaceHistory) throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            gitQueue.async {
+                continuation.resume(with: Result { try operation(WorkspaceHistory(directory: directory)) })
+            }
+        }
+    }
+
+    func beginRound(in room: TaskRoom) async throws -> WorkspaceHistory.Round {
+        try await gitOperation(at: roomDirectory(for: room)) { try $0.begin() }
+    }
+
+    func finishRound(_ round: WorkspaceHistory.Round, in room: TaskRoom) async throws -> [FileCardItem] {
+        try await gitOperation(at: roomDirectory(for: room)) { history in
+            let changes = try history.finish(round)
+            return changes.compactMap { change -> FileCardItem? in
+                guard !change.isDeletion,
+                      !change.path.split(separator: "/").contains(where: { $0.hasPrefix(".") }),
+                      !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].contains(change.path) else { return nil }
+                let url = history.directory.appendingPathComponent(change.path)
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+                return FileCardItem(fileName: url.lastPathComponent, relativePath: change.path, sizeBytes: size)
+            }.sorted { $0.relativePath < $1.relativePath }
+        }
     }
 
     @discardableResult
     func createSilentSnapshotAsync(in room: TaskRoom, label: String) async -> Bool {
-        let dir = roomDirectory(for: room)
-        return await withCheckedContinuation { cont in
-            gitQueue.async { [self] in
-                let result = createSilentSnapshotSync(at: dir, label: label)
-                cont.resume(returning: result)
-            }
-        }
-    }
-
-    private func createSilentSnapshotSync(at dir: URL, label: String) -> Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: dir.path) else { return false }
-        guard fm.fileExists(atPath: dir.appendingPathComponent(".git").path) else {
-            initializeSilentGit(at: dir)
+        do {
+            try await gitOperation(at: roomDirectory(for: room)) { try $0.preserveRecoveryPoint(label: label) }
             return true
+        } catch {
+            return false
         }
-        runGit(["add", "-A"], in: dir)
-        let status = runGit(["status", "--porcelain"], in: dir).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !status.isEmpty else { return false }
-        runGit(["commit", "-q", "-m", label], in: dir)
-        return true
     }
 
     func canUndoLastRoundAsync(in room: TaskRoom) async -> Bool {
-        let dir = roomDirectory(for: room)
-        return await withCheckedContinuation { cont in
-            gitQueue.async { [self] in
-                cont.resume(returning: canUndoLastRoundSync(at: dir))
-            }
-        }
+        (try? await gitOperation(at: roomDirectory(for: room)) { $0.hasUndo() }) ?? false
     }
 
-    private func canUndoLastRoundSync(at dir: URL) -> Bool {
-        guard FileManager.default.fileExists(atPath: dir.appendingPathComponent(".git").path) else {
-            return false
-        }
-        let countStr = runGit(["rev-list", "--count", "HEAD"], in: dir).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (Int(countStr) ?? 0) > 1
+    func undoLastRoundAsync(in room: TaskRoom) async throws {
+        try await gitOperation(at: roomDirectory(for: room)) { try $0.undo() }
     }
-
-    @discardableResult
-    func undoLastRoundAsync(in room: TaskRoom) async -> Bool {
-        let dir = roomDirectory(for: room)
-        return await withCheckedContinuation { cont in
-            gitQueue.async { [self] in
-                guard canUndoLastRoundSync(at: dir) else {
-                    cont.resume(returning: false)
-                    return
-                }
-                runGit(["reset", "--hard", "HEAD~1"], in: dir)
-                runGit(["clean", "-fd"], in: dir)
-                cont.resume(returning: true)
-            }
-        }
-    }
-
-    // MARK: - Helpers
 
     private func ensureSymlink(at linkURL: URL, destination: URL) {
         let fm = FileManager.default
-        if fm.fileExists(atPath: linkURL.path) || (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
-            try? fm.removeItem(at: linkURL)
+        if let target = try? fm.destinationOfSymbolicLink(atPath: linkURL.path) {
+            let existing = URL(fileURLWithPath: target, relativeTo: linkURL.deletingLastPathComponent()).standardizedFileURL.path
+            guard existing != destination.standardizedFileURL.path else { return }
+            let legacyRoot = fm.homeDirectoryForCurrentUser.appendingPathComponent("GlassCrew").path + "/"
+            let newRoot = rootURL.path + "/"
+            guard existing.hasPrefix(legacyRoot),
+                  existing.dropFirst(legacyRoot.count) == destination.path.dropFirst(newRoot.count) else { return }
+            do { try fm.removeItem(at: linkURL) } catch { return }
+        } else if (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
+            return
         }
         try? fm.createSymbolicLink(at: linkURL, withDestinationURL: destination)
-    }
-
-    @discardableResult
-    private func runGit(_ args: [String], in dir: URL) -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = args
-        process.currentDirectoryURL = dir
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            return String(data: data, encoding: .utf8) ?? ""
-        } catch {
-            return ""
-        }
     }
 }

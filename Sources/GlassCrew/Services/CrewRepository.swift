@@ -1,0 +1,229 @@
+import CryptoKit
+import Foundation
+import Security
+import SQLite3
+
+final class CrewRepository {
+    private let database: LocalSQLite
+    private let stateJSON: URL
+    private let usageJSON: URL
+    private let credentialNamespace: String
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+    private var lastHeader: Data?
+    private var lastRooms: [TaskRoom] = []
+    private var lastUsage: [UsageLedgerEntry] = []
+    private var keys: [String: String] = [:]
+    private var legacyCredentials: Set<String> = []
+    private var stateLoaded = false
+    private var usageLoaded = false
+
+    init(root: URL) throws {
+        stateJSON = root.appendingPathComponent("state.json")
+        usageJSON = root.appendingPathComponent("usage.json")
+        credentialNamespace = SHA256.hash(data: Data(root.standardizedFileURL.path.utf8))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+
+        database = try LocalSQLite(url: root.appendingPathComponent("crew.sqlite3"))
+        try database.run("PRAGMA journal_mode = WAL")
+        try database.run("PRAGMA synchronous = FULL")
+        try database.run("PRAGMA foreign_keys = ON")
+        try database.transaction {
+            try database.run("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, payload BLOB NOT NULL)")
+            try database.run("CREATE TABLE IF NOT EXISTS rooms (id TEXT PRIMARY KEY, position INTEGER NOT NULL, payload BLOB NOT NULL)")
+            try database.run("""
+                CREATE TABLE IF NOT EXISTS messages (room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                  position INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (room_id, position)) WITHOUT ROWID
+                """)
+            try database.run("CREATE TABLE IF NOT EXISTS usage (id TEXT PRIMARY KEY, payload BLOB NOT NULL)")
+        }
+    }
+
+    func loadState() throws -> PersistedAppState? {
+        let header = try metadata("state")
+        if let header {
+            var state = try decoder.decode(PersistedAppState.self, from: header)
+            var messages: [String: [ChatMessage]] = [:]
+            try database.rows("SELECT room_id, payload FROM messages ORDER BY room_id, position") { row in
+                guard let id = sqlite3_column_text(row, 0) else { return }
+                messages[String(cString: id), default: []].append(try decoder.decode(ChatMessage.self, from: LocalSQLite.data(row, 1)))
+            }
+            try database.rows("SELECT payload FROM rooms ORDER BY position") { row in
+                var room = try decoder.decode(TaskRoom.self, from: LocalSQLite.data(row, 0))
+                room.messages = messages.removeValue(forKey: room.id.uuidString) ?? []
+                state.rooms.append(room)
+            }
+            let legacy = try? readLegacy(PersistedAppState.self, file: stateJSON)
+            let legacyKeys = Dictionary((legacy?.agents ?? []).map { ($0.id, $0.apiKey) }, uniquingKeysWith: { first, _ in first })
+            for index in state.agents.indices where state.agents[index].driver == .openAIAPI {
+                let id = state.agents[index].id
+                let saved = try? readKey(id)
+                state.agents[index].apiKey = saved ?? ""
+                if let saved { keys[id] = saved }
+                // A legacy key remains accessible while migrating a profile made by the earlier app.
+                if saved == nil, let legacyKey = legacyKeys[id], !legacyKey.isEmpty,
+                   try metadata("credential-deleted-" + id) == nil {
+                    state.agents[index].apiKey = legacyKey
+                    legacyCredentials.insert(id)
+                }
+            }
+            lastHeader = header
+            lastRooms = state.rooms
+            stateLoaded = true
+            return state
+        }
+
+        let legacy = try readLegacy(PersistedAppState.self, file: stateJSON)
+        legacyCredentials = Set((legacy?.agents ?? []).filter { !$0.apiKey.isEmpty }.map(\.id))
+        stateLoaded = true
+        return legacy
+    }
+
+    func saveState(_ state: PersistedAppState) throws {
+        guard stateLoaded else { throw LocalSQLite.Failure(message: "历史数据尚未读取，保存已暂停。") }
+        var header = state
+        header.rooms = []
+        var clearedKeys: [String] = []
+        for index in header.agents.indices {
+            let agent = header.agents[index]
+            guard agent.driver == .openAIAPI else { continue }
+            if !agent.apiKey.isEmpty, keys[agent.id] != agent.apiKey {
+                try writeKey(agent.apiKey, id: agent.id)
+                keys[agent.id] = agent.apiKey
+            } else if agent.apiKey.isEmpty, keys[agent.id] != nil || legacyCredentials.contains(agent.id) {
+                try removeKey(agent.id)
+                keys.removeValue(forKey: agent.id)
+                clearedKeys.append(agent.id)
+            }
+            header.agents[index].apiKey = ""
+        }
+        let headerBytes = try encoder.encode(header)
+        let previous = Dictionary(lastRooms.enumerated().map { ($0.element.id, ($0.offset, $0.element)) },
+                                  uniquingKeysWith: { first, _ in first })
+        let kept = Set(state.rooms.map(\.id))
+        try database.transaction {
+            if lastHeader != headerBytes { try setMetadata("state", data: headerBytes) }
+            for id in clearedKeys { try setMetadata("credential-deleted-" + id, data: Data([1])) }
+            try database.changes("DELETE FROM rooms WHERE id = ?", previous.keys.filter { !kept.contains($0) }.map { [.text($0.uuidString)] })
+            for (position, room) in state.rooms.enumerated() {
+                let former = previous[room.id]
+                var summary = room
+                summary.messages = []
+                var previousSummary = former?.1
+                previousSummary?.messages = []
+                if position != former?.0 || summary != previousSummary {
+                    try database.run("""
+                        INSERT INTO rooms (id, position, payload) VALUES (?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET position = excluded.position, payload = excluded.payload
+                        """, [.text(room.id.uuidString), .integer(Int64(position)), .blob(try encoder.encode(summary))])
+                }
+                try saveMessages(room.messages, previous: former?.1.messages ?? [], roomId: room.id.uuidString)
+            }
+        }
+        lastHeader = headerBytes
+        lastRooms = state.rooms
+        legacyCredentials.subtract(clearedKeys)
+    }
+
+    func loadUsage() throws -> [UsageLedgerEntry] {
+        var result: [UsageLedgerEntry] = []
+        if try metadata("usage") == nil {
+            result = try readLegacy([UsageLedgerEntry].self, file: usageJSON) ?? []
+        } else {
+            try database.rows("SELECT payload FROM usage ORDER BY rowid") { row in
+                result.append(try decoder.decode(UsageLedgerEntry.self, from: LocalSQLite.data(row, 0)))
+            }
+            lastUsage = result
+        }
+        usageLoaded = true
+        return result
+    }
+
+    func saveUsage(_ usage: [UsageLedgerEntry]) throws {
+        guard usageLoaded else { throw LocalSQLite.Failure(message: "原用量数据尚未读取，保存已暂停。") }
+        let old = Dictionary(lastUsage.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let present = Set(usage.map(\.id))
+        let changes = usage.filter { old[$0.id] != $0 }
+        try database.transaction {
+            if try metadata("usage") == nil { try setMetadata("usage", data: Data([1])) }
+            try database.changes("DELETE FROM usage WHERE id = ?", old.keys.filter { !present.contains($0) }.map { [.text($0.uuidString)] })
+            try database.changes("""
+                INSERT INTO usage(id, payload) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+                """, try changes.map { [.text($0.id.uuidString), .blob(try encoder.encode($0))] })
+        }
+        lastUsage = usage
+    }
+
+    private func saveMessages(_ messages: [ChatMessage], previous: [ChatMessage], roomId: String) throws {
+        let sameStorage = messages.withUnsafeBufferPointer { new in
+            previous.withUnsafeBufferPointer { old in new.count == old.count && new.baseAddress == old.baseAddress }
+        }
+        if sameStorage { return }
+        let commonCount = min(messages.count, previous.count)
+        let different = messages.indices.filter { $0 >= commonCount || messages[$0] != previous[$0] }
+        if messages.count < previous.count {
+            try database.run("DELETE FROM messages WHERE room_id = ? AND position >= ?", [.text(roomId), .integer(Int64(messages.count))])
+        }
+        try database.changes("""
+            INSERT INTO messages (room_id, position, payload) VALUES (?, ?, ?)
+            ON CONFLICT(room_id, position) DO UPDATE SET payload = excluded.payload
+            """, try different.map { [.text(roomId), .integer(Int64($0)), .blob(try encoder.encode(messages[$0]))] })
+    }
+
+    private func metadata(_ key: String) throws -> Data? {
+        var result: Data?
+        try database.rows("SELECT payload FROM metadata WHERE key = ?", [.text(key)]) { result = LocalSQLite.data($0, 0) }
+        return result
+    }
+
+    private func setMetadata(_ key: String, data: Data) throws {
+        try database.run("INSERT OR REPLACE INTO metadata (key, payload) VALUES (?, ?)", [.text(key), .blob(data)])
+    }
+
+    private func readLegacy<T: Decodable>(_ type: T.Type, file: URL) throws -> T? {
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let legacyDecoder = JSONDecoder()
+        legacyDecoder.dateDecodingStrategy = .iso8601
+        return try legacyDecoder.decode(type, from: Data(contentsOf: file))
+    }
+
+    private func keyQuery(_ id: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "com.cracker.crackcrew.providers." + credentialNamespace,
+         kSecAttrAccount as String: id]
+    }
+
+    private func readKey(_ id: String) throws -> String? {
+        var query = keyQuery(id)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var data: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &data)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = data as? Data else { throw credentialError(status) }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func writeKey(_ key: String, id: String) throws {
+        var query = keyQuery(id)
+        let values = [kSecValueData as String: Data(key.utf8)]
+        let updated = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw credentialError(updated) }
+        query[kSecValueData as String] = Data(key.utf8)
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess else { throw credentialError(status) }
+    }
+
+    private func removeKey(_ id: String) throws {
+        let status = SecItemDelete(keyQuery(id) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw credentialError(status) }
+    }
+
+    private func credentialError(_ status: OSStatus) -> LocalSQLite.Failure {
+        LocalSQLite.Failure(message: "无法访问成员的钥匙串凭证（\(status)）。")
+    }
+}

@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    var finishSaving: (() async -> Void)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -10,6 +11,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let finishSaving else { return .terminateNow }
+        Task { @MainActor in
+            await finishSaving()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private func configureMainWindow() {
@@ -35,6 +45,16 @@ struct GlassCrewApp: App {
         WindowGroup("CrackCrew") {
             MainWindowView(store: store)
                 .frame(minWidth: 880, idealWidth: 1080, minHeight: 600, idealHeight: 740)
+                .disabled(store.isLoadingData)
+                .overlay {
+                    if store.isLoadingData { ProgressView("正在打开任务记录") }
+                }
+                .onAppear {
+                    appDelegate.finishSaving = { [weak store] in await store?.prepareToQuit() }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: WorkspaceManager.storageFailure)) { notification in
+                    if let detail = notification.object as? String { store.showToast(detail) }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
@@ -43,6 +63,7 @@ struct GlassCrewApp: App {
                     store.createNewRoom(title: "新任务", seedWelcome: false)
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(store.isLoadingData)
             }
 
             CommandMenu("协作") {

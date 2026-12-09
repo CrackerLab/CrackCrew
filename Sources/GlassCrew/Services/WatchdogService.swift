@@ -55,22 +55,28 @@ final class WatchdogService {
     }
 
     /// Parses supervisor verdict from structured lines.
-    static func parseVerdict(_ text: String) -> (isStuck: Bool, summary: String, correction: String) {
-        let upper = text.uppercased()
-        let isStuck = upper.contains("STATUS: STUCK") || upper.contains("STATUS:STUCK")
-
+    static func parseVerdict(_ text: String) -> (isStuck: Bool, summary: String, correction: String)? {
+        var verdicts: [Bool] = []
         var summary = ""
         var correction = ""
 
         for rawLine in text.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.uppercased().hasPrefix("SUMMARY:") {
+            let upper = line.uppercased()
+            if upper.hasPrefix("STATUS:") {
+                switch upper.dropFirst(7).trimmingCharacters(in: .whitespaces) {
+                case "STUCK": verdicts.append(true)
+                case "HEALTHY": verdicts.append(false)
+                default: return nil
+                }
+            } else if upper.hasPrefix("SUMMARY:") {
                 summary = String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces)
             } else if line.uppercased().hasPrefix("CORRECTION:") {
                 correction = String(line.dropFirst(11)).trimmingCharacters(in: .whitespaces)
             }
         }
 
+        guard verdicts.count == 1, let isStuck = verdicts.first else { return nil }
         if summary.isEmpty {
             summary = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }

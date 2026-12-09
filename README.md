@@ -10,6 +10,14 @@
 </p>
 
 <p align="center">
+  <a href="assets/crackcrew-home.png"><img src="assets/crackcrew-hero.jpg" width="1080" alt="CrackCrew 主界面。Neon 和 GPT 在同一任务群里整理简报、接力复核并交付文件。" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/CrackerLab/CrackCrew/releases/tag/v0.6.1">下载 v0.6.1</a> · <a href="assets/crackcrew-home.png">查看原始截屏</a> · <a href="CHANGELOG.md">更新日志</a>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/macOS-15%2B%20%2F%20Tahoe%20Liquid%20Glass-000000?style=flat-square&logo=apple" alt="macOS" />
   <img src="https://img.shields.io/badge/Swift-6%20%2F%20SwiftUI-F05138?style=flat-square&logo=swift&logoColor=white" alt="SwiftUI" />
   <img src="https://img.shields.io/badge/Zero%20Backend-100%25%20Local%20First-30D158?style=flat-square" alt="Local First" />
@@ -73,12 +81,18 @@ flowchart LR
     Runner --> OC["opencode CLI<br/>DeepSeek / BYOK / 免费池"]
     Runner --> API["OpenAI 兼容 API"]
 
-    WS --> Dir["~/CrackCrew/<br/>Tasks · MEMORY.md · Skills · usage.json · galaxy.db"]
+    WS --> Dir["~/CrackCrew/<br/>Tasks · MEMORY.md · Skills · crew.sqlite3 · galaxy.db"]
 ```
 
 ---
 
 ## 快速开始（Quick Start）
+
+### 安装预编译版本
+
+从 [v0.6.1 Releases](https://github.com/CrackerLab/CrackCrew/releases/tag/v0.6.1) 下载 `CrackCrew-0.6.1-arm64.zip`。适用于 Apple Silicon 和 macOS 15+。升级时先退出旧版，再解压并打开新版应用。应用会沿用本机任务目录，并保留旧版 JSON 记录。
+
+发布包使用 Ad-hoc 签名，尚未经过 Apple 公证。
 
 ### 环境要求
 - macOS 15+（推荐 macOS 26 Tahoe 以获得完整原生 Liquid Glass 体验，Apple Silicon / Swift 6）
@@ -108,12 +122,13 @@ open CrackCrew.app
 
 ## 迭代历程（Vibe Coding Journey）
 
-本项目通过密集的人机共创迭代完成，从第一行 Swift 到完整可用经历了五个主要阶段（详见 [`CHANGELOG.md`](CHANGELOG.md)）：
+本项目通过密集的人机共创迭代完成，主要阶段见 [`CHANGELOG.md`](CHANGELOG.md)。
 1. **v0.1.0 架构定型**：放弃易冲突的并行蜂群，确立「线性星型总控 + 独立共享目录 + 零后端」路线；
 2. **v0.2.0 协议打通**：实机联调 `agy`、`codex`、`opencode` 无头 JSON 流式协议，补齐隐式夜间监工与静默 Git 撤回；
 3. **v0.3.0 苹果原生质感**：告别全局透明卡顿，采用深浅自适应实体画布 + 局部液态玻璃控件，将全部磁盘/Git I/O 迁离主线程实现 `< 1ms` 切换；
 4. **v0.4.0 本地银河 RAG 与沙盒**：纯本地 SQLite FTS5 + Accelerate 向量 + PageRank 扩散星图，加上三档安全沙盒与隐式上下文压缩；
 5. **v0.5.0 全面打磨开源**：6 轮精修薄脆饼干吉祥物图标、全 CLI 型号与思考深度动态切换、前缀缓存保护、QuotaView 风格原生 Charts 与 52 周热力图、Codex 风格隐式 Todo 进度板。
+6. **v0.6.1 稳定性更新**：按任务轮次管理停止与撤回，聊天和用量使用 SQLite 保存，银河索引按变更更新，并修复长文本导致的启动和搜索闪退。
 
 ---
 

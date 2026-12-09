@@ -16,6 +16,10 @@ struct MainWindowView: View {
 
     @State private var sidebarVisible = true
     @State private var inputText = ""
+    @State private var followsLatest = true
+    @State private var savedChatAnchors: [UUID: UUID] = [:]
+    @State private var visibleChatAnchor: UUID?
+    @State private var historyLimits: [UUID: Int] = [:]
     @State private var isDropTargeted = false
 
     @State private var showOrchestratorPicker = false
@@ -1074,15 +1078,30 @@ struct MainWindowView: View {
             let scroll = ScrollView {
                 LazyVStack(spacing: 16) {
                     if let room = store.currentRoom {
-                        ForEach(room.messages) { msg in
-                            MessageBubbleView(
-                                message: msg,
-                                agent: store.agents.first(where: { $0.id == msg.agentId }),
-                                isOrchestrator: msg.agentId == store.activeOrchestrator?.id,
-                                onOpenFile: { card in
-                                    store.openFileCard(card)
+                        let limit = historyLimits[room.id, default: 160]
+                        let messages = room.messages.suffix(limit)
+                        if messages.count < room.messages.count {
+                            Button("加载更早消息") {
+                                let anchor = messages.first?.id
+                                historyLimits[room.id] = limit + 160
+                                if let anchor { DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) } }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        ForEach(messages) { msg in
+                            let agent = store.agents.first { $0.id == msg.agentId }
+                            let isOrchestrator = msg.agentId == store.activeOrchestrator?.id
+                            Group {
+                                if msg.isStreaming, let live = store.liveMessage(for: msg.id) {
+                                    LiveMessageBubble(live: live, agent: agent, isOrchestrator: isOrchestrator,
+                                                      onOpenFile: store.openFileCard) {
+                                        if followsLatest { scrollToBottom(proxy: proxy, animated: false) }
+                                    }
+                                } else {
+                                    MessageBubbleView(message: msg, agent: agent, isOrchestrator: isOrchestrator,
+                                                      onOpenFile: store.openFileCard)
                                 }
-                            )
+                            }
                             .id(msg.id)
                         }
                     }
@@ -1092,29 +1111,47 @@ struct MainWindowView: View {
                 .padding(.horizontal, 24)
                 .padding(.top, 16)
                 .padding(.bottom, 16)
+                .scrollTargetLayout()
             }
             .defaultScrollAnchor(.bottom)
+            .scrollPosition(id: $visibleChatAnchor, anchor: .top)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentSize.height - geometry.visibleRect.maxY < 100
+            } action: { _, nearBottom in
+                followsLatest = nearBottom
+            }
             .onAppear {
                 DispatchQueue.main.async {
                     scrollToBottom(proxy: proxy, animated: false)
                 }
             }
-            .onChange(of: store.selectedRoomId) { _, _ in
+            .onChange(of: store.selectedRoomId) { old, new in
+                if let old { savedChatAnchors[old] = followsLatest ? nil : visibleChatAnchor }
+                let anchor = new.flatMap { savedChatAnchors[$0] }
+                followsLatest = anchor == nil
                 DispatchQueue.main.async {
-                    scrollToBottom(proxy: proxy, animated: false)
+                    if let anchor { proxy.scrollTo(anchor, anchor: .top) }
+                    else { scrollToBottom(proxy: proxy, animated: false) }
                 }
             }
             .onChange(of: store.currentRoom?.messages.count) { _, _ in
-                scrollToBottom(proxy: proxy)
-            }
-            .onChange(of: store.currentRoom?.messages.last?.content.count) { _, _ in
-                if store.currentRoom?.messages.last?.isStreaming == true {
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
+                if followsLatest { scrollToBottom(proxy: proxy) }
             }
 
             scroll
                 .mask(timelineEdgeFadeMask)
+                .overlay(alignment: .bottomTrailing) {
+                    if !followsLatest {
+                        Button {
+                            followsLatest = true
+                            scrollToBottom(proxy: proxy)
+                        } label: {
+                            Label("回到最新", systemImage: "arrow.down")
+                        }
+                        .padding(.trailing, 18)
+                        .padding(.bottom, 12)
+                    }
+                }
         }
     }
 
