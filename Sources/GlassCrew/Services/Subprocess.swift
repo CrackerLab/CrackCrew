@@ -23,7 +23,14 @@ struct Subprocess {
         process.executableURL = executable
         process.arguments = arguments
         process.currentDirectoryURL = directory
-        process.environment = environment
+        if let directory {
+            var resolvedEnv = environment ?? ProcessInfo.processInfo.environment
+            resolvedEnv["PWD"] = directory.path
+            resolvedEnv.removeValue(forKey: "OLDPWD")
+            process.environment = resolvedEnv
+        } else {
+            process.environment = environment
+        }
 
         let out = Pipe()
         let err = Pipe()

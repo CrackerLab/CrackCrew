@@ -52,6 +52,9 @@ final class EnvironmentResolver: @unchecked Sendable {
 
     private func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        // Never inherit launcher shell's PWD/OLDPWD (e.g. when launched from a dev directory)
+        env.removeValue(forKey: "PWD")
+        env.removeValue(forKey: "OLDPWD")
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         env["HOME"] = home
 

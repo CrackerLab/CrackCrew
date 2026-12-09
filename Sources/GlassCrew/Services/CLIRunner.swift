@@ -272,8 +272,8 @@ final class CLIRunner: Sendable {
                 return missingBinaryResult("未找到本机 opencode CLI，请先安装或检查路径。", start: start)
             }
             executablePath = bin
-            // Verified against opencode 1.19.6
-            arguments = ["run", "--format", "json"]
+            // Verified against opencode 1.19.6: explicitly bind instance root via --dir
+            arguments = ["run", "--format", "json", "--dir", workingDirectory.path]
             if !trimmedModel.isEmpty {
                 arguments += ["--model", trimmedModel]
             }
@@ -414,7 +414,7 @@ final class CLIRunner: Sendable {
                     }
 
                     let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let parserErr = parser.capturedError
+                    let parserErr = parser.capturedError ?? (trimmedFinal.isEmpty ? parser.capturedToolError : nil)
 
                     if exitCode != 0 || parserErr != nil || execution.outputTruncated {
                         let combinedErr = [parserErr, execution.outputTruncated ? "子进程结束后输出流未正常关闭" : nil,
@@ -681,6 +681,7 @@ private final class StreamEventParser {
     private var seenActivityKeys: Set<String> = []
     private var _capturedSessionId: String?
     private var _capturedError: String?
+    private var _capturedToolError: String?
     private var _capturedModel: String?
     private var _capturedUsage: TokenUsageSnapshot?
     private var _openCodeAccumulatedUsage = TokenUsageSnapshot()
@@ -697,6 +698,12 @@ private final class StreamEventParser {
         lock.lock()
         defer { lock.unlock() }
         return _capturedError
+    }
+
+    var capturedToolError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _capturedToolError
     }
 
     var capturedModel: String? {
@@ -958,6 +965,16 @@ private final class StreamEventParser {
             if partType == "tool" || eventType == "tool_use" {
                 let toolName = (part["tool"] as? String) ?? (part["name"] as? String) ?? "工具"
                 let state = part["state"] as? [String: Any]
+                let status = (state?["status"] as? String ?? "").lowercased()
+                if status == "error",
+                   let toolErr = (state?["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !toolErr.isEmpty {
+                    _capturedToolError = "工具 \(toolName) 执行失败：\(toolErr)"
+                    let errLower = toolErr.lowercased()
+                    if errLower.contains("rejected permission") || errLower.contains("permission denied") {
+                        _capturedError = "工具 \(toolName) 被权限拦截：\(toolErr)"
+                    }
+                }
                 let title = (state?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let label: String
                 if let title, !title.isEmpty {

@@ -497,84 +497,116 @@ struct UsageDashboardView: View {
         }
     }
 
-    // MARK: - Model Filter Bar (Total Overview vs Single-Model Drill-Down)
+    // MARK: - Model Filter Bar (Compact Dropdown Menu Picker — Scales Cleanly to Many Models)
 
     private var modelScopeFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                modelFilterChip(
-                    title: "全部模型",
-                    subtitle: "\(allModelBucketsEver.count)",
-                    agent: nil,
-                    isSelected: selectedModelKey == nil
-                ) {
+        let activeBucket = selectedModelKey.flatMap { key in
+            allModelBucketsEver.first(where: { $0.id == key })
+        }
+
+        return HStack(spacing: 10) {
+            Text("统计范围")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(GlassTheme.textSecondary)
+
+            Menu {
+                Button {
                     withAnimation(.easeOut(duration: 0.18)) {
                         selectedModelKey = nil
                     }
+                } label: {
+                    let label = "全部模型（共 \(allModelBucketsEver.count) 个）"
+                    if selectedModelKey == nil {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
                 }
 
-                ForEach(allModelBucketsEver) { bucket in
-                    let isSelected = selectedModelKey == bucket.id
-                    modelFilterChip(
-                        title: bucket.agentName,
-                        subtitle: bucket.isFreePool ? "免费" : bucket.shortModelTag,
-                        agent: bucket.agent,
-                        isSelected: isSelected
-                    ) {
-                        withAnimation(.easeOut(duration: 0.18)) {
-                            selectedModelKey = isSelected ? nil : bucket.id
+                if !allModelBucketsEver.isEmpty {
+                    Divider()
+                    ForEach(allModelBucketsEver) { bucket in
+                        Button {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                selectedModelKey = bucket.id
+                            }
+                        } label: {
+                            let tag = bucket.isFreePool ? "免费池" : bucket.shortModelTag
+                            let title = "\(bucket.agentName) · \(tag)（\(formatCompactTokens(bucket.metrics.totalTokens))）"
+                            if selectedModelKey == bucket.id {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
                         }
                     }
                 }
-            }
-            .padding(.vertical, 2)
-        }
-    }
+            } label: {
+                HStack(spacing: 7) {
+                    if let bucket = activeBucket {
+                        ModelBrandAvatarView(agent: bucket.agent, fallbackName: bucket.agentName, size: 16, isBusy: false)
+                        Text(bucket.agentName)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(GlassTheme.textPrimary)
+                            .lineLimit(1)
+                        Text(bucket.isFreePool ? "免费" : bucket.shortModelTag)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .lineLimit(1)
+                    } else {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(GlassTheme.appleBlue)
+                        Text("全部模型")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(GlassTheme.textPrimary)
+                        Text("\(allModelBucketsEver.count)")
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundColor(GlassTheme.textSecondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
+                    }
 
-    private func modelFilterChip(
-        title: String,
-        subtitle: String,
-        agent: AgentConfig?,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if let agent {
-                    ModelBrandAvatarView(agent: agent, fallbackName: title, size: 16, isBusy: false)
-                } else {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(isSelected ? .white : GlassTheme.textSecondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(GlassTheme.textTertiary)
                 }
-                Text(title)
-                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                    .foregroundColor(isSelected ? .white : GlassTheme.textPrimary)
-                    .lineLimit(1)
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundColor(isSelected ? Color(white: 1.0, opacity: 0.82) : GlassTheme.textTertiary)
-                        .lineLimit(1)
-                }
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(
+                    Capsule().fill(GlassTheme.incomingBubbleFill(scheme))
+                )
+                .overlay(
+                    Capsule().strokeBorder(GlassTheme.hairlineSubtle(scheme), lineWidth: 0.7)
+                )
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                Capsule().fill(
-                    isSelected
-                        ? GlassTheme.userBubbleBlue(scheme)
-                        : GlassTheme.incomingBubbleFill(scheme)
-                )
-            )
-            .overlay(
-                Capsule().strokeBorder(
-                    isSelected ? Color.clear : GlassTheme.hairlineSubtle(scheme),
-                    lineWidth: 0.6
-                )
-            )
+            .menuStyle(.borderlessButton)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("切换查看全部模型总览或单个模型的详细用量与缓存命中率")
+
+            if activeBucket != nil {
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        selectedModelKey = nil
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("清除筛选")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(GlassTheme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
         }
-        .buttonStyle(.plain)
     }
 
     // MARK: - 4 QuotaView-Style KPI Summary Cards (Including Cache Hit Rate & Estimated Cost)
@@ -604,25 +636,29 @@ struct UsageDashboardView: View {
 
             // Card 2: Prompt Cache Hit Rate (with QuotaView-style circular gauge ring!)
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                HStack(alignment: .center) {
                     Label("缓存命中率", systemImage: "bolt.circle.fill")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(GlassTheme.textSecondary)
-                    Spacer()
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
                     ZStack {
                         Circle()
-                            .stroke(GlassTheme.subtlePillFill(scheme), lineWidth: 3)
+                            .stroke(GlassTheme.subtlePillFill(scheme), lineWidth: 2.8)
                         Circle()
                             .trim(from: 0, to: CGFloat(min(1.0, max(0.0, summary.cacheHitRate))))
-                            .stroke(cacheTint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                            .stroke(cacheTint, style: StrokeStyle(lineWidth: 2.8, lineCap: .round))
                             .rotationEffect(.degrees(-90))
                     }
-                    .frame(width: 22, height: 22)
+                    .frame(width: 20, height: 20)
                 }
+                .frame(height: 20)
 
                 Text(String(format: "%.1f%%", hitPct))
                     .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundColor(cacheTint)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
 
                 Text(
                     summary.savedByCacheUSD > 0.0001
@@ -634,7 +670,7 @@ struct UsageDashboardView: View {
                 .lineLimit(1)
             }
             .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .leading)
             .adaptiveChatSurface(cornerRadius: 16)
 
             // Card 3: Estimated Cost (Reference Pricing, $0 for Free Pool)
@@ -667,20 +703,24 @@ struct UsageDashboardView: View {
 
     private func kpiCard(title: String, icon: String, iconColor: Color, value: String, footnote: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(alignment: .center) {
                 Label(title, systemImage: icon)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(GlassTheme.textSecondary)
-                Spacer()
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 Circle()
                     .fill(iconColor.opacity(0.18))
                     .frame(width: 10, height: 10)
                     .overlay(Circle().fill(iconColor).frame(width: 5, height: 5))
             }
+            .frame(height: 20)
 
             Text(value)
                 .font(.system(size: 24, weight: .bold, design: .rounded).monospacedDigit())
                 .foregroundColor(GlassTheme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
 
             Text(footnote)
                 .font(.system(size: 10.5))
@@ -688,7 +728,7 @@ struct UsageDashboardView: View {
                 .lineLimit(1)
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .leading)
         .adaptiveChatSurface(cornerRadius: 16)
     }
 

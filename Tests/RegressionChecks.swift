@@ -261,6 +261,35 @@ final class StabilityTests {
             checkEqual(result.usage?.inputTokens, 12)
             checkEqual(result.usage?.outputTokens, 3)
         }
+
+        // Verify Subprocess overrides inherited PWD & strips OLDPWD to match workingDirectory
+        var pwdOutput = Data()
+        let pwdRun = try Subprocess.run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "printf '%s|%s' \"$PWD\" \"${OLDPWD:-unset}\""],
+            directory: root,
+            environment: ["PATH": "/bin:/usr/bin", "PWD": "/tmp/stale-dir", "OLDPWD": "/tmp/old-dir"],
+            stdout: { pwdOutput.append($0) }
+        )
+        checkEqual(pwdRun.status, 0)
+        checkEqual(String(decoding: pwdOutput, as: UTF8.self), "\(root.path)|unset")
+
+        // Verify OpenCode permission-denied tool error with exit code 0 & empty text is NOT swallowed as success
+        let deniedExec = root.appendingPathComponent("opencode-denied")
+        let deniedEvents = """
+            {"type":"step_start","sessionID":"denied-session"}
+            {"type":"tool","part":{"type":"tool","tool":"read","state":{"status":"error","error":"The user rejected permission to use this specific tool call."}}}
+            {"type":"step_finish","part":{"reason":"tool-calls"}}
+            """
+        try Data("#!/bin/sh\nprintf '%s\\n' '\(deniedEvents)'\n".utf8).write(to: deniedExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: deniedExec.path)
+        var deniedAgent = AgentConfig.defaultRoster()[0]
+        deniedAgent.driver = .opencodeCLI
+        deniedAgent.binaryPath = deniedExec.path
+        let deniedRes = await CLIRunner.shared.run(agent: deniedAgent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+                                                   permissionMode: .turbo, handle: ActiveRunHandle(agentId: deniedAgent.id, roomId: UUID()),
+                                                   onStreamDelta: { _ in }, onActivity: { _ in })
+        check(deniedRes.errorKind != .none)
     }
 
     func testWorkspacePermissions() throws {
