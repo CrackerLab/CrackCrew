@@ -215,6 +215,8 @@ struct GalaxyEdgeIndex: Sendable {
 final class GalaxyRAGEngine: @unchecked Sendable {
     static let shared = GalaxyRAGEngine()
 
+    static func roomNodeID(_ roomID: UUID) -> String { "room-\(roomID.uuidString)" }
+
     private let dbURL: URL
     private let workspace: WorkspaceManager
     private let queue = DispatchQueue(label: "com.cracker.glasscrew.galaxy-rag", qos: .utility)
@@ -248,6 +250,22 @@ final class GalaxyRAGEngine: @unchecked Sendable {
         await withCheckedContinuation { cont in
             queue.async { [self] in
                 cont.resume(returning: cachedSnapshot)
+            }
+        }
+    }
+
+    func relatedRoomsAsync(to roomID: UUID, limit: Int = 5) async -> [(UUID, GalaxyNodeKind)] {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                var seen: Set<UUID> = [roomID]
+                var related: [(UUID, GalaxyNodeKind)] = []
+                for (id, _) in cachedAdjacency[Self.roomNodeID(roomID)] ?? [] {
+                    guard related.count < limit else { break }
+                    guard let node = cachedNodeById[id], let value = node.roomId,
+                          let otherRoom = UUID(uuidString: value), seen.insert(otherRoom).inserted else { continue }
+                    related.append((otherRoom, node.kind))
+                }
+                continuation.resume(returning: related)
             }
         }
     }
@@ -515,7 +533,7 @@ final class GalaxyRAGEngine: @unchecked Sendable {
 
             let full = "\(room.title)\n\(roomBody)"
             let toks = extractTokens(full)
-            let roomNodeId = "room-\(room.id.uuidString)"
+            let roomNodeId = Self.roomNodeID(room.id)
             roomDrafts.append(RawDraftNode(
                 id: roomNodeId,
                 kind: .task,

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Manages ~/GlassCrew/ directory layout:
 /// - ~/GlassCrew/MEMORY.md (Global shared memory across all rooms & models)
@@ -21,8 +22,42 @@ final class WorkspaceManager: @unchecked Sendable {
     private let gitQueue = DispatchQueue(label: "app.glasscrew.workspace.git", qos: .utility)
     private let initLock = NSLock()
     private var pendingRoomInits: [String: Task<Void, Never>] = [:]
+    private var fileInventories: [String: WorkspaceFileInventory] = [:] // ioQueue
     private var repository: CrewRepository?
+    private var profileLock: ProfileLock?
+    private var usageAvailable = false
+    private var pendingState: PersistedAppState?
+    private var pendingUsage: [UsageWrite] = []
+    private var stateSaveError: String?
+    private var usageSaveError: String?
     static let storageFailure = Notification.Name("CrackCrew.workspace.storageFailure")
+
+    struct StorageNotice: Sendable {
+        let stateError: String?
+        let usageError: String?
+    }
+
+    private enum UsageWrite {
+        case replace([UsageLedgerEntry])
+        case append(UsageLedgerEntry)
+    }
+
+    private final class ProfileLock {
+        let fd: Int32
+
+        init(root: URL) throws {
+            let path = root.appendingPathComponent(".crew-storage.lock").path
+            let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw LocalSQLite.Failure(message: "无法锁定本地任务目录。") }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                Darwin.close(fd)
+                throw LocalSQLite.Failure(message: "已有 CrackCrew 实例在写入此任务目录。关闭其他实例后重新打开即可恢复写入。")
+            }
+            self.fd = fd
+        }
+
+        deinit { Darwin.close(fd) }
+    }
 
     init(rootOverride: URL? = nil) {
         let fm = FileManager.default
@@ -45,11 +80,6 @@ final class WorkspaceManager: @unchecked Sendable {
 
         // Existing room links are checked when their workspace is opened.
         try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: tasksRootURL, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: sharedSkillsURL, withIntermediateDirectories: true)
-        ioQueue.async { [self] in
-            seedStarterFilesIfNeeded()
-        }
     }
 
     private func seedStarterFilesIfNeeded() {
@@ -84,6 +114,7 @@ final class WorkspaceManager: @unchecked Sendable {
         var state: PersistedAppState?
         var usage: [UsageLedgerEntry] = []
         var errors: [String] = []
+        var readOnlyReason: String?
     }
 
     func loadStartupData() async -> StartupData {
@@ -91,16 +122,33 @@ final class WorkspaceManager: @unchecked Sendable {
             ioQueue.async { [self] in
                 var data = StartupData()
                 do {
-                    let repository = try CrewRepository(root: rootURL)
+                    if profileLock == nil {
+                        do {
+                            profileLock = try ProfileLock(root: rootURL)
+                        } catch {
+                            data.readOnlyReason = error.localizedDescription
+                        }
+                    }
+                    let repository = try CrewRepository(root: rootURL, readOnly: profileLock == nil)
                     self.repository = repository
                     do {
                         data.state = try repository.loadState()
-                    } catch { data.errors.append("聊天记录：\(error.localizedDescription)") }
+                        if let issue = repository.stateRecoveryMessage { data.readOnlyReason = issue }
+                    } catch {
+                        data.readOnlyReason = "聊天记录：\(error.localizedDescription)"
+                    }
                     do {
                         data.usage = try repository.loadUsage()
+                        usageAvailable = data.readOnlyReason == nil
                     } catch { data.errors.append("用量：\(error.localizedDescription)") }
+                    if data.readOnlyReason == nil {
+                        let fm = FileManager.default
+                        try fm.createDirectory(at: tasksRootURL, withIntermediateDirectories: true)
+                        try fm.createDirectory(at: sharedSkillsURL, withIntermediateDirectories: true)
+                        seedStarterFilesIfNeeded()
+                    }
                 } catch {
-                    data.errors.append(error.localizedDescription)
+                    data.readOnlyReason = data.readOnlyReason ?? error.localizedDescription
                 }
                 continuation.resume(returning: data)
             }
@@ -108,34 +156,80 @@ final class WorkspaceManager: @unchecked Sendable {
     }
 
     func saveStateAsync(_ state: PersistedAppState) {
-        dispatchSave("聊天记录") { try $0.saveState(state) }
+        ioQueue.async { [self] in
+            pendingState = state
+            commitPendingWrites()
+        }
     }
 
     func saveUsageLedgerAsync(_ entries: [UsageLedgerEntry]) {
-        dispatchSave("用量记录") { try $0.saveUsage(entries) }
+        ioQueue.async { [self] in
+            guard usageAvailable else { return }
+            pendingUsage = [.replace(entries)]
+            commitPendingWrites()
+        }
     }
 
     func appendUsageAsync(_ entry: UsageLedgerEntry) {
-        dispatchSave("用量记录") { try $0.appendUsage(entry) }
+        ioQueue.async { [self] in
+            guard usageAvailable else { return }
+            pendingUsage.append(.append(entry))
+            commitPendingWrites()
+        }
     }
 
-    private func dispatchSave(_ name: String, _ operation: @escaping (CrewRepository) throws -> Void) {
-        ioQueue.async { [self] in
+    private func commitPendingWrites() {
+        guard let repository, profileLock != nil else { return }
+        let oldStateError = stateSaveError
+        let oldUsageError = usageSaveError
+        if let state = pendingState {
             do {
-                guard let repository else { throw LocalSQLite.Failure(message: "存储不可用") }
-                try operation(repository)
+                try repository.saveState(state)
+                pendingState = nil
+                stateSaveError = nil
             } catch {
-                let detail = "\(name)未保存：\(error.localizedDescription)"
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: Self.storageFailure, object: detail)
+                stateSaveError = "聊天记录未保存：\(error.localizedDescription)"
+            }
+        }
+        var committed = 0
+        for write in pendingUsage {
+            do {
+                switch write {
+                case .append(let entry): try repository.appendUsage(entry)
+                case .replace(let ledger): try repository.saveUsage(ledger)
                 }
+                committed += 1
+                usageSaveError = nil
+            } catch {
+                usageSaveError = "用量记录未保存：\(error.localizedDescription)"
+                break
+            }
+        }
+        if committed > 0 { pendingUsage.removeFirst(committed) }
+        if oldStateError != stateSaveError || oldUsageError != usageSaveError {
+            let notice = StorageNotice(stateError: stateSaveError, usageError: usageSaveError)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.storageFailure, object: notice)
             }
         }
     }
 
-    func flushPersistence() async {
+    @discardableResult
+    func flushPersistence() async -> [String] {
         await withCheckedContinuation { continuation in
-            ioQueue.async { continuation.resume() }
+            ioQueue.async { [self] in
+                commitPendingWrites()
+                continuation.resume(returning: [stateSaveError, usageSaveError].compactMap { $0 })
+            }
+        }
+    }
+
+    func flushChatBeforeRunning() async -> Bool {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [self] in
+                commitPendingWrites()
+                continuation.resume(returning: profileLock != nil && stateSaveError == nil)
+            }
         }
     }
 
@@ -663,13 +757,26 @@ final class WorkspaceManager: @unchecked Sendable {
     func listVisibleFilesAsync(in room: TaskRoom) async -> [String] {
         await withCheckedContinuation { cont in
             ioQueue.async { [self] in
-                cont.resume(returning: listVisibleFiles(in: room))
+                let root = roomDirectory(for: room).resolvingSymlinksInPath()
+                let key = root.path
+                if let cached = fileInventories[key], cached.isCurrent() {
+                    cont.resume(returning: cached.paths)
+                    return
+                }
+                var fresh = WorkspaceFileInventory(root: root)
+                if !fresh.isCurrent() { fresh = WorkspaceFileInventory(root: root) }
+                fileInventories.removeValue(forKey: key)
+                let entryBudget = 32_768
+                if fresh.entryCount <= entryBudget {
+                    if fileInventories.count >= 16 ||
+                        fileInventories.values.reduce(fresh.entryCount, { $0 + $1.entryCount }) > entryBudget {
+                        fileInventories.removeAll()
+                    }
+                    fileInventories[key] = fresh
+                }
+                cont.resume(returning: fresh.paths)
             }
         }
-    }
-
-    func listVisibleFiles(in room: TaskRoom) -> [String] {
-        Array(snapshotFileModificationDates(in: room).keys).sorted()
     }
 
     // MARK: - Workspace history
@@ -686,10 +793,15 @@ final class WorkspaceManager: @unchecked Sendable {
         try await gitOperation(at: roomDirectory(for: room)) { try $0.begin() }
     }
 
-    func finishRound(_ round: WorkspaceHistory.Round, in room: TaskRoom) async throws -> [FileCardItem] {
+    struct FinishedRound {
+        let changes: [WorkspaceHistory.Change]
+        let cards: [FileCardItem]
+    }
+
+    func finishRound(_ round: WorkspaceHistory.Round, in room: TaskRoom) async throws -> FinishedRound {
         try await gitOperation(at: roomDirectory(for: room)) { history in
             let changes = try history.finish(round)
-            return changes.compactMap { change -> FileCardItem? in
+            let cards = changes.compactMap { change -> FileCardItem? in
                 guard !change.isDeletion,
                       !change.path.split(separator: "/").contains(where: { $0.hasPrefix(".") }),
                       !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].contains(change.path) else { return nil }
@@ -697,6 +809,7 @@ final class WorkspaceManager: @unchecked Sendable {
                 let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
                 return FileCardItem(fileName: url.lastPathComponent, relativePath: change.path, sizeBytes: size)
             }.sorted { $0.relativePath < $1.relativePath }
+            return FinishedRound(changes: changes, cards: cards)
         }
     }
 
@@ -714,12 +827,50 @@ final class WorkspaceManager: @unchecked Sendable {
         (try? await gitOperation(at: roomDirectory(for: room)) { $0.hasUndo() }) ?? false
     }
 
-    func previewLastRoundUndoAsync(in room: TaskRoom) async -> [WorkspaceHistory.Change] {
-        (try? await gitOperation(at: roomDirectory(for: room)) { try $0.previewUndo() }) ?? []
+    func previewLastRoundUndoAsync(in room: TaskRoom) async throws -> WorkspaceHistory.UndoPreview? {
+        try await gitOperation(at: roomDirectory(for: room)) { try $0.undoPreview() }
     }
 
-    func undoLastRoundAsync(in room: TaskRoom) async throws -> [WorkspaceHistory.Change] {
-        try await gitOperation(at: roomDirectory(for: room)) { try $0.undo() }
+    func applyCheckpointUndo(in room: TaskRoom, expectedAfter: String) async throws -> WorkspaceHistory.PendingUndo {
+        try await gitOperation(at: roomDirectory(for: room)) { try $0.startUndo(expectedAfter: expectedAfter) }
+    }
+
+    func finalizeCheckpointUndo(_ undo: WorkspaceHistory.PendingUndo, in room: TaskRoom) async throws {
+        try await gitOperation(at: roomDirectory(for: room)) { try $0.commitUndo(undo) }
+    }
+
+    func compensateCheckpointUndo(_ undo: WorkspaceHistory.PendingUndo, in room: TaskRoom) async throws {
+        try await gitOperation(at: roomDirectory(for: room)) { try $0.compensateUndo(undo) }
+    }
+
+    func saveUndoState(_ state: PersistedAppState) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            ioQueue.async { [self] in
+                continuation.resume(with: Result {
+                    guard let repository, profileLock != nil else { throw LocalSQLite.Failure(message: "存储不可用") }
+                    try repository.saveState(state)
+                    pendingState = nil
+                })
+            }
+        }
+    }
+
+    func recoverUndoTransactions(in rooms: [TaskRoom]) async -> [String] {
+        await withCheckedContinuation { continuation in
+            gitQueue.async { [self] in
+                let errors = rooms.compactMap { room -> String? in
+                    let history = WorkspaceHistory(directory: roomDirectory(for: room))
+                    guard history.mayNeedUndoRecovery else { return nil }
+                    do {
+                        try history.recoverUndo(persistedAfter: room.lastAppliedUndo)
+                        return nil
+                    } catch {
+                        return "\(room.title) 的检查点回退等待恢复。\(error.localizedDescription)"
+                    }
+                }
+                continuation.resume(returning: errors)
+            }
+        }
     }
 
     private func ensureSymlink(at linkURL: URL, destination: URL) {

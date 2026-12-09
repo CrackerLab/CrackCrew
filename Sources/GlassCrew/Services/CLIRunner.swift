@@ -11,7 +11,9 @@ final class ActiveRunHandle: @unchecked Sendable {
     private var cancelNetwork: (() -> Void)?
     private var _isCancelled = false
     private var _killedByWatchdog = false
-    private var _lastOutputAt: Date = Date()
+    private let startedInstant = ContinuousClock.now
+    private var lastProgressAt = ContinuousClock.now
+    private var progressGeneration: UInt64 = 0
     private var _recentActivities: [String] = []
     private var _outputTail: String = ""
     private var _stderrTail: String = ""
@@ -45,7 +47,7 @@ final class ActiveRunHandle: @unchecked Sendable {
 
     func recordActivity(_ text: String) {
         lock.lock()
-        _lastOutputAt = Date()
+        markProgress()
         _recentActivities.append(text)
         if _recentActivities.count > 40 {
             _recentActivities.removeFirst(_recentActivities.count - 40)
@@ -55,7 +57,7 @@ final class ActiveRunHandle: @unchecked Sendable {
 
     func appendOutput(_ chunk: String) {
         lock.lock()
-        _lastOutputAt = Date()
+        markProgress()
         _outputTail += chunk
         if _outputTail.count > 4000 {
             _outputTail = String(_outputTail.suffix(4000))
@@ -72,6 +74,15 @@ final class ActiveRunHandle: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func markProgress() {
+        lastProgressAt = .now
+        progressGeneration &+= 1
+    }
+
+    func recordProgress() { lock.withLock { markProgress() } }
+
+    var progressVersion: UInt64 { lock.withLock { progressGeneration } }
+
     var isCancelled: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -85,7 +96,19 @@ final class ActiveRunHandle: @unchecked Sendable {
     }
 
     func cancel(byWatchdog: Bool = false) {
+        _ = cancel(expectedProgress: nil, byWatchdog: byWatchdog)
+    }
+
+    func cancelIfNoProgress(since version: UInt64, byWatchdog: Bool) -> Bool {
+        cancel(expectedProgress: version, byWatchdog: byWatchdog)
+    }
+
+    private func cancel(expectedProgress: UInt64?, byWatchdog: Bool) -> Bool {
         lock.lock()
+        if _isCancelled || expectedProgress.map({ $0 != progressGeneration }) == true {
+            lock.unlock()
+            return false
+        }
         _isCancelled = true
         if byWatchdog { _killedByWatchdog = true }
         let proc = process
@@ -96,15 +119,16 @@ final class ActiveRunHandle: @unchecked Sendable {
         if let proc = proc {
             terminateProcess(proc)
         }
+        return true
     }
 
     func telemetrySnapshot() -> (elapsedSeconds: Int, idleSeconds: Int, activities: [String], outputTail: String, stderrTail: String) {
         lock.lock()
         defer { lock.unlock() }
-        let now = Date()
+        let now = ContinuousClock.now
         return (
-            Int(now.timeIntervalSince(startedAt)),
-            Int(now.timeIntervalSince(_lastOutputAt)),
+            Int(startedInstant.duration(to: now).components.seconds),
+            Int(lastProgressAt.duration(to: now).components.seconds),
             _recentActivities,
             _outputTail,
             _stderrTail
@@ -194,7 +218,7 @@ final class CLIRunner: Sendable {
 
         let executablePath: String
         var arguments: [String] = []
-        var stdinPrompt: String? = nil
+        var stdinPrompt: Data?
         var codexLastMsgURL: URL? = nil
         let trimmedModel = agent.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEffort = (agent.reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -224,7 +248,18 @@ final class CLIRunner: Sendable {
             if let sid = sessionId, !sid.isEmpty {
                 arguments += ["--resume", sid]
             }
-            arguments.append("-p=\(prompt)")
+            if prompt.utf8.count > 64 * 1024 || prompt.utf8.contains(0) {
+                // Antigravity's documented headless stream accepts one user message per stdin line.
+                let message = ["event": "user", "message": ["content": prompt]] as [String: Any]
+                guard var line = try? JSONSerialization.data(withJSONObject: message) else {
+                    return missingBinaryResult("无法编码发送给 agy 的长消息。", start: start)
+                }
+                line.append(0x0A)
+                arguments += ["--input-format", "stream-json"]
+                stdinPrompt = line
+            } else {
+                arguments.append("-p=\(prompt)")
+            }
 
         case .codexCLI:
             guard let bin = EnvironmentResolver.shared.resolveBinary(for: .codexCLI, overridePath: agent.binaryPath) else {
@@ -256,7 +291,7 @@ final class CLIRunner: Sendable {
                     arguments += ["-m", trimmedModel]
                 }
                 arguments += [sid, "-"]
-                stdinPrompt = prompt
+                stdinPrompt = Data(prompt.utf8)
             } else {
                 arguments = ["--search", "exec", "--json", "-C", canonicalWorkingDir.path]
                 if effectiveMode == .turbo {
@@ -272,7 +307,7 @@ final class CLIRunner: Sendable {
                     arguments += ["-m", trimmedModel]
                 }
                 arguments.append("-")
-                stdinPrompt = prompt
+                stdinPrompt = Data(prompt.utf8)
             }
 
         case .opencodeCLI:
@@ -283,7 +318,7 @@ final class CLIRunner: Sendable {
             // Verified against opencode 1.19.6:
             // --pure skips per-folder `.opencode/node_modules` & `.gitignore` bootstrap (10x faster & safe in read-only sandbox)
             // --thinking streams reasoning parts; --dir pins instance root to canonicalWorkingDir
-            arguments = ["run", "--pure", "--format", "json", "--thinking", "--dir", canonicalWorkingDir.path]
+            arguments = ["run", "--format", "json", "--thinking", "--dir", canonicalWorkingDir.path]
             if !trimmedModel.isEmpty {
                 arguments += ["--model", trimmedModel]
             }
@@ -293,13 +328,17 @@ final class CLIRunner: Sendable {
             if let sid = sessionId, !sid.isEmpty {
                 arguments += ["--session", sid]
             }
-            arguments.append(prompt)
+            // OpenCode combines positional arguments with stdin. Supply a single source for the prompt.
+            stdinPrompt = Data(prompt.utf8)
 
         case .customCLI:
             executablePath = "/bin/zsh"
             let template = agent.customCommandTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !template.isEmpty else {
                 return missingBinaryResult("自定义 CLI 命令模板为空，请在成员设置中填写。", start: start)
+            }
+            guard !prompt.utf8.contains(0) else {
+                return missingBinaryResult("自定义 CLI 无法通过命令参数接收包含 NUL 的消息。请改用支持标准输入的成员。", start: start)
             }
             let escaped = prompt.replacingOccurrences(of: "'", with: "'\\''")
             let cmd = template.replacingOccurrences(of: "{{prompt}}", with: "'\(escaped)'")
@@ -319,6 +358,10 @@ final class CLIRunner: Sendable {
                     let environment = EnvironmentResolver.shared.resolvedEnvironment()
                     var launchURL = URL(fileURLWithPath: executablePath)
                     var launchArguments = arguments
+                    if agent.driver == .opencodeCLI,
+                       effectiveMode == .safe || environment["CRACKCREW_OPENCODE_PLUGINS"] != "1" {
+                        launchArguments.insert("--pure", at: 1)
+                    }
                     if effectiveMode != .turbo && (agent.driver == .opencodeCLI || agent.driver == .customCLI) {
                         guard let profile = WorkspaceSandbox.profile(mode: effectiveMode, directory: canonicalWorkingDir,
                                                                      driver: agent.driver, environment: environment) else {
@@ -326,7 +369,7 @@ final class CLIRunner: Sendable {
                             return
                         }
                         launchURL = WorkspaceSandbox.executable
-                        launchArguments = ["-p", profile, executablePath] + arguments
+                        launchArguments = ["-p", profile, executablePath] + launchArguments
                     }
 
                     let parser = StreamEventParser(driver: agent.driver)
@@ -336,6 +379,7 @@ final class CLIRunner: Sendable {
                     func consume(_ line: String) {
                         let parsed = parser.consume(line: line)
                         if let thinking = parsed.thinkingDelta, !thinking.isEmpty {
+                            handle.recordProgress()
                             onThinkingDelta(thinking)
                         }
                         if let delta = parsed.textDelta, !delta.isEmpty {
@@ -348,6 +392,7 @@ final class CLIRunner: Sendable {
                             onActivity(activity)
                         }
                         if parsed.usageUpdated, let snap = parser.capturedUsage {
+                            handle.recordProgress()
                             onUsageUpdate(snap)
                         }
                     }
@@ -362,7 +407,7 @@ final class CLIRunner: Sendable {
                         }
                         execution = try Subprocess.run(
                             executable: launchURL, arguments: launchArguments, directory: canonicalWorkingDir,
-                            environment: environment, input: stdinPrompt.map { Data($0.utf8) },
+                            environment: environment, input: stdinPrompt,
                             onLaunch: { handle.attach(process: $0) },
                             stdout: { data in
                                 stdoutLineBuffer.append(data)
@@ -378,11 +423,14 @@ final class CLIRunner: Sendable {
                             consume(String(decoding: stdoutLineBuffer, as: UTF8.self))
                         }
                     } catch {
+                        let failure = Self.isArgumentTooLong(error)
+                            ? "这条消息超出当前 CLI 的命令参数长度。请改用支持长消息的成员，或将长正文作为附件。"
+                            : "启动或读取 CLI 失败：\(error.localizedDescription)"
                         continuation.resume(returning: RunnerResult(
                             finalText: parser.finalAccumulatedText(), sessionId: parser.capturedSessionId ?? sessionId,
                             activities: capturedActivities, errorKind: .generic,
-                            errorMessage: "启动或读取 CLI 失败：\(error.localizedDescription)",
-                            durationSeconds: Date().timeIntervalSince(start)
+                            errorMessage: failure, durationSeconds: Date().timeIntervalSince(start),
+                            usage: parser.capturedUsage, thinkingText: parser.accumulatedThinkingText()
                         ))
                         return
                     }
@@ -433,7 +481,10 @@ final class CLIRunner: Sendable {
                     }
 
                     let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let parserErr = parser.capturedError ?? (trimmedFinal.isEmpty ? parser.capturedToolError : nil)
+                    let terminalMissing = agent.driver != .customCLI && !parser.confirmedCompletion
+                    let parserErr = parser.capturedError
+                        ?? ((trimmedFinal.isEmpty || terminalMissing) ? parser.capturedToolError : nil)
+                        ?? (terminalMissing ? "CLI 未返回本轮完成事件，已保留收到的内容。" : nil)
 
                     if exitCode != 0 || parserErr != nil || execution.outputTruncated {
                         let combinedErr = [parserErr, execution.outputTruncated ? "子进程结束后输出流未正常关闭" : nil,
@@ -528,6 +579,8 @@ final class CLIRunner: Sendable {
         var reportedModel: String? = nil
         var apiUsage: TokenUsageSnapshot? = nil
         var finished = false
+        var receivedCompletionEvent = false
+        var terminalIssue: String?
         do {
             let (bytes, response) = try await URLSession.shared.bytes(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -558,13 +611,14 @@ final class CLIRunner: Sendable {
                         errorMessage: "已停止",
                         durationSeconds: Date().timeIntervalSince(start),
                         resolvedModel: reportedModel ?? requestedModel,
-                        usage: apiUsage
+                        usage: apiUsage,
+                        thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
                     )
                 }
                 guard line.hasPrefix("data:") else { continue }
                 let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                 if payloadStr == "[DONE]" {
-                    finished = true
+                    finished = receivedCompletionEvent
                     break
                 }
                 guard let data = payloadStr.data(using: .utf8),
@@ -575,11 +629,16 @@ final class CLIRunner: Sendable {
                     return RunnerResult(finalText: accumulated, sessionId: nil, activities: [], errorKind: kind,
                                         errorMessage: Self.humanReadableError(kind: kind, raw: message, exitCode: 0),
                                         durationSeconds: Date().timeIntervalSince(start), resolvedModel: reportedModel ?? requestedModel,
-                                        usage: apiUsage)
+                                        usage: apiUsage, thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
-                if let choices = json["choices"] as? [[String: Any]],
-                   let reason = choices.first?["finish_reason"] as? String, !reason.isEmpty {
-                    finished = true
+                if let choices = json["choices"] as? [[String: Any]], let choice = choices.first {
+                    receivedCompletionEvent = true
+                    if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
+                        finished = true
+                        if ["length", "content_filter", "tool_calls", "function_call", "error"].contains(reason.lowercased()) {
+                            terminalIssue = "API 提前结束本轮（\(reason)），已保留收到的内容。"
+                        }
+                    }
                 }
                 if reportedModel == nil, let m = json["model"] as? String, !m.isEmpty {
                     reportedModel = m
@@ -605,6 +664,7 @@ final class CLIRunner: Sendable {
                     )
                     if snap.hasData {
                         apiUsage = snap
+                        handle.recordProgress()
                         onUsageUpdate(snap)
                     }
                 }
@@ -613,6 +673,7 @@ final class CLIRunner: Sendable {
                 if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
                    !reasoning.isEmpty {
                     accumulatedThinking += reasoning
+                    handle.recordProgress()
                     onThinkingDelta(reasoning)
                 }
                 if let content = delta["content"] as? String, !content.isEmpty {
@@ -626,8 +687,8 @@ final class CLIRunner: Sendable {
                 finalText: accumulated.trimmingCharacters(in: .whitespacesAndNewlines),
                 sessionId: nil,
                 activities: [],
-                errorKind: finished ? .none : .network,
-                errorMessage: finished ? nil : "API 输出在结束前断开，已保留收到的内容。",
+                errorKind: terminalIssue != nil ? .generic : (finished ? .none : .network),
+                errorMessage: terminalIssue ?? (finished ? nil : "API 未返回有效的本轮完成事件，已保留收到的内容。"),
                 durationSeconds: Date().timeIntervalSince(start),
                 resolvedModel: reportedModel ?? requestedModel,
                 usage: apiUsage,
@@ -642,12 +703,20 @@ final class CLIRunner: Sendable {
                 errorKind: kind,
                 errorMessage: kind == .cancelled ? "已停止" : "网络连接失败：\(error.localizedDescription)",
                 durationSeconds: Date().timeIntervalSince(start),
-                resolvedModel: reportedModel ?? requestedModel, usage: apiUsage
+                resolvedModel: reportedModel ?? requestedModel, usage: apiUsage,
+                thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         }
     }
 
     // MARK: - Helpers
+
+    private static func isArgumentTooLong(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(E2BIG) { return true }
+        guard let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error else { return false }
+        return isArgumentTooLong(underlying)
+    }
 
     private func missingBinaryResult(_ message: String, start: Date) -> RunnerResult {
         RunnerResult(
@@ -724,6 +793,9 @@ private final class StreamEventParser {
     private var _openCodeAccumulatedUsage = TokenUsageSnapshot()
     private var _openCodeCurrentStepText = ""
     private var _openCodeFinalStopText = ""
+    private var _confirmedCompletion = false
+
+    var confirmedCompletion: Bool { lock.withLock { _confirmedCompletion } }
 
     var capturedSessionId: String? {
         lock.lock()
@@ -892,30 +964,31 @@ private final class StreamEventParser {
                 _capturedSessionId = cid
             }
 
-            let response = (res["response"] as? String) ?? ""
-            if accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                accumulatedText = response
-                return (response, nil, nil)
+            let status = (res["status"] as? String ?? "").uppercased()
+            _confirmedCompletion = ["SUCCESS", "OK", "COMPLETED"].contains(status)
+            if !_confirmedCompletion {
+                _capturedError = (res["error"] as? String)
+                    ?? ((res["error"] as? [String: Any])?["message"] as? String)
+                    ?? (res["message"] as? String)
+                    ?? "agy 未确认本轮成功（\(status.isEmpty ? "状态未知" : status)）。"
             }
-
+            let response = (res["response"] as? String) ?? ""
             if let denied = res["denied_actions"] as? [[String: Any]], !denied.isEmpty,
-               accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+               accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let names = denied.compactMap { ($0["display_name"] as? String) ?? ($0["action"] as? String) }.joined(separator: "、")
                 _capturedError = "无头模式下权限被拒（\(names.isEmpty ? "工具调用" : names)），当前只读/受限模式不允许执行该操作。"
             }
-
-            let status = (res["status"] as? String ?? "").uppercased()
-            if (status == "ERROR" || status == "FAILED"),
-               let errMsg = (res["error"] as? String) ?? (res["message"] as? String), !errMsg.isEmpty {
-                _capturedError = errMsg
+            if accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                accumulatedText = response
+                return (response, nil, nil)
             }
             return (nil, nil, nil)
         }
 
         if agyEvent == "error" {
-            if let errMsg = (json["error"] as? String) ?? (json["message"] as? String), !errMsg.isEmpty {
-                _capturedError = errMsg
-            }
+            _capturedError = (json["error"] as? String) ?? (json["message"] as? String) ?? "agy 报告本轮失败。"
             return (nil, nil, nil)
         }
 
@@ -928,14 +1001,16 @@ private final class StreamEventParser {
     private func consumeCodexEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
         let eventType = (json["type"] as? String ?? "").lowercased()
 
+        if eventType == "turn.completed" {
+            _confirmedCompletion = true
+            return (nil, nil, nil)
+        }
         if eventType == "error" || eventType == "turn.failed" {
             let errObj = json["error"] as? [String: Any]
             let msg = (json["message"] as? String)
                 ?? (errObj?["message"] as? String)
                 ?? (json["error"] as? String)
-            if let msg, !msg.isEmpty {
-                _capturedError = msg
-            }
+            _capturedError = msg ?? "Codex 报告本轮失败。"
             return (nil, nil, nil)
         }
 
@@ -1000,6 +1075,7 @@ private final class StreamEventParser {
         let eventType = (json["type"] as? String ?? "").lowercased()
 
         if eventType == "step_start" {
+            _confirmedCompletion = false
             _openCodeCurrentStepText = ""
             return (nil, nil, nil)
         }
@@ -1008,8 +1084,11 @@ private final class StreamEventParser {
             let part = json["part"] as? [String: Any]
             let reason = (part?["reason"] as? String ?? "").lowercased()
             let stepText = _openCodeCurrentStepText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if reason == "stop" && !stepText.isEmpty {
-                _openCodeFinalStopText = stepText
+            if reason == "stop" {
+                _confirmedCompletion = true
+                if !stepText.isEmpty { _openCodeFinalStopText = stepText }
+            } else if ["length", "error", "content-filter", "content_filter"].contains(reason) {
+                _capturedError = "OpenCode 提前结束本轮（\(reason)），已保留收到的内容。"
             }
             // If reason == "tool-calls", any short English narration emitted before calling tools
             // stays out of `_openCodeFinalStopText` so the final bubble contains ONLY the clean final answer!
@@ -1018,10 +1097,8 @@ private final class StreamEventParser {
         }
 
         if eventType == "error" {
-            if let err = (json["error"] as? String) ?? ((json["error"] as? [String: Any])?["message"] as? String) ?? (json["message"] as? String),
-               !err.isEmpty {
-                _capturedError = err
-            }
+            _capturedError = (json["error"] as? String) ?? ((json["error"] as? [String: Any])?["message"] as? String)
+                ?? (json["message"] as? String) ?? "OpenCode 报告本轮失败。"
             return (nil, nil, nil)
         }
 
@@ -1173,7 +1250,7 @@ private final class StreamEventParser {
     private func captureTokenUsage(from json: [String: Any]) -> Bool {
         func intVal(_ obj: [String: Any]?, _ key: String) -> Int {
             if let v = obj?[key] as? Int { return v }
-            if let v = obj?[key] as? Double { return Int(v) }
+            if let v = obj?[key] as? Double, let exact = Int(exactly: v.rounded(.towardZero)) { return exact }
             return 0
         }
 

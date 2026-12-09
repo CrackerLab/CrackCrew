@@ -201,7 +201,7 @@ struct MessageBubbleView: View {
                         .foregroundColor(GlassTheme.textTertiary)
                 }
 
-                Text(markdownAttributed(message.content))
+                messageMarkdown
                     .font(.system(size: 13))
                     .foregroundColor(GlassTheme.textPrimary)
                     .textSelection(.enabled)
@@ -294,7 +294,7 @@ struct MessageBubbleView: View {
                 }
 
                 if !message.content.isEmpty {
-                    Text(markdownAttributed(message.content))
+                    messageMarkdown
                         .font(.system(size: 13.5, weight: .regular))
                         .foregroundColor(
                             message.isError
@@ -506,6 +506,14 @@ struct MessageBubbleView: View {
 
     // MARK: - Formatting Helpers
 
+    @ViewBuilder private var messageMarkdown: some View {
+        if message.content.utf8.count <= 4_096 {
+            Text(markdownAttributed(message.content))
+        } else {
+            LongMessageMarkdown(content: message.content, isStreaming: message.isStreaming)
+        }
+    }
+
     private final class FormattedMessage {
         let text: AttributedString
         init(_ text: AttributedString) { self.text = text }
@@ -553,6 +561,67 @@ struct MessageBubbleView: View {
         case "swift", "py", "ts", "js", "json", "html", "css": return "chevron.left.forwardslash.chevron.right"
         default: return "doc"
         }
+    }
+}
+
+private struct LongMessageMarkdown: View {
+    let content: String
+    let isStreaming: Bool
+    @State private var formatted: (source: String, rendered: AttributedString)?
+
+    private struct RenderingRequest: Equatable {
+        let complete: String?
+        let streamedBucket: Int
+    }
+
+    private var request: RenderingRequest {
+        RenderingRequest(complete: isStreaming ? nil : content,
+                         streamedBucket: isStreaming ? content.utf8.count / 8_192 : 0)
+    }
+
+    var body: some View {
+        Text(displayedText)
+            .task(id: request) {
+                let source: String
+                if let complete = request.complete {
+                    source = complete
+                } else if let boundary = content.range(of: "\n\n", options: .backwards)?.upperBound {
+                    source = String(content[..<boundary])
+                    guard source != formatted?.source else { return }
+                } else {
+                    return
+                }
+                let prefix = isStreaming && formatted.map({ source.hasPrefix($0.source) }) == true ? formatted : nil
+                let unformatted = prefix.map { String(source.dropFirst($0.source.count)) } ?? source
+                let work = Task.detached(priority: .utility) {
+                    guard !Task.isCancelled else { return AttributedString() }
+                    return (try? AttributedString(
+                        markdown: unformatted, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                    )) ?? AttributedString(unformatted)
+                }
+                let rendered = await withTaskCancellationHandler {
+                    await work.value
+                } onCancel: {
+                    work.cancel()
+                }
+                guard !Task.isCancelled else { return }
+                var preview = prefix?.rendered ?? AttributedString()
+                preview.append(rendered)
+                formatted = (source, preview)
+            }
+    }
+
+    private var displayedText: AttributedString {
+        guard let formatted else { return AttributedString(content) }
+        if content == formatted.source { return formatted.rendered }
+        guard isStreaming, content.hasPrefix(formatted.source),
+              let end = content.utf8.index(content.utf8.startIndex,
+                                           offsetBy: formatted.source.utf8.count,
+                                           limitedBy: content.utf8.endIndex).flatMap({ String.Index($0, within: content) })
+        else { return AttributedString(content) }
+        var text = formatted.rendered
+        text.append(AttributedString(content[end...]))
+        return text
     }
 }
 

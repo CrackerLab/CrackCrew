@@ -7,12 +7,29 @@ import CryptoKit
 final class OrchestratorStore: ObservableObject {
     @Published private(set) var isLoadingData = true
     @Published private(set) var storageReadOnlyError: String? = nil
+    @Published private(set) var storageWriteError: String?
+    @Published private(set) var usageWriteError: String?
+    private var usageReadError: String?
+
+    var canModifyData: Bool { storageReadOnlyError == nil && storageWriteError == nil && !isQuitting }
     @Published var agents: [AgentConfig] = []
     @Published var defaultCrewIds: [String] = []
     @Published var activeOrchestratorId: String = "neon"
     @Published var permissionMode: ExecutionPermissionMode = .auto
     @Published var maxAutoHops: Int = 3
-    @Published var rooms: [TaskRoom] = []
+    @Published var rooms: [TaskRoom] = [] {
+        didSet {
+            guard let cached = contextMetricsCache else { return }
+            let oldRoom = oldValue.first(where: { $0.id == cached.id })
+            let newRoom = rooms.first(where: { $0.id == cached.id })
+            guard let oldRoom, let newRoom,
+                  oldRoom.compressedUpToCount == newRoom.compressedUpToCount,
+                  Self.hasSameMessages(oldRoom.messages, newRoom.messages) else {
+                contextMetricsCache = nil
+                return
+            }
+        }
+    }
     @Published var galaxySnapshot: GalaxySnapshot = GalaxySnapshot(nodes: [], edges: [], clusters: [], indexedAt: .distantPast)
     @Published var selectedRoomId: UUID? {
         didSet {
@@ -26,9 +43,22 @@ final class OrchestratorStore: ObservableObject {
     var runtimeStates: [String: AgentRuntimeState] { selectedRoomId.flatMap { runtimeByRoom[$0] } ?? [:] }
     @Published var modelCatalogs: [DriverType: DriverModelCatalog] = [:]
     @Published var usageEntries: [UsageLedgerEntry] = []
-    @Published var canUndoCurrentRoom: Bool = false
-    @Published var undoPreviewChanges: [WorkspaceHistory.Change] = []
-    @Published private(set) var isUndoingInCurrentRoom: Bool = false
+    struct CheckpointPreview: Equatable {
+        let roomID: UUID
+        let files: WorkspaceHistory.UndoPreview
+    }
+    private enum UndoState { case queued, applying }
+    @Published private var checkpointPreview: CheckpointPreview?
+    @Published private(set) var isLoadingCheckpointPreview = false
+    @Published private var undoStates: [UUID: UndoState] = [:]
+    private var isSavingCheckpoint = false
+    var currentCheckpointPreview: CheckpointPreview? {
+        checkpointPreview?.roomID == currentRoom?.id ? checkpointPreview : nil
+    }
+    var canUndoCurrentRoom: Bool { currentCheckpointPreview != nil }
+    var isUndoingInCurrentRoom: Bool {
+        currentRoom.map { undoStates[$0.id] != nil } ?? false
+    }
     @Published private var reviewsByRoom: [UUID: ActiveReviewState] = [:]
     @Published private var compressingRoomIDs: Set<UUID> = []
     var isCompressingContext: Bool { selectedRoomId.map(compressingRoomIDs.contains) ?? false }
@@ -42,9 +72,7 @@ final class OrchestratorStore: ObservableObject {
     private let runner = CLIRunner.shared
     private let watchdog = WatchdogService()
     private var activeHandles: [String: ActiveRunHandle] = [:] // key = "\(roomId)-\(agentId)"
-    private var agentLastFilesSig: [String: String] = [:]      // Prompt-cache dedup: last seen visibleFiles per (room, agent)
-    private var agentLastBriefSig: [String: String] = [:]      // Prompt-cache dedup: last seen BRIEF.md per (room, agent)
-    private var agentLastTodoSig: [String: String] = [:]       // Prompt-cache dedup: last seen TODO.md per (room, agent)
+    private var deliveredContext: [ConversationKey: DeliveredContext] = [:]
     @Published private var occupiedRooms: Set<UUID> = []
     private var roomJobs: [RoomJob] = []
     private var runningJobs: [UUID: RoomJob] = [:]
@@ -56,10 +84,44 @@ final class OrchestratorStore: ObservableObject {
 
     private final class RunChain {
         let maxHops: Int
+        let userMessageID: UUID?
+        let userMessageIndex: Int?
+        let orchestratorID: String?
         var hops = 0
         var cancelled = false
         var visitedAgentIds: Set<String> = []
-        init(maxHops: Int) { self.maxHops = maxHops }
+
+        init(maxHops: Int, userMessageID: UUID?, userMessageIndex: Int?, orchestratorID: String?) {
+            self.maxHops = maxHops
+            self.userMessageID = userMessageID
+            self.userMessageIndex = userMessageIndex
+            self.orchestratorID = orchestratorID
+        }
+
+        func locateUserMessage(in messages: [ChatMessage]) -> Int? {
+            guard let userMessageID else { return nil }
+            if let userMessageIndex, messages.indices.contains(userMessageIndex), messages[userMessageIndex].id == userMessageID {
+                return userMessageIndex
+            }
+            return messages.lastIndex { $0.id == userMessageID }
+        }
+    }
+
+    private struct ConversationKey: Hashable {
+        let roomID: UUID
+        let agentID: String
+    }
+
+    private struct PromptContext {
+        let files: String
+        let brief: String?
+        let todo: String?
+    }
+
+    private struct DeliveredContext {
+        let sessionID: String
+        let responseID: UUID
+        let values: PromptContext
     }
 
     private struct RoomJob {
@@ -69,15 +131,19 @@ final class OrchestratorStore: ObservableObject {
         let run: @MainActor (RunChain) async -> Void
     }
 
-    private func enqueueRoomJob(_ roomId: UUID, canStop: Bool = true, _ work: @escaping @MainActor (RunChain) async -> Void) {
-        guard !isQuitting, rooms.contains(where: { $0.id == roomId }) else { return }
-        roomJobs.append(RoomJob(roomId: roomId, chain: RunChain(maxHops: maxAutoHops), canStop: canStop, run: work))
+    private func enqueueRoomJob(_ roomId: UUID, canStop: Bool = true, userMessageID: UUID? = nil,
+                                _ work: @escaping @MainActor (RunChain) async -> Void) {
+        guard canModifyData, let room = rooms.first(where: { $0.id == roomId }) else { return }
+        let chain = RunChain(maxHops: maxAutoHops, userMessageID: userMessageID,
+                             userMessageIndex: userMessageID.flatMap { id in room.messages.lastIndex { $0.id == id } },
+                             orchestratorID: orchestrator(in: room)?.id)
+        roomJobs.append(RoomJob(roomId: roomId, chain: chain, canStop: canStop, run: work))
         updateOccupiedRooms()
         scheduleRoomJobs()
     }
 
     private func scheduleRoomJobs() {
-        guard !isQuitting else { return }
+        guard canModifyData else { return }
         while runningJobs.count < 2,
               let index = roomJobs.firstIndex(where: { runningJobs[$0.roomId] == nil }) {
             let job = roomJobs.remove(at: index)
@@ -111,17 +177,20 @@ final class OrchestratorStore: ObservableObject {
         EnvironmentResolver.shared.warmUpAsync()
         Task {
             let data = await workspace.loadStartupData()
-            let stateFailed = data.errors.contains { $0.hasPrefix("聊天记录：") } || (data.state == nil && !data.errors.isEmpty)
-            if stateFailed {
-                storageReadOnlyError = data.errors.joined(separator: "\n")
-            }
+            let undoRecoveryErrors = data.readOnlyReason == nil
+                ? await workspace.recoverUndoTransactions(in: data.state?.rooms ?? []) : []
+            storageReadOnlyError = data.readOnlyReason ?? (undoRecoveryErrors.isEmpty ? nil : undoRecoveryErrors.joined(separator: "\n"))
+            usageReadError = data.errors.isEmpty ? nil : data.errors.joined(separator: "\n")
+            usageWriteError = usageReadError
             loadOrBootstrap(data.state)
             usageEntries = data.usage
             isLoadingData = false
-            if !data.usage.isEmpty && !data.errors.contains(where: { $0.hasPrefix("用量：") }) {
+            if canModifyData && !data.usage.isEmpty && data.errors.isEmpty {
                 workspace.saveUsageLedgerAsync(data.usage)
             }
-            if !data.errors.isEmpty { showToast(data.errors.joined(separator: "\n")) }
+            let startupErrors = data.errors + undoRecoveryErrors
+            if !startupErrors.isEmpty { showToast(startupErrors.joined(separator: "\n")) }
+            guard canModifyData else { return }
             restoreActiveWatchdogs()
             refreshCanUndoForCurrentRoom()
             refreshGalaxyIndexInBackground()
@@ -150,7 +219,11 @@ final class OrchestratorStore: ObservableObject {
     }
 
     var activeOrchestrator: AgentConfig? {
-        let roomCrew = currentRoomMembers
+        orchestrator(in: currentRoom)
+    }
+
+    private func orchestrator(in room: TaskRoom?) -> AgentConfig? {
+        let roomCrew = members(in: room)
         if let match = roomCrew.first(where: { $0.id == activeOrchestratorId }) {
             return match
         }
@@ -178,6 +251,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func addMember(_ agentId: String, to roomId: UUID) {
+        guard canModifyData else { return }
         guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
               let agent = agents.first(where: { $0.id == agentId && $0.isEnabled }) else { return }
         var currentIds = members(in: rooms[idx]).map(\.id)
@@ -196,6 +270,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func removeMember(_ agentId: String, from roomId: UUID) {
+        guard canModifyData else { return }
         guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
               let agent = agents.first(where: { $0.id == agentId }) else { return }
         var currentIds = members(in: rooms[idx]).map(\.id)
@@ -220,6 +295,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func toggleDefaultCrewMember(_ agentId: String) {
+        guard canModifyData else { return }
         if defaultCrewIds.contains(agentId) {
             guard defaultCrewIds.count > 1 else {
                 showToast("默认班底至少保留一位 AI")
@@ -257,22 +333,34 @@ final class OrchestratorStore: ObservableObject {
         selectedRoomId.flatMap { reviewsByRoom[$0] }
     }
 
-    /// Lightweight in-memory context token & turn estimation since last compression (<0.1ms).
+    private var contextMetricsCache: (id: UUID, metrics: RoomContextMetrics)?
+
+    private static func hasSameMessages(_ earlier: [ChatMessage], _ current: [ChatMessage]) -> Bool {
+        guard earlier.count == current.count else { return false }
+        return earlier.withUnsafeBufferPointer { before in
+            current.withUnsafeBufferPointer { after in before.baseAddress == after.baseAddress }
+        }
+    }
+
     var currentRoomContextMetrics: RoomContextMetrics {
         guard let room = currentRoom else {
             return RoomContextMetrics(estimatedTokens: 0, activeMessageCount: 0)
         }
-        let startIdx = min(room.compressedUpToCount ?? 0, room.messages.count)
-        let activeSlice = room.messages[startIdx...].filter { $0.senderType != .system }
+        if let cached = contextMetricsCache, cached.id == room.id { return cached.metrics }
+        let startIdx = max(0, min(room.compressedUpToCount ?? 0, room.messages.count))
         var estimated = 0
-        for msg in activeSlice {
+        var messageCount = 0
+        for msg in room.messages[startIdx...] where msg.senderType != .system {
             estimated += Self.estimateTokens(in: msg.content)
+            messageCount += 1
         }
         // Account for brief & workspace baseline if compressed previously
         if (room.compressedUpToCount ?? 0) > 0 {
             estimated += 650
         }
-        return RoomContextMetrics(estimatedTokens: estimated, activeMessageCount: activeSlice.count)
+        let metrics = RoomContextMetrics(estimatedTokens: estimated, activeMessageCount: messageCount)
+        contextMetricsCache = (room.id, metrics)
+        return metrics
     }
 
     private static func estimateTokens(in text: String) -> Int {
@@ -326,10 +414,9 @@ final class OrchestratorStore: ObservableObject {
             self.defaultCrewIds = self.agents.filter { $0.isEnabled && !$0.isFreePoolAgent }.map(\.id)
             self.activeOrchestratorId = "neon"
             self.maxAutoHops = 3
-            createNewRoom(title: "新任务")
         }
 
-        if rooms.isEmpty {
+        if rooms.isEmpty && canModifyData {
             createNewRoom(title: "新任务")
         }
     }
@@ -354,6 +441,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func selectPermissionMode(_ mode: ExecutionPermissionMode) {
+        guard canModifyData else { return }
         guard permissionMode != mode else { return }
         permissionMode = mode
         scheduleDebouncedPersist(delayMs: 120)
@@ -398,48 +486,40 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func clearUsageLedger() {
+        guard canModifyData else { return }
         usageEntries.removeAll()
         workspace.saveUsageLedgerAsync([])
         showToast("已清空用量统计记录")
     }
 
     private func clearWorkspaceDedupCache(forAgentId agentId: String) {
-        let suffix = "-\(agentId)"
-        for key in agentLastFilesSig.keys where key.hasSuffix(suffix) {
-            agentLastFilesSig.removeValue(forKey: key)
-        }
-        for key in agentLastBriefSig.keys where key.hasSuffix(suffix) {
-            agentLastBriefSig.removeValue(forKey: key)
-        }
-        for key in agentLastTodoSig.keys where key.hasSuffix(suffix) {
-            agentLastTodoSig.removeValue(forKey: key)
+        for key in deliveredContext.keys where key.agentID == agentId {
+            deliveredContext.removeValue(forKey: key)
         }
     }
 
     private func clearWorkspaceDedupCache(forRoomId roomId: UUID) {
-        let prefix = "\(roomId.uuidString)-"
-        for key in agentLastFilesSig.keys where key.hasPrefix(prefix) {
-            agentLastFilesSig.removeValue(forKey: key)
-        }
-        for key in agentLastBriefSig.keys where key.hasPrefix(prefix) {
-            agentLastBriefSig.removeValue(forKey: key)
-        }
-        for key in agentLastTodoSig.keys where key.hasPrefix(prefix) {
-            agentLastTodoSig.removeValue(forKey: key)
+        for key in deliveredContext.keys where key.roomID == roomId {
+            deliveredContext.removeValue(forKey: key)
         }
     }
 
     // MARK: - Implicit Floating Todo Board Actions
 
-    private func queueTodoMirror(_ todos: [TaskTodoItem], room: TaskRoom) {
+    private func queueTodoMirror(_ todos: [TaskTodoItem]?, room: TaskRoom) {
         enqueueRoomJob(room.id, canStop: false) { [self] _ in
             guard rooms.first(where: { $0.id == room.id })?.todos == todos else { return }
-            await workspace.writeWorkspaceTodoAsync(todos, in: room)
+            if let todos, !todos.isEmpty {
+                await workspace.writeWorkspaceTodoAsync(todos, in: room)
+            } else {
+                await workspace.deleteWorkspaceTodoAsync(in: room)
+            }
             refreshGalaxyIndexInBackground(roomId: room.id)
         }
     }
 
     func toggleTodoItemStatus(_ itemId: UUID, in roomId: UUID) {
+        guard canModifyData else { return }
         guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
               var list = rooms[rIdx].todos,
               let tIdx = list.firstIndex(where: { $0.id == itemId }) else { return }
@@ -452,6 +532,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func dispatchTodoItem(_ item: TaskTodoItem, in roomId: UUID) {
+        guard canModifyData else { return }
         guard selectedRoomId == roomId, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
               var list = rooms[rIdx].todos, let tIdx = list.firstIndex(where: { $0.id == item.id }),
               let target = list[tIdx].assigneeHandle.flatMap(findAgent(byHandle:)) ?? activeOrchestrator else { return }
@@ -463,6 +544,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func dismissRoomTodos(in roomId: UUID) {
+        guard canModifyData else { return }
         guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
         rooms[rIdx].todos = nil
         let roomCopy = rooms[rIdx]
@@ -482,6 +564,7 @@ final class OrchestratorStore: ObservableObject {
 
     func refreshGalaxyIndexInBackground(roomId: UUID? = nil, invalidating paths: Set<String> = [],
                                          forceFileRefresh: Bool = false) {
+        guard storageReadOnlyError == nil else { return }
         pendingGalaxyPaths.formUnion(paths)
         pendingGalaxyForcedRead = pendingGalaxyForcedRead || forceFileRefresh
         if let roomId { pendingGalaxyRooms.insert(roomId) }
@@ -575,6 +658,7 @@ final class OrchestratorStore: ObservableObject {
 
     /// Dynamically aligns built-in free members with live `opencode models` output (zero backend server needed!).
     private func syncDynamicOpenCodeFreeAgents(from catalog: DriverModelCatalog) {
+        guard canModifyData else { return }
         let liveFreeOptions = catalog.options.filter { $0.id.lowercased().hasPrefix("opencode/") }
         guard !liveFreeOptions.isEmpty else { return }
 
@@ -702,6 +786,7 @@ final class OrchestratorStore: ObservableObject {
 
     /// Switches an agent's active model on the fly and clears stale CLI sessions so the next message runs on the new model.
     func switchAgentModel(agentId: String, to newModelId: String) {
+        guard canModifyData else { return }
         guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
         let cleaned = newModelId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard agents[idx].modelId != cleaned else { return }
@@ -744,6 +829,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func switchAgentReasoningEffort(agentId: String, to newEffort: String) {
+        guard canModifyData else { return }
         guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
         let cleaned = newEffort.trimmingCharacters(in: .whitespacesAndNewlines)
         let current = (agents[idx].reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -769,31 +855,40 @@ final class OrchestratorStore: ObservableObject {
 
     /// Debounced background persistence for rapid UI interactions (room/orchestrator switching).
     func scheduleDebouncedPersist(delayMs: UInt64 = 180) {
-        guard storageReadOnlyError == nil else { return }
+        guard storageReadOnlyError == nil, !isSavingCheckpoint else { return }
         persistDebounceTask?.cancel()
         persistDebounceTask = Task { @MainActor [weak self] in
             if delayMs > 0 {
                 try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
-            guard !Task.isCancelled, let self, self.storageReadOnlyError == nil else { return }
+            guard !Task.isCancelled, let self, self.storageReadOnlyError == nil, !self.isSavingCheckpoint else { return }
             self.workspace.saveStateAsync(self.makePersistedSnapshot())
         }
     }
 
     private func persistImmediatelyAsync() {
-        guard storageReadOnlyError == nil else { return }
+        guard storageReadOnlyError == nil, !isSavingCheckpoint else { return }
         persistDebounceTask?.cancel()
         workspace.saveStateAsync(makePersistedSnapshot())
     }
 
-    func finishSaving() async {
-        if !isLoadingData { persistImmediatelyAsync() }
-        await workspace.flushPersistence()
+    func updateStorageStatus(_ notice: WorkspaceManager.StorageNotice) {
+        storageWriteError = notice.stateError
+        usageWriteError = notice.usageError ?? usageReadError
+        if canModifyData { scheduleRoomJobs() }
     }
 
-    func prepareToQuit() async {
+    @discardableResult
+    func finishSaving() async -> [String] {
+        if !isLoadingData { persistImmediatelyAsync() }
+        return await workspace.flushPersistence()
+    }
+
+    @discardableResult
+    func prepareToQuit() async -> [String] {
         isQuitting = true
         roomJobs.removeAll()
+        undoStates = undoStates.filter { $0.value == .applying }
         for job in runningJobs.values { job.chain.cancelled = true }
         for handle in activeHandles.values { handle.cancel() }
         for handle in watchdogChecks.values { handle.cancel() }
@@ -803,48 +898,41 @@ final class OrchestratorStore: ObservableObject {
         while !runningJobs.isEmpty && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(30))
         }
-        await finishSaving()
+        return await finishSaving()
     }
 
-    /// Refreshes `canUndoCurrentRoom` & `undoPreviewChanges` off MainActor so SwiftUI renders never block on `git`.
+    func cancelQuit() {
+        isQuitting = false
+        if canModifyData { restoreActiveWatchdogs() }
+    }
+
+    /// Resolves the latest checkpoint off MainActor and binds it to the originating room.
     func refreshCanUndoForCurrentRoom() {
         undoCheckTask?.cancel()
         guard let room = currentRoom else {
-            canUndoCurrentRoom = false
-            undoPreviewChanges = []
+            checkpointPreview = nil
+            isLoadingCheckpointPreview = false
             return
         }
+        isLoadingCheckpointPreview = true
         let targetRoomId = room.id
         undoCheckTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let rawChanges = await self.workspace.previewLastRoundUndoAsync(in: room)
-            guard !Task.isCancelled, self.selectedRoomId == targetRoomId else { return }
-            let canUndo = !rawChanges.isEmpty
-            let visible = rawChanges.filter { change in
-                !change.path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) &&
-                    !["AGENTS.md", "CLAUDE.md", "GEMINI.md"].contains(change.path)
-            }
-            if self.canUndoCurrentRoom != canUndo {
-                self.canUndoCurrentRoom = canUndo
-            }
-            let nextPreview = visible.isEmpty ? rawChanges : visible
-            if self.undoPreviewChanges != nextPreview {
-                self.undoPreviewChanges = nextPreview
-            }
+            let files = try? await self.workspace.previewLastRoundUndoAsync(in: room)
+            guard !Task.isCancelled, self.currentRoom?.id == targetRoomId else { return }
+            self.checkpointPreview = files.map { CheckpointPreview(roomID: targetRoomId, files: $0) }
+            self.isLoadingCheckpointPreview = false
         }
     }
 
-    /// Best-effort attribution of the colleague whose last turn produced the undoable file changes.
-    var undoAttributionName: String? {
-        guard let room = currentRoom else { return nil }
-        let previewPaths = Set(undoPreviewChanges.map(\.path))
-        if !previewPaths.isEmpty,
-           let matched = room.messages.last(where: {
-               $0.senderType == .agent && $0.fileCards.contains(where: { previewPaths.contains($0.relativePath) })
-           }) {
-            return matched.senderName
-        }
-        return room.messages.last(where: { $0.senderType == .agent })?.senderName
+    func undoAttributionName(for preview: CheckpointPreview) -> String? {
+        guard let room = currentRoom, room.id == preview.roomID,
+              let turn = checkpointTurn(preview.files, in: room) else { return nil }
+        return room.messages.last(where: { $0.id == turn.replyID && $0.senderType == .agent && !$0.isStreaming })?.senderName
+    }
+
+    private func checkpointTurn(_ preview: WorkspaceHistory.UndoPreview, in room: TaskRoom) -> CheckpointChatTurn? {
+        preview.roundID.flatMap { room.checkpointTurns?[$0] }
     }
 
     // MARK: - Room Management (<5ms Instant Switch & Creation)
@@ -857,9 +945,9 @@ final class OrchestratorStore: ObservableObject {
         let initialIds = baseIds.filter { id in agents.contains(where: { $0.id == id && $0.isEnabled }) }
         let memberIds = initialIds.isEmpty ? agents.filter(\.isEnabled).map(\.id) : initialIds
         let room = TaskRoom(title: title, folderName: folderName, memberIds: memberIds)
+        guard canModifyData else { return room }
         rooms.insert(room, at: 0)
         selectedRoomId = room.id
-        canUndoCurrentRoom = false
 
         let roomRoster = members(in: room)
         workspace.initializeRoomFolderInBackground(folderName: folderName, agents: roomRoster)
@@ -875,6 +963,12 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func deleteRoom(_ room: TaskRoom) {
+        guard canModifyData else { return }
+        guard undoStates[room.id] != .applying else {
+            showToast("检查点回退进行中，请在完成后删除任务。")
+            return
+        }
+        undoStates.removeValue(forKey: room.id)
         watchdogProposals.removeValue(forKey: room.id)
         watchdog.stop(roomId: room.id)
         cancelAllRuns(in: room.id, includeFileJobs: true)
@@ -905,6 +999,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func selectOrchestrator(_ agentId: String) {
+        guard canModifyData else { return }
         guard activeOrchestratorId != agentId else { return }
         activeOrchestratorId = agentId
         scheduleDebouncedPersist(delayMs: 200)
@@ -912,6 +1007,10 @@ final class OrchestratorStore: ObservableObject {
 
     func openCurrentRoomFolder() {
         guard let room = currentRoom else { return }
+        if !canModifyData {
+            NSWorkspace.shared.open(workspace.roomDirectory(for: room))
+            return
+        }
         let agentsSnapshot = agents
         Task {
             let dir = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
@@ -930,6 +1029,7 @@ final class OrchestratorStore: ObservableObject {
     /// One-click context compression: asks the active orchestrator to distill key consensus into `notes/BRIEF.md`,
     /// resets stale CLI sessions so future turns run in a crisp, low-token context window.
     func compressCurrentRoomContext() {
+        guard canModifyData else { return }
         guard !isCompressingContext,
               let room = currentRoom,
               let orchestrator = activeOrchestrator else { return }
@@ -1042,6 +1142,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func saveGlobalMemoryAndSync(_ text: String) {
+        guard canModifyData else { return }
         let room = currentRoom
         let agentsSnapshot = agents
         Task {
@@ -1060,6 +1161,7 @@ final class OrchestratorStore: ObservableObject {
     // MARK: - Agent Roster Management (Hot-Plug New AI)
 
     func saveAgent(_ config: AgentConfig) {
+        guard canModifyData else { return }
         let isNewAgent = !agents.contains(where: { $0.id == config.id })
         if let idx = agents.firstIndex(where: { $0.id == config.id }) {
             let prev = agents[idx]
@@ -1092,6 +1194,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func deleteAgent(_ agentId: String) {
+        guard canModifyData else { return }
         guard agents.count > 1 else {
             showToast("至少保留一位 AI 同事")
             return
@@ -1107,6 +1210,7 @@ final class OrchestratorStore: ObservableObject {
     // MARK: - File Drag & Drop + Async Undo Snapshot
 
     func attachFiles(_ urls: [URL]) {
+        guard canModifyData else { return }
         guard let room = currentRoom, !urls.isEmpty else { return }
         let roomId = room.id
         let agentsSnapshot = agents
@@ -1144,75 +1248,123 @@ final class OrchestratorStore: ObservableObject {
         }
     }
 
-    func undoLastRoundInCurrentRoom(includeChatTurn: Bool = false) {
-        guard let room = currentRoom, !isUndoingInCurrentRoom else { return }
-        isUndoingInCurrentRoom = true
+    func undoLastRoundInCurrentRoom(preview: CheckpointPreview? = nil, includeChatTurn: Bool = false) {
+        guard canModifyData, let room = currentRoom, undoStates.isEmpty,
+              let preview = preview ?? currentCheckpointPreview, preview.roomID == room.id else { return }
+        if includeChatTurn, undoAttributionName(for: preview) == nil {
+            showToast("这个检查点只能恢复文件。")
+            return
+        }
+        undoStates[room.id] = .queued
         showToast(includeChatTurn ? "正在回退文件与本轮对话…" : "正在撤回上一轮文件改动…")
 
         enqueueRoomJob(room.id, canStop: false) { [self] _ in
+            guard undoStates[room.id] == .queued else { return }
+            undoStates[room.id] = .applying
             defer {
-                isUndoingInCurrentRoom = false
+                undoStates.removeValue(forKey: room.id)
                 refreshCanUndoForCurrentRoom()
             }
+
             do {
-                let changes = try await workspace.undoLastRoundAsync(in: room)
-                let summaryText = Self.formatUndoSummary(changes)
-                let roomDir = workspace.roomDirectory(for: room)
-                let invalidatedPaths = Set(changes.map { roomDir.appendingPathComponent($0.path).path })
-
-                if let idx = rooms.firstIndex(where: { $0.id == room.id }) {
-                    if changes.contains(where: { $0.path == "notes/BRIEF.md" }) {
-                        rooms[idx].compressedUpToCount = nil
-                        rooms[idx].verifiedCompressionThrough = nil
-                        rooms[idx].verifiedCompressionBrief = nil
-                        rooms[idx].agentSessions.removeAll()
-                    }
-                    clearWorkspaceDedupCache(forRoomId: room.id)
-
-                    var removedActor: String? = nil
-                    if includeChatTurn {
-                        let changePaths = Set(changes.map(\.path))
-                        let targetMsgIdx = rooms[idx].messages.lastIndex(where: {
-                            $0.senderType == .agent && $0.fileCards.contains(where: { changePaths.contains($0.relativePath) })
-                        }) ?? rooms[idx].messages.lastIndex(where: { $0.senderType == .agent })
-
-                        if let mIdx = targetMsgIdx {
-                            let removed = rooms[idx].messages.remove(at: mIdx)
-                            removedActor = removed.senderName
-                            if let aid = removed.agentId {
-                                rooms[idx].agentSessions.removeValue(forKey: aid)
-                                if let handle = agents.first(where: { $0.id == aid })?.handle.lowercased(),
-                                   var todos = rooms[idx].todos,
-                                   let tIdx = todos.lastIndex(where: { $0.assigneeHandle?.lowercased() == handle && $0.status == .done }) {
-                                    todos[tIdx].status = .pending
-                                    rooms[idx].todos = todos
-                                    queueTodoMirror(todos, room: rooms[idx])
-                                }
-                            }
-                        }
-                    }
-
-                    let notice: String
-                    if let actor = removedActor {
-                        notice = "已回退检查点（撤回 \(actor) 的本轮回复与文件改动）：\(summaryText)"
-                    } else {
-                        notice = "已撤回上一轮文件改动：\(summaryText)"
-                    }
-                    rooms[idx].messages.append(ChatMessage(
-                        senderType: .system,
-                        agentId: nil,
-                        senderName: "检查点回退",
-                        content: notice
-                    ))
-                    rooms[idx].updatedAt = Date()
-                    persistImmediatelyAsync()
-                    refreshGalaxyIndexInBackground(roomId: room.id, invalidating: invalidatedPaths, forceFileRefresh: true)
+                let current = rooms.first(where: { $0.id == room.id })
+                guard let current else { return }
+                let turn = checkpointTurn(preview.files, in: current)
+                if includeChatTurn {
+                    guard let turn, current.messages.contains(where: {
+                        $0.id == turn.replyID && $0.senderType == .agent && !$0.isStreaming
+                    }) else { throw WorkspaceHistory.Failure.stalePreview }
                 }
-                showToast(includeChatTurn ? "已回退文件与本轮对话（\(summaryText)）" : "已撤回文件：\(summaryText)")
+                let undo = try await workspace.applyCheckpointUndo(in: current, expectedAfter: preview.files.after)
+                let changes = undo.preview.changes
+                let todoFileChanged = changes.contains { $0.path == "notes/TODO.md" }
+                let diskTodos = todoFileChanged ? await workspace.readWorkspaceTodoAsync(in: current) : nil
+                guard let idx = rooms.firstIndex(where: { $0.id == room.id }) else {
+                    throw WorkspaceHistory.Failure.pendingRecovery
+                }
+                let original = rooms[idx]
+                let actor = includeChatTurn ? turn.flatMap { entry in
+                    original.messages.first(where: { $0.id == entry.replyID })?.senderName
+                } : nil
+                let summaryText = Self.formatUndoSummary(changes)
+                let notice = actor.map { "已回退检查点（撤回 \($0) 的本轮对话与文件改动）：\(summaryText)" }
+                    ?? "已撤回上一轮文件改动：\(summaryText)"
+                let message = ChatMessage(senderType: .system, agentId: nil, senderName: "检查点回退", content: notice)
+                let briefFileChanged = changes.contains { $0.path == "notes/BRIEF.md" }
+
+                func applyingState(to room: TaskRoom) -> TaskRoom {
+                    var updated = room
+                    if briefFileChanged { Self.clearCheckpointCompression(in: &updated) }
+                    if todoFileChanged {
+                        let preservedIDs = room.todos == turn?.todosAfter ? turn?.todosBefore : room.todos
+                        updated.todos = diskTodos.map { TaskTodoItem.merging($0, into: preservedIDs ?? [], replacingPlan: true) }
+                    } else if includeChatTurn, let turn, room.todos == turn.todosAfter {
+                        updated.todos = turn.todosBefore
+                    }
+                    if includeChatTurn, let turn,
+                       let replyIndex = updated.messages.firstIndex(where: { $0.id == turn.replyID }) {
+                        // Providers can mutate saved sessions in place; old IDs cannot restore their content.
+                        for message in updated.messages[replyIndex...] {
+                            if let id = message.agentId { updated.agentSessions.removeValue(forKey: id) }
+                        }
+                        let removeUser = turn.userMessageID.flatMap { id in
+                            updated.messages.contains { $0.id != turn.replyID && $0.sourceUserMessageID == id } ? nil : id
+                        }
+                        let userIndex = removeUser.flatMap { id in updated.messages.firstIndex { $0.id == id } }
+                        if min(replyIndex, userIndex ?? replyIndex) < (updated.compressedUpToCount ?? 0) {
+                            Self.clearCheckpointCompression(in: &updated)
+                        }
+                        updated.messages.removeAll { $0.id == turn.replyID || $0.id == removeUser }
+                    }
+                    if let roundID = undo.preview.roundID { updated.checkpointTurns?.removeValue(forKey: roundID) }
+                    updated.messages.append(message)
+                    updated.updatedAt = message.timestamp
+                    updated.lastAppliedUndo = undo.preview.after
+                    return updated
+                }
+
+                isSavingCheckpoint = true
+                persistDebounceTask?.cancel()
+                defer {
+                    isSavingCheckpoint = false
+                    persistImmediatelyAsync()
+                }
+                // Publish the SQLite receipt before changing live state. Regular saves are paused
+                // until the receipt result is known, so a failed receipt cannot leak into a later save.
+                var persisted = makePersistedSnapshot()
+                persisted.rooms[idx] = applyingState(to: original)
+                do {
+                    try await workspace.saveUndoState(persisted)
+                } catch let storageFailure {
+                    do { try await workspace.compensateCheckpointUndo(undo, in: current) }
+                    catch { throw WorkspaceHistory.Failure.pendingRecovery }
+                    throw storageFailure
+                }
+                let currentIdx = rooms.firstIndex(where: { $0.id == room.id })
+                if let currentIdx {
+                    let previousTodos = rooms[currentIdx].todos
+                    rooms[currentIdx] = applyingState(to: rooms[currentIdx])
+                    clearWorkspaceDedupCache(forRoomId: room.id)
+                    if !todoFileChanged, previousTodos != rooms[currentIdx].todos {
+                        queueTodoMirror(rooms[currentIdx].todos, room: rooms[currentIdx])
+                    }
+                }
+                try await workspace.finalizeCheckpointUndo(undo, in: current)
+                let roomDir = workspace.roomDirectory(for: current)
+                let invalidatedPaths = Set(changes.map { roomDir.appendingPathComponent($0.path).path })
+                refreshGalaxyIndexInBackground(roomId: room.id, invalidating: invalidatedPaths)
+                showToast(notice)
             } catch {
                 showToast(error.localizedDescription)
             }
         }
+    }
+
+    nonisolated private static func clearCheckpointCompression(in room: inout TaskRoom) {
+        room.compressedUpToCount = nil
+        room.verifiedCompressionThrough = nil
+        room.verifiedCompressionBrief = nil
+        room.agentSessions.removeAll()
     }
 
     private static func formatUndoSummary(_ changes: [WorkspaceHistory.Change]) -> String {
@@ -1243,6 +1395,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     private func sendUserMessage(_ rawText: String, todoAssignment: (UUID, AgentConfig)?) {
+        guard canModifyData else { return }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let idx = currentRoomIndex else { return }
 
@@ -1276,7 +1429,7 @@ final class OrchestratorStore: ObservableObject {
         ) {
             watchdogProposals[roomId] = proposal
             if let target = agents.first(where: { $0.id == proposal.targetAgentId }) {
-                enqueueRoomJob(roomId) { [self] chain in
+                enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
                     await executeTurn(
                         roomId: roomId,
                         agent: target,
@@ -1312,7 +1465,7 @@ final class OrchestratorStore: ObservableObject {
                 accent: explicitReview.supervisor.accent,
                 stageLabel: "正在审阅改动与输出"
             )
-            enqueueRoomJob(roomId) { [self] chain in
+            enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
                 await executeTurn(
                     roomId: roomId,
                     agent: explicitReview.supervisor,
@@ -1366,7 +1519,7 @@ final class OrchestratorStore: ObservableObject {
             }
         }
 
-        enqueueRoomJob(roomId) { [self] chain in
+        enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
             for target in targets {
                 if chain.cancelled { break }
                 // Deduplicate: if an earlier agent already handed off to this target via [[NEXT]] relay,
@@ -1417,12 +1570,15 @@ final class OrchestratorStore: ObservableObject {
         usagePurpose: UsagePurpose = .conversation,
         todoItemID: UUID? = nil
     ) async {
-        guard !chain.cancelled, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
+        guard canModifyData, !chain.cancelled, await workspace.flushChatBeforeRunning(),
+              canModifyData, !chain.cancelled, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
               let agent = agents.first(where: { $0.id == requestedAgent.id && $0.isEnabled }) else { return }
+        let queuedRequestIndex = chain.locateUserMessage(in: rooms[rIdx].messages)
+        guard chain.userMessageID == nil || queuedRequestIndex != nil else { return }
         chain.visitedAgentIds.insert(agent.id)
         let configurationRevision = configurationRevisions[agent.id, default: 0]
         let effectivePermission = permissionMode
-        let isOrchestrator = agent.id == activeOrchestratorId
+        let isOrchestrator = agent.id == chain.orchestratorID
 
         // 1. Instant UI feedback (<1ms on MainActor) before any background filesystem/git prep
         let msgId = UUID()
@@ -1437,7 +1593,8 @@ final class OrchestratorStore: ObservableObject {
             activities: [],
             isStreaming: true,
             resolvedModel: initialModelId.isEmpty ? nil : initialModelId,
-            resolvedReasoningEffort: initialEffort.isEmpty ? nil : initialEffort
+            resolvedReasoningEffort: initialEffort.isEmpty ? nil : initialEffort,
+            sourceUserMessageID: chain.userMessageID
         )
         let live = LiveChatMessage(placeholder, roomId: roomId)
         liveMessages[msgId] = live
@@ -1487,16 +1644,29 @@ final class OrchestratorStore: ObservableObject {
         let taskInstruction = todoItemID.map { id in
             "\(instruction)\n只有实际完成该步骤后，才在回复末尾单独写 [[TODO-DONE: \(id.uuidString)]]。只汇报进度或需要补资料时不要写该标记。"
         } ?? instruction
+        let contextKey = ConversationKey(roomID: roomId, agentID: agent.id)
+        let previousContext = deliveredContext[contextKey].flatMap { $0.sessionID == existingSessionId ? $0 : nil }
+        let cappedFiles = visibleFiles.prefix(25)
+        let filesLine = cappedFiles.isEmpty
+            ? "（暂无文件）"
+            : cappedFiles.joined(separator: ", ") + (visibleFiles.count > 25 ? " ...共 \(visibleFiles.count) 个" : "")
+        let promptContext = PromptContext(
+            files: filesLine,
+            brief: workspaceBrief.flatMap { $0.isEmpty ? nil : $0 },
+            todo: roomSnapshot.todos.flatMap { $0.isEmpty ? nil : WorkspaceManager.formatTodoMarkdown($0) }
+        )
         let compiledPrompt = buildLeanPrompt(
             for: agent,
             room: roomSnapshot,
             instruction: taskInstruction,
-            visibleFiles: visibleFiles,
-            workspaceBrief: workspaceBrief,
+            context: promptContext,
+            previousContext: previousContext,
             globalMemory: globalMemory,
             recalledHistory: recalledHistory,
             isOrchestrator: isOrchestrator,
             hasExistingSession: existingSessionId != nil,
+            queuedRequestIndex: queuedRequestIndex,
+            includeRequestInHistory: isRelay,
             reviewState: reviewState
         )
 
@@ -1536,38 +1706,53 @@ final class OrchestratorStore: ObservableObject {
         live.append(events.drain())
 
         var changedCards: [FileCardItem] = []
+        var fileChanges: [WorkspaceHistory.Change] = []
         if let checkpoint {
             do {
-                changedCards = try await workspace.finishRound(checkpoint, in: roomSnapshot)
+                let finished = try await workspace.finishRound(checkpoint, in: roomSnapshot)
+                changedCards = finished.cards
+                fileChanges = finished.changes
             } catch {
                 result.errorKind = .generic
                 result.errorMessage = "本轮文件未完成核对，已保留恢复点：\(error.localizedDescription)"
             }
         }
         if activeHandles[handleKey] === handle { activeHandles.removeValue(forKey: handleKey) }
-        refreshCanUndoForCurrentRoom()
 
         let (textWithoutTodo, parsedTodos) = parseTodoBlock(from: result.finalText)
         let (reply, relayDirective) = parseRelayDirective(from: textWithoutTodo)
         let completionMarker = todoItemID.map { "[[TODO-DONE: \($0.uuidString)]]" }
-        let explicitlyCompleted = completionMarker.map { reply.hasSuffix($0) } ?? false
-        let cleanText = explicitlyCompleted
-            ? String(reply.dropLast(completionMarker?.count ?? 0)).trimmingCharacters(in: .whitespacesAndNewlines)
-            : reply
+        let completedLine = completionMarker.flatMap { marker in
+            trailingControlLine(in: reply).flatMap { $0.text == marker ? $0 : nil }
+        }
+        let explicitlyCompleted = completedLine != nil
+        let cleanText = (completedLine.map { reply[..<$0.start] } ?? reply[...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         var diskTodos: [TaskTodoItem]?
+        let todoFileChanged = fileChanges.contains { $0.path == "notes/TODO.md" }
         if parsedTodos == nil, result.errorKind == .none,
-           changedCards.contains(where: { $0.relativePath == "notes/TODO.md" }) {
+           todoFileChanged {
             diskTodos = await workspace.readWorkspaceTodoAsync(in: roomSnapshot)
         }
 
         guard let finalRoomIdx = rooms.firstIndex(where: { $0.id == roomId }),
               let finalMsgIdx = rooms[finalRoomIdx].messages.firstIndex(where: { $0.id == msgId }) else { return }
-        if configurationRevision == configurationRevisions[agent.id, default: 0],
-           let newSid = result.sessionId, !newSid.isEmpty, !handle.killedByWatchdog, !handle.isCancelled {
-            rooms[finalRoomIdx].agentSessions[agent.id] = newSid
+        var acceptedRelay: (directive: RelayDirective, target: AgentConfig)?
+        var relayRejection: String?
+        if let relayDirective, result.errorKind == .none, !chain.cancelled, !handle.isCancelled {
+            if chain.hops >= chain.maxHops {
+                relayRejection = "已达到自动接力上限（\(chain.maxHops) 跳），已暂停派发给 @\(relayDirective.targetHandle)。"
+            } else if let target = findAgent(byHandle: relayDirective.targetHandle, in: members(in: rooms[finalRoomIdx])),
+                      target.id != agent.id {
+                acceptedRelay = (relayDirective, target)
+            } else {
+                relayRejection = "未派发给 @\(relayDirective.targetHandle)。接力需要由当前房间的另一位启用成员接手。"
+            }
         }
         rooms[finalRoomIdx].messages[finalMsgIdx].activities = live.message.activities
 
+        let todosBefore = rooms[finalRoomIdx].todos
+        var relayedTodoItemID: UUID?
         if result.errorKind == .none, !chain.cancelled {
             let existing = rooms[finalRoomIdx].todos ?? []
             var plan = existing
@@ -1575,36 +1760,39 @@ final class OrchestratorStore: ObservableObject {
                 plan = TaskTodoItem.merging(update, into: existing, replacingPlan: diskTodos != nil || update.count >= 2)
             } else if isOrchestrator, todoItemID == nil {
                 let knownHandles = Set(roomRoster.map { $0.handle.lowercased() })
-                var inferred = WorkspaceManager.extractNaturalNumberedPlan(from: cleanText, knownHandles: knownHandles)
+                let inferred = WorkspaceManager.extractNaturalNumberedPlan(from: cleanText, knownHandles: knownHandles)
                 // Passively inferred steps can start a plan. They cannot rewrite an existing plan.
                 if inferred.count >= 2, existing.isEmpty {
-                    if let target = relayDirective?.targetHandle.lowercased(),
-                       let next = inferred.firstIndex(where: { $0.assigneeHandle?.lowercased() == target }) {
-                        inferred[next].status = .inProgress
-                    }
                     plan = inferred
                 }
             }
             if explicitlyCompleted, let todoItemID, let item = plan.firstIndex(where: { $0.id == todoItemID }) {
                 plan[item].status = .done
-            } else if parsedTodos == nil, diskTodos == nil, plan.count >= 2 {
-                // Auto-advance multi-step Todo progress when an assignee relays onward or writes deliverable files
-                let agentHandle = agent.handle.lowercased()
-                let didSubstantiveStep = (relayDirective != nil) || !changedCards.isEmpty
-                if didSubstantiveStep,
-                   let ownIdx = plan.firstIndex(where: { $0.assigneeHandle?.lowercased() == agentHandle && $0.status == .inProgress })
-                    ?? plan.firstIndex(where: { $0.assigneeHandle?.lowercased() == agentHandle && $0.status == .pending }) {
-                    plan[ownIdx].status = .done
+            }
+            if let nextHandle = acceptedRelay?.target.handle.lowercased() {
+                let nextSteps = plan.indices.filter {
+                    plan[$0].assigneeHandle?.lowercased() == nextHandle && plan[$0].status != .done
                 }
-                if let nextHandle = relayDirective?.targetHandle.lowercased(),
-                   let nextIdx = plan.firstIndex(where: { $0.assigneeHandle?.lowercased() == nextHandle && $0.status == .pending }) {
-                    plan[nextIdx].status = .inProgress
+                if nextSteps.count == 1, let next = nextSteps.first {
+                    plan[next].status = .inProgress
+                    relayedTodoItemID = plan[next].id
                 }
             }
             if plan != existing {
                 rooms[finalRoomIdx].todos = plan
-                queueTodoMirror(plan, room: rooms[finalRoomIdx])
+                if !todoFileChanged {
+                    queueTodoMirror(plan, room: rooms[finalRoomIdx])
+                }
             }
+        }
+
+        if let checkpoint, !fileChanges.isEmpty {
+            if rooms[finalRoomIdx].checkpointTurns == nil { rooms[finalRoomIdx].checkpointTurns = [:] }
+            rooms[finalRoomIdx].checkpointTurns?[checkpoint.id] = CheckpointChatTurn(
+                replyID: msgId, userMessageID: chain.userMessageID, todosBefore: todosBefore,
+                todosAfter: rooms[finalRoomIdx].todos
+            )
+            if currentRoom?.id == roomId { refreshCanUndoForCurrentRoom() }
         }
 
         rooms[finalRoomIdx].messages[finalMsgIdx].isStreaming = false
@@ -1648,7 +1836,7 @@ final class OrchestratorStore: ObservableObject {
             return
         }
 
-        let silentEmptyTurn = cleanText.isEmpty && changedCards.isEmpty && relayDirective == nil && !explicitlyCompleted && parsedTodos == nil
+        let silentEmptyTurn = cleanText.isEmpty && fileChanges.isEmpty && relayDirective == nil && !explicitlyCompleted && parsedTodos == nil
         if silentEmptyTurn {
             let note = "本轮未收到有效回复且工作区无文件变动（可能被工具权限拦截、上下文超限或上游静默中断），建议重试或切换同事。"
             rooms[finalRoomIdx].messages[finalMsgIdx].isError = true
@@ -1659,57 +1847,55 @@ final class OrchestratorStore: ObservableObject {
             return
         }
 
-        rooms[finalRoomIdx].messages[finalMsgIdx].content = cleanText.isEmpty ? "（已完成操作，未输出额外文本）" : cleanText
-        rooms[finalRoomIdx].messages[finalMsgIdx].relayTarget = relayDirective?.targetHandle
+        if configurationRevision == configurationRevisions[agent.id, default: 0], !chain.cancelled,
+           let newSid = result.sessionId, !newSid.isEmpty, !handle.isCancelled {
+            rooms[finalRoomIdx].agentSessions[agent.id] = newSid
+            deliveredContext[contextKey] = DeliveredContext(sessionID: newSid, responseID: msgId, values: promptContext)
+        }
+        let storedText = cleanText.isEmpty ? (relayRejection ?? "（已完成操作，未输出额外文本）") : cleanText
+        rooms[finalRoomIdx].messages[finalMsgIdx].content = storedText
+        rooms[finalRoomIdx].messages[finalMsgIdx].relayTarget = acceptedRelay?.target.handle
+        if let relayRejection, !cleanText.isEmpty {
+            rooms[finalRoomIdx].messages.append(ChatMessage(
+                senderType: .system, agentId: nil, senderName: "接力保护", content: relayRejection
+            ))
+        }
         rooms[finalRoomIdx].updatedAt = Date()
         setRuntime(.idle, agentId: agent.id, roomId: roomId)
         persistImmediatelyAsync()
         refreshGalaxyIndexInBackground(roomId: roomId)
         maybeAutoSummarizeRoomTitle(roomId: roomId, fallbackAgent: agent)
 
-        // Execute auto-relay if explicit directive present and under maxAutoHops limit
-        if let relay = relayDirective, !chain.cancelled, !handle.isCancelled {
-            if chain.hops >= chain.maxHops {
-                rooms[finalRoomIdx].messages.append(ChatMessage(
-                    senderType: .system,
-                    agentId: nil,
-                    senderName: "接力保护",
-                    content: "已达到自动接力上限（\(chain.maxHops) 跳），已暂停派发给 @\(relay.targetHandle)。如需继续，直接回复或 @\(relay.targetHandle) 即可。"
-                ))
-                persistImmediatelyAsync()
-                return
-            }
+        if let acceptedRelay, !chain.cancelled, !handle.isCancelled {
+            let (relay, nextAgent) = acceptedRelay
+            chain.hops += 1
 
-            if let nextAgent = findAgent(byHandle: relay.targetHandle), nextAgent.id != agent.id {
-                chain.hops += 1
+            // Keep the review banner and the user's selected write policy for mixed editing requests.
+            let relayLower = relay.instruction.lowercased()
+            let hasReviewVerb = ["审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
+            let hasWriteVerb = ["修订", "修改", "更新", "写入", "合并", "补全", "落盘", "改写", "直接改", "fix", "edit", "update", "write"].contains(where: { relayLower.contains($0) })
+            let isRelayReview = hasReviewVerb && !hasWriteVerb
+            let relayReviewState: ActiveReviewState? = isRelayReview ? ActiveReviewState(
+                roomId: roomId,
+                kind: .explicitReview,
+                supervisorAgentId: nextAgent.id,
+                supervisorName: nextAgent.name,
+                targetAgentId: agent.id,
+                targetName: agent.name,
+                accent: nextAgent.accent,
+                stageLabel: "正在审阅 \(agent.name) 的产出"
+            ) : nil
 
-                // Surface the implicit review pill ONLY for read-only reviews/audits;
-                // if the relay explicitly asks the colleague to edit/revise/write files, keep write access enabled!
-                let relayLower = relay.instruction.lowercased()
-                let hasReviewVerb = ["审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
-                let hasWriteVerb = ["修订", "修改", "更新", "写入", "合并", "补全", "落盘", "改写", "直接改", "fix", "edit", "update", "write"].contains(where: { relayLower.contains($0) })
-                let isRelayReview = hasReviewVerb && !hasWriteVerb
-                let relayReviewState: ActiveReviewState? = isRelayReview ? ActiveReviewState(
-                    roomId: roomId,
-                    kind: .explicitReview,
-                    supervisorAgentId: nextAgent.id,
-                    supervisorName: nextAgent.name,
-                    targetAgentId: agent.id,
-                    targetName: agent.name,
-                    accent: nextAgent.accent,
-                    stageLabel: "正在审阅 \(agent.name) 的产出"
-                ) : nil
-
-                await executeTurn(
-                    roomId: roomId,
-                    agent: nextAgent,
-                    instruction: "（由 \(agent.name) 派单）\(relay.instruction)",
-                    isRelay: true,
-                    forceNewSession: false,
-                    reviewState: relayReviewState,
-                    chain: chain
-                )
-            }
+            await executeTurn(
+                roomId: roomId,
+                agent: nextAgent,
+                instruction: "（由 \(agent.name) 派单）\(relay.instruction)",
+                isRelay: true,
+                forceNewSession: false,
+                reviewState: relayReviewState,
+                chain: chain,
+                todoItemID: relayedTodoItemID
+            )
         }
     }
 
@@ -1743,6 +1929,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     private func maybeAutoSummarizeRoomTitle(roomId: UUID, fallbackAgent: AgentConfig) {
+        guard canModifyData else { return }
         guard automaticTitles[roomId] == nil,
               let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
 
@@ -1890,6 +2077,7 @@ final class OrchestratorStore: ObservableObject {
     // MARK: - Watchdog Management (100% Implicit Overnight Supervisor Loop)
 
     func confirmWatchdogProposal(_ proposal: PendingWatchdogProposal) {
+        guard canModifyData else { return }
         let roomId = proposal.roomId
         guard watchdogProposals[roomId]?.id == proposal.id else { return }
         watchdogProposals.removeValue(forKey: roomId)
@@ -1917,6 +2105,7 @@ final class OrchestratorStore: ObservableObject {
         goal: String,
         localFirst: Bool = true
     ) {
+        guard canModifyData else { return }
         guard let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
         watchdogChecks[roomId]?.cancel()
         let now = Date()
@@ -1982,6 +2171,7 @@ final class OrchestratorStore: ObservableObject {
     }
 
     private func performWatchdogInspection(roomId: UUID, forceModelReview: Bool = false) async {
+        guard canModifyData else { return }
         guard watchdogChecks[roomId] == nil,
               let idx = rooms.firstIndex(where: { $0.id == roomId }),
               let wd = rooms[idx].watchdog,
@@ -2054,6 +2244,7 @@ final class OrchestratorStore: ObservableObject {
         let recentTargetMsgs = roomSnapshot.messages.filter { $0.agentId == target.id }.suffix(2).map(\.content).joined(separator: "\n---\n")
 
         var telemetryText = ""
+        let inspectedProgressVersion = liveHandle?.progressVersion
         if let lh = liveHandle {
             let snap = lh.telemetrySnapshot()
             telemetryText = """
@@ -2141,16 +2332,16 @@ final class OrchestratorStore: ObservableObject {
             return
         }
 
-        guard let liveHandle, activeHandles[handleKey] === liveHandle, !liveHandle.isCancelled else {
+        guard let liveHandle, let inspectedProgressVersion, activeHandles[handleKey] === liveHandle,
+              liveHandle.cancelIfNoProgress(since: inspectedProgressVersion, byWatchdog: true) else {
             rooms[rIdx].messages.append(ChatMessage(senderType: .watchdog, agentId: supervisor.id,
                                                     senderName: "定时监工 · \(supervisor.name)",
-                                                    content: "巡检结果已过期，当前运行已改变。"))
+                                                    content: "巡检结果已过期，运行已更换或出现新进展。"))
             persistImmediatelyAsync()
             return
         }
         let used = rooms[rIdx].watchdog?.restartsUsed ?? 0
         let maxR = rooms[rIdx].watchdog?.maxRestarts ?? 3
-        liveHandle.cancel(byWatchdog: true)
         let latestIdx = rIdx
 
         if used >= maxR {
@@ -2202,61 +2393,53 @@ final class OrchestratorStore: ObservableObject {
         for agent: AgentConfig,
         room: TaskRoom,
         instruction: String,
-        visibleFiles: [String],
-        workspaceBrief: String?,
+        context: PromptContext,
+        previousContext: DeliveredContext?,
         globalMemory: String,
         recalledHistory: String?,
         isOrchestrator: Bool,
         hasExistingSession: Bool,
+        queuedRequestIndex: Int?,
+        includeRequestInHistory: Bool,
         reviewState: ActiveReviewState?
     ) -> String {
-        let cappedFiles = visibleFiles.prefix(25)
-        let filesLine = cappedFiles.isEmpty
-            ? "（暂无文件）"
-            : cappedFiles.joined(separator: ", ") + (visibleFiles.count > 25 ? " ...共 \(visibleFiles.count) 个" : "")
-
-        let nonSystem = room.messages.filter { $0.senderType != .system && !$0.isStreaming }
-
-        // For resumed native sessions: send ONLY true incremental deltas (deduplicate unchanged files & BRIEF
-        // so we preserve each CLI's prefix cache and minimize uncached prompt tokens!)
-        let dedupKey = "\(room.id.uuidString)-\(agent.id)"
-        let filesSig = visibleFiles.joined(separator: "|")
-        let briefSig = workspaceBrief ?? ""
-        let todoSummaryText: String = {
-            guard let list = room.todos, !list.isEmpty else { return "" }
-            return WorkspaceManager.formatTodoMarkdown(list)
-        }()
+        var recent: [ChatMessage] = []
+        for index in room.messages.indices.reversed() {
+            let message = room.messages[index]
+            guard message.senderType != .system, !message.isStreaming else { continue }
+            if hasExistingSession {
+                if let previousContext {
+                    if message.id == previousContext.responseID { break }
+                } else if message.senderType == .agent, message.agentId == agent.id, !message.isError {
+                    break
+                }
+            }
+            if message.senderType == .user, let queuedRequestIndex {
+                guard index < queuedRequestIndex || (includeRequestInHistory && index == queuedRequestIndex) else { continue }
+            }
+            recent.append(message)
+            if recent.count == 4 { break }
+        }
+        let history = recent.reversed()
+            .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: hasExistingSession ? 280 : 320))" }
+            .joined(separator: "\n")
 
         if hasExistingSession {
-            let lastSelfIdx = nonSystem.lastIndex(where: { $0.agentId == agent.id })
-            let deltaSlice: ArraySlice<ChatMessage>
-            if let idx = lastSelfIdx, idx + 1 < nonSystem.count {
-                deltaSlice = nonSystem[(idx + 1)...].suffix(4)
-            } else {
-                deltaSlice = nonSystem.suffix(3)
-            }
-            let deltaSummary = deltaSlice
-                .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: 280))" }
-                .joined(separator: "\n")
-
             var parts: [String] = []
-            if agentLastFilesSig[dedupKey] != filesSig {
-                parts.append("[工作区文件更新] \(filesLine)")
-                agentLastFilesSig[dedupKey] = filesSig
+            if previousContext?.values.files != context.files {
+                parts.append("[工作区文件更新] \(context.files)")
             }
-            if let brief = workspaceBrief, !brief.isEmpty, agentLastBriefSig[dedupKey] != briefSig {
-                parts.append("[任务简报更新 notes/BRIEF.md]\n\(brief)")
-                agentLastBriefSig[dedupKey] = briefSig
+            if previousContext == nil || previousContext?.values.brief != context.brief {
+                parts.append("[任务简报更新 notes/BRIEF.md]\n\(context.brief ?? "（当前没有任务简报）")")
             }
-            if !todoSummaryText.isEmpty && agentLastTodoSig[dedupKey] != todoSummaryText {
-                parts.append("[当前任务进度板 notes/TODO.md]\n\(todoSummaryText)")
-                agentLastTodoSig[dedupKey] = todoSummaryText
+            if previousContext == nil || previousContext?.values.todo != context.todo {
+                parts.append("[当前任务进度板 notes/TODO.md]\n\(context.todo ?? "（当前没有任务进度板）")")
             }
             if let recalled = recalledHistory, !recalled.isEmpty {
                 parts.append("[银河记忆库自动召回的相关历史线索]\n\(recalled)")
             }
-            if !deltaSummary.isEmpty {
-                parts.append("[自你上次发言后的增量消息]\n\(deltaSummary)")
+            if !history.isEmpty {
+                parts.append("[自你上次发言后的增量消息]\n\(history)")
             }
             if let review = reviewState {
                 parts.append("[审阅模式] 你正在审查「\(review.targetName)」的工作。请重点检查正确性、边界与实测结果，给出简洁结论；如需落盘评审意见请写入 notes/\(agent.handle)-review.md。")
@@ -2264,11 +2447,6 @@ final class OrchestratorStore: ObservableObject {
             parts.append("[本轮指令]\n\(instruction)")
             return parts.joined(separator: "\n\n")
         }
-
-        // Fresh session: record baseline workspace signatures for subsequent cache-friendly resumes
-        agentLastFilesSig[dedupKey] = filesSig
-        agentLastBriefSig[dedupKey] = briefSig
-        agentLastTodoSig[dedupKey] = todoSummaryText
 
         // Fresh session: structured brief + compact recent context (full AGENTS.md is also in cwd)
         let roster = members(in: room).map { "@\($0.handle)(\($0.name))" }.joined(separator: "、")
@@ -2281,20 +2459,15 @@ final class OrchestratorStore: ObservableObject {
             roleNote = "你是成员「\(agent.name)」（@\(agent.handle)），专长：\(agent.roleSummary)。单回合直接完成读文件、落盘修改与核对，严禁空口预告；群聊简报结论与文件名；仅需下一位接手时末行写 [[NEXT: @handle | 说明]]，收尾完成直接向用户汇报、严禁再回传总控。"
         }
 
-        let recentSummary = nonSystem
-            .suffix(4)
-            .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: 320))" }
-            .joined(separator: "\n")
-
         var sections: [String] = [
             roleNote,
-            "成员：\(roster) ｜ 共享文件：\(filesLine)"
+            "成员：\(roster) ｜ 共享文件：\(context.files)"
         ]
-        if let brief = workspaceBrief {
+        if let brief = context.brief {
             sections.append("【任务简报 notes/BRIEF.md】\n\(brief)")
         }
-        if !todoSummaryText.isEmpty {
-            sections.append("【当前任务进度板 notes/TODO.md】\n\(todoSummaryText)")
+        if let todo = context.todo {
+            sections.append("【当前任务进度板 notes/TODO.md】\n\(todo)")
         }
         let trimmedMem = globalMemory.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedMem.isEmpty {
@@ -2303,19 +2476,32 @@ final class OrchestratorStore: ObservableObject {
         if let recalled = recalledHistory, !recalled.isEmpty {
             sections.append("【银河记忆库召回的历史线索】\n\(recalled)")
         }
-        if !recentSummary.isEmpty {
-            sections.append("【近期摘要】\n\(recentSummary)")
+        if !history.isEmpty {
+            sections.append("【近期摘要】\n\(history)")
         }
         sections.append("【本轮任务】\n\(instruction)")
         return sections.joined(separator: "\n\n")
     }
 
     private func compactSnippet(_ text: String, maxLen: Int) -> String {
-        let flattened = text
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if flattened.count <= maxLen { return flattened }
-        return String(flattened.prefix(maxLen)) + "…"
+        var snippet = ""
+        var count = 0
+        var needsSpace = false
+        for character in text {
+            if character.isWhitespace {
+                needsSpace = count > 0
+                continue
+            }
+            if needsSpace, count < maxLen {
+                snippet.append(" ")
+                count += 1
+            }
+            if count == maxLen { return snippet + "…" }
+            snippet.append(character)
+            count += 1
+            needsSpace = false
+        }
+        return snippet
     }
 
     private func parseMentionedAgents(in text: String) -> [AgentConfig] {
@@ -2336,10 +2522,14 @@ final class OrchestratorStore: ObservableObject {
     }
 
     func findAgent(byHandle raw: String) -> AgentConfig? {
+        findAgent(byHandle: raw, in: agents)
+    }
+
+    private func findAgent(byHandle raw: String, in candidates: [AgentConfig]) -> AgentConfig? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "@", with: "")
             .lowercased()
-        return agents.first(where: {
+        return candidates.first(where: {
             $0.isEnabled && (
                 $0.handle.lowercased() == clean ||
                 $0.id.lowercased() == clean ||
@@ -2364,24 +2554,48 @@ final class OrchestratorStore: ObservableObject {
         for m in matches.reversed() {
             stripped = (stripped as NSString).replacingCharacters(in: m.range, with: "")
         }
-        stripped = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
         return (stripped, parsed.isEmpty ? nil : parsed)
     }
 
     private func parseRelayDirective(from text: String) -> (String, RelayDirective?) {
-        let pattern = #"\[\[NEXT\s*[:：]\s*@?([A-Za-z0-9_\-\u4e00-\u9fa5]+)\s*[|｜]\s*(.+?)\]\]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else {
+        let pattern = #"^\[\[NEXT\s*[:：]\s*@?([A-Za-z0-9_\-\u4e00-\u9fa5]+)\s*[|｜]\s*(.+?)\]\]$"#
+        guard let control = trailingControlLine(in: text), let regex = try? NSRegularExpression(pattern: pattern) else {
             return (text, nil)
         }
-        let nsText = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-        guard let last = matches.last else {
+        let line = control.text as NSString
+        guard let marker = regex.firstMatch(in: control.text, range: NSRange(location: 0, length: line.length)) else {
             return (text, nil)
         }
-        let handle = nsText.substring(with: last.range(at: 1))
-        let instruction = nsText.substring(with: last.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let stripped = nsText.replacingCharacters(in: last.range, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (stripped, RelayDirective(targetHandle: handle, instruction: instruction))
+        let handle = line.substring(with: marker.range(at: 1))
+        let instruction = line.substring(with: marker.range(at: 2)).trimmingCharacters(in: .whitespaces)
+        guard !instruction.isEmpty else { return (text, nil) }
+        return (String(text[..<control.start]), RelayDirective(targetHandle: handle, instruction: instruction))
+    }
+
+    private func trailingControlLine(in text: String) -> (text: String, start: String.Index)? {
+        guard let finalCharacter = text.lastIndex(where: { !$0.isWhitespace }) else { return nil }
+        let end = text.index(after: finalCharacter)
+        let start = text[..<end].lastIndex(where: \.isNewline).map { text.index(after: $0) } ?? text.startIndex
+        let line = text[start..<end]
+        let indent = line.prefix(while: { $0 == " " || $0 == "\t" })
+        guard indent.count < 4, !indent.contains("\t"), line.dropFirst(indent.count).hasPrefix("[[") else { return nil }
+
+        var openFence: (marker: Character, count: Int)?
+        for row in text[..<start].split(whereSeparator: \.isNewline) {
+            let trimmed = row.drop(while: { $0 == " " })
+            guard let marker = trimmed.first, marker == "\u{0060}" || marker == "~" else { continue }
+            let count = trimmed.prefix(while: { $0 == marker }).count
+            guard count >= 3 else { continue }
+            if let fence = openFence {
+                if marker == fence.marker, count >= fence.count, trimmed.dropFirst(count).allSatisfy(\.isWhitespace) {
+                    openFence = nil
+                }
+            } else if row.count - trimmed.count < 4 {
+                openFence = (marker, count)
+            }
+        }
+        guard openFence == nil else { return nil }
+        return (String(line.dropFirst(indent.count)), start)
     }
 
     func showToast(_ text: String) {

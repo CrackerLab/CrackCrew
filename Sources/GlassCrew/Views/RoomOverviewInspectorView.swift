@@ -9,14 +9,18 @@ struct RoomOverviewInspectorView: View {
     let room: TaskRoom
     let onClose: () -> Void
     let onJumpToRoom: (UUID) -> Void
+    let onShowCheckpoint: () -> Void
 
     @Environment(\.colorScheme) private var scheme
-    @State private var workspaceBrief: String?
-    @State private var visibleFiles: [String] = []
+    @State private var workspaceData: (roomID: UUID, brief: String?, files: [String])?
+    @State private var relatedData: (roomID: UUID, links: [(UUID, GalaxyNodeKind)])?
     @State private var showFullBrief = false
     @State private var showAllColleagues = false
     @State private var showAllArtifacts = false
     @State private var showAllSources = false
+
+    private var workspaceBrief: String? { workspaceData?.roomID == room.id ? workspaceData?.brief : nil }
+    private var visibleFiles: [String] { workspaceData?.roomID == room.id ? workspaceData?.files ?? [] : [] }
 
     private struct ColleagueStat: Identifiable {
         let id: String
@@ -46,23 +50,26 @@ struct RoomOverviewInspectorView: View {
     }
 
     private var colleagueStats: [ColleagueStat] {
-        let roomMessages = room.messages.filter { $0.senderType == .agent }
-        let roomUsage = store.usageEntries.filter { $0.roomId == room.id }
+        let roomMessages = room.messages.lazy.filter { $0.senderType == .agent }
+        let roomUsage = store.usageEntries.lazy.filter { $0.roomId == room.id }
+        let messagesByAgent = Dictionary(grouping: roomMessages, by: \.agentId)
+        let usageByAgent = Dictionary(grouping: roomUsage, by: \.agentId)
         let activeOrchId = store.activeOrchestrator?.id
         let roster = store.members(in: room)
 
+        var seen: Set<String> = []
         var seenIds: [String] = []
         for m in roomMessages {
-            if let aid = m.agentId, !seenIds.contains(aid) { seenIds.append(aid) }
+            if let aid = m.agentId, seen.insert(aid).inserted { seenIds.append(aid) }
         }
-        for member in roster where !seenIds.contains(member.id) {
+        for member in roster where seen.insert(member.id).inserted {
             seenIds.append(member.id)
         }
 
         return seenIds.map { aid in
             let agent = store.agents.first(where: { $0.id == aid })
-            let msgs = roomMessages.filter { $0.agentId == aid }
-            let entries = roomUsage.filter { $0.agentId == aid }
+            let msgs = messagesByAgent[aid] ?? []
+            let entries = usageByAgent[aid] ?? []
             let dur = msgs.compactMap(\.durationSeconds).reduce(0, +)
             let tokens = entries.map { $0.usage.effectiveTotalTokens }.reduce(0, +)
             let inp = entries.map { $0.usage.inputTokens }.reduce(0, +)
@@ -112,6 +119,7 @@ struct RoomOverviewInspectorView: View {
     }
 
     private var artifacts: [ArtifactSummary] {
+        let sources = Set(attachedSources.map(\.relativePath))
         var byPath: [String: (author: String?, size: Int64?)] = [:]
         var orderedPaths: [String] = []
         for msg in room.messages.reversed() where msg.senderType == .agent {
@@ -123,7 +131,7 @@ struct RoomOverviewInspectorView: View {
             }
         }
         for path in visibleFiles where byPath[path] == nil {
-            if !attachedSources.contains(where: { $0.relativePath == path }) {
+            if !sources.contains(path) {
                 byPath[path] = (nil, nil)
                 orderedPaths.append(path)
             }
@@ -140,26 +148,11 @@ struct RoomOverviewInspectorView: View {
     }
 
     private var relatedGalaxyRooms: [RelatedRoomLink] {
-        let snap = store.galaxySnapshot
-        let selfNodeId = "room:\(room.id.uuidString)"
-        let neighborIds = snap.edges.compactMap { edge -> String? in
-            if edge.sourceId == selfNodeId { return edge.targetId }
-            if edge.targetId == selfNodeId { return edge.sourceId }
-            return nil
+        guard let relatedData, relatedData.roomID == room.id else { return [] }
+        return relatedData.links.compactMap { id, kind in
+            guard let target = store.rooms.first(where: { $0.id == id }) else { return nil }
+            return RelatedRoomLink(id: id, title: target.title, kindLabel: kind.displayName)
         }
-        let nodeById = Dictionary(uniqueKeysWithValues: snap.nodes.map { ($0.id, $0) })
-        var seenRooms = Set<UUID>([room.id])
-        var links: [RelatedRoomLink] = []
-        for nid in neighborIds {
-            guard let node = nodeById[nid],
-                  let ridStr = node.roomId,
-                  let rid = UUID(uuidString: ridStr),
-                  seenRooms.insert(rid).inserted,
-                  let targetRoom = store.rooms.first(where: { $0.id == rid }) else { continue }
-            links.append(RelatedRoomLink(id: rid, title: targetRoom.title, kindLabel: node.kind.displayName))
-            if links.count >= 5 { break }
-        }
-        return links
     }
 
     var body: some View {
@@ -215,6 +208,11 @@ struct RoomOverviewInspectorView: View {
         )
         .task(id: "\(room.id.uuidString)-\(room.messages.count)-\(room.updatedAt.timeIntervalSince1970)") {
             await reloadWorkspaceSummary()
+        }
+        .task(id: "\(room.id.uuidString)-\(store.galaxySnapshot.indexedAt.timeIntervalSince1970)") {
+            let links = await GalaxyRAGEngine.shared.relatedRoomsAsync(to: room.id)
+            guard !Task.isCancelled else { return }
+            relatedData = (room.id, links)
         }
         .onChange(of: room.id) { _, _ in
             showAllColleagues = false
@@ -446,24 +444,16 @@ struct RoomOverviewInspectorView: View {
                         Spacer()
 
                         if store.canUndoCurrentRoom {
-                            Menu {
-                                Button("撤回文件 + 本轮对话") {
-                                    store.undoLastRoundInCurrentRoom(includeChatTurn: true)
-                                }
-                                Button("仅撤回文件改动") {
-                                    store.undoLastRoundInCurrentRoom(includeChatTurn: false)
-                                }
-                            } label: {
+                            Button(action: onShowCheckpoint) {
                                 HStack(spacing: 3) {
                                     Text(store.isUndoingInCurrentRoom ? "回退中…" : "检查点回退")
-                                    Image(systemName: "chevron.down")
+                                    Image(systemName: "chevron.right")
                                         .font(.system(size: 8, weight: .semibold))
                                 }
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundColor(GlassTheme.appleOrange)
                             }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
+                            .buttonStyle(.plain)
                             .fixedSize()
                             .disabled(store.isUndoingInCurrentRoom)
                         }
@@ -478,12 +468,13 @@ struct RoomOverviewInspectorView: View {
 
     private var sourcesSection: some View {
         let allSources = attachedSources
+        let related = relatedGalaxyRooms
         let visibleSources = showAllSources ? allSources : Array(allSources.prefix(3))
         let hiddenSourceCount = max(0, allSources.count - 3)
 
         return inspectorCard(title: "来源与关联记忆", icon: "link") {
             VStack(alignment: .leading, spacing: 8) {
-                if allSources.isEmpty && relatedGalaxyRooms.isEmpty {
+                if allSources.isEmpty && related.isEmpty {
                     Text("拖入参考文件或跨群召回历史记忆后，来源会集中展示在这里。")
                         .font(.system(size: 11))
                         .foregroundColor(GlassTheme.textTertiary)
@@ -523,12 +514,12 @@ struct RoomOverviewInspectorView: View {
                         }
                     }
 
-                    if !relatedGalaxyRooms.isEmpty {
+                    if !related.isEmpty {
                         Text("银河关联任务")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(GlassTheme.textSecondary)
-                            .padding(.top, attachedSources.isEmpty ? 0 : 4)
-                        ForEach(relatedGalaxyRooms) { link in
+                            .padding(.top, allSources.isEmpty ? 0 : 4)
+                        ForEach(related) { link in
                             Button {
                                 onJumpToRoom(link.id)
                             } label: {
@@ -612,9 +603,7 @@ struct RoomOverviewInspectorView: View {
     private func reloadWorkspaceSummary() async {
         let brief = await WorkspaceManager.shared.readWorkspaceBriefAsync(in: room, limit: 1200)
         let files = await WorkspaceManager.shared.listVisibleFilesAsync(in: room)
-        await MainActor.run {
-            workspaceBrief = brief
-            visibleFiles = files
-        }
+        guard !Task.isCancelled else { return }
+        workspaceData = (room.id, brief, files)
     }
 }

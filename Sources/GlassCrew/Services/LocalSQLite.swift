@@ -15,9 +15,10 @@ final class LocalSQLite {
 
     let handle: OpaquePointer
 
-    init(url: URL) throws {
+    init(url: URL, readOnly: Bool = false) throws {
         var db: OpaquePointer?
-        let code = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        let access = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE
+        let code = sqlite3_open_v2(url.path, &db, access | SQLITE_OPEN_FULLMUTEX, nil)
         guard let db, code == SQLITE_OK else {
             if let db { sqlite3_close(db) }
             throw Failure(message: "无法打开本地数据库（\(code)）")
@@ -28,8 +29,8 @@ final class LocalSQLite {
 
     deinit { sqlite3_close(handle) }
 
-    func transaction<T>(_ body: () throws -> T) throws -> T {
-        try run("BEGIN IMMEDIATE")
+    func transaction<T>(immediate: Bool = true, _ body: () throws -> T) throws -> T {
+        try run(immediate ? "BEGIN IMMEDIATE" : "BEGIN")
         do {
             let result = try body()
             try run("COMMIT")

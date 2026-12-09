@@ -612,6 +612,7 @@ struct UsageDashboardView: View {
     // MARK: - 4 QuotaView-Style KPI Summary Cards (Including Cache Hit Rate & Estimated Cost)
 
     private var kpiSummaryGrid: some View {
+        let summary = self.summary
         let hitPct = summary.cacheHitRate * 100.0
         let cacheTint = cacheRateColor(summary.cacheHitRate)
         let allFree = summary.callCount > 0 && summary.freeCallCount == summary.callCount

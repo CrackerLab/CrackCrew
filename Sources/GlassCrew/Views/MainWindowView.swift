@@ -8,6 +8,7 @@ extension Notification.Name {
     static let glassCrewToggleGalaxyView = Notification.Name("glassCrewToggleGalaxyView")
     static let glassCrewToggleUsageView = Notification.Name("glassCrewToggleUsageView")
     static let glassCrewToggleOverviewInspector = Notification.Name("glassCrewToggleOverviewInspector")
+    static let glassCrewOpenCheckpointPreview = Notification.Name("glassCrewOpenCheckpointPreview")
 }
 
 struct MainWindowView: View {
@@ -140,6 +141,10 @@ struct MainWindowView: View {
                                 },
                                 onJumpToRoom: { roomId in
                                     store.selectRoom(roomId)
+                                },
+                                onShowCheckpoint: {
+                                    store.refreshCanUndoForCurrentRoom()
+                                    showUndoCheckpointPopover = true
                                 }
                             )
                             .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -210,6 +215,7 @@ struct MainWindowView: View {
         }
         .onChange(of: store.selectedRoomId) { _, _ in
             isTodoCardExpanded = false
+            showUndoCheckpointPopover = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .glassCrewOpenWatchdogSheet)) { _ in
             showWatchdogSheet = true
@@ -219,6 +225,10 @@ struct MainWindowView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .glassCrewOpenAddAgentSheet)) { _ in
             showAddAgentSheet = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .glassCrewOpenCheckpointPreview)) { _ in
+            store.refreshCanUndoForCurrentRoom()
+            showUndoCheckpointPopover = true
         }
         .onReceive(NotificationCenter.default.publisher(for: .glassCrewToggleGalaxyView)) { _ in
             withAnimation(.easeOut(duration: 0.22)) {
@@ -531,7 +541,7 @@ struct MainWindowView: View {
 
                     // Far-Right: Ultra-Clean Utility Pill (Undo when available + Task Overview Inspector + Folder)
                     HStack(spacing: 2) {
-                        if store.canUndoCurrentRoom || store.isUndoingInCurrentRoom {
+                        if store.canUndoCurrentRoom || store.isUndoingInCurrentRoom || showUndoCheckpointPopover {
                             Button {
                                 store.refreshCanUndoForCurrentRoom()
                                 showUndoCheckpointPopover.toggle()
@@ -666,8 +676,9 @@ struct MainWindowView: View {
     // MARK: - Checkpoint Undo Preview Popover (Transparent File Diff + Dual Mode)
 
     private var undoCheckpointPopover: some View {
-        let preview = store.undoPreviewChanges
-        let actor = store.undoAttributionName
+        let checkpoint = store.currentCheckpointPreview
+        let preview = checkpoint?.files.changes ?? []
+        let actor = checkpoint.flatMap { store.undoAttributionName(for: $0) }
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -689,7 +700,7 @@ struct MainWindowView: View {
             }
 
             if preview.isEmpty {
-                Text("正在读取上一轮文件改动明细…")
+                Text(store.isLoadingCheckpointPreview ? "正在读取上一轮文件改动明细…" : "没有可回退的检查点。")
                     .font(.system(size: 11))
                     .foregroundColor(GlassTheme.textTertiary)
                     .padding(.vertical, 4)
@@ -700,8 +711,8 @@ struct MainWindowView: View {
                         .foregroundColor(GlassTheme.textSecondary)
 
                     ScrollView(.vertical, showsIndicators: true) {
-                        VStack(spacing: 4) {
-                            ForEach(preview.prefix(12), id: \.path) { change in
+                        LazyVStack(spacing: 4) {
+                            ForEach(preview, id: \.path) { change in
                                 HStack(spacing: 7) {
                                     let badge = undoChangeBadge(for: change.kind)
                                     Text(badge.label)
@@ -738,8 +749,9 @@ struct MainWindowView: View {
 
             VStack(spacing: 6) {
                 Button {
+                    guard let checkpoint else { return }
                     showUndoCheckpointPopover = false
-                    store.undoLastRoundInCurrentRoom(includeChatTurn: true)
+                    store.undoLastRoundInCurrentRoom(preview: checkpoint, includeChatTurn: true)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.uturn.backward.circle.fill")
@@ -753,11 +765,12 @@ struct MainWindowView: View {
                     .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(GlassTheme.userBubbleBlue(scheme)))
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isUndoingInCurrentRoom)
+                .disabled(actor == nil || store.isUndoingInCurrentRoom)
 
                 Button {
+                    guard let checkpoint else { return }
                     showUndoCheckpointPopover = false
-                    store.undoLastRoundInCurrentRoom(includeChatTurn: false)
+                    store.undoLastRoundInCurrentRoom(preview: checkpoint)
                 } label: {
                     Text("仅撤回文件改动（保留聊天记录）")
                         .font(.system(size: 11.5, weight: .medium))
@@ -770,7 +783,7 @@ struct MainWindowView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isUndoingInCurrentRoom)
+                .disabled(checkpoint == nil || store.isUndoingInCurrentRoom)
 
                 Text("回退后将自动同步刷新记忆星图与右侧任务摘要。")
                     .font(.system(size: 10))
@@ -1911,7 +1924,7 @@ struct MainWindowView: View {
 
     private func submitInput() {
         let text = trimmedInput
-        guard !text.isEmpty else { return }
+        guard store.canModifyData, !text.isEmpty else { return }
         inputText = ""
         mentionDismissedAtText = nil
         mentionSelectedIndex = 0

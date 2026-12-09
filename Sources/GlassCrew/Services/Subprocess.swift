@@ -3,9 +3,15 @@ import Darwin
 
 struct Subprocess {
     struct Result {
+        // An early output return can occur before the process has an exit status.
         let status: Int32
         let timedOut: Bool
         let outputTruncated: Bool
+    }
+
+    struct OutputBoundary {
+        let budget: Duration
+        let isComplete: () -> Bool
     }
 
     static func run(
@@ -13,13 +19,17 @@ struct Subprocess {
         arguments: [String],
         directory: URL? = nil,
         environment: [String: String]? = nil,
+        trustedGitIndex: URL? = nil,
         input: Data? = nil,
         timeout: Duration? = nil,
+        outputBoundary: OutputBoundary? = nil,
         onLaunch: (Process) -> Void = { _ in },
         stdout: (Data) -> Void,
         stderr: (Data) -> Void = { _ in }
     ) throws -> Result {
         let process = Process()
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         process.executableURL = executable
         process.arguments = arguments
         let canonicalDirectory = directory?.standardizedFileURL.resolvingSymlinksInPath()
@@ -30,6 +40,7 @@ struct Subprocess {
             for hijacked in ["OLDPWD", "INIT_CWD", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
                 resolvedEnv.removeValue(forKey: hijacked)
             }
+            if let trustedGitIndex { resolvedEnv["GIT_INDEX_FILE"] = trustedGitIndex.path }
             process.environment = resolvedEnv
         } else {
             process.environment = environment
@@ -57,9 +68,10 @@ struct Subprocess {
             }
         }
 
+        let clock = ContinuousClock()
+        let outputDeadline = outputBoundary.map { clock.now.advanced(by: $0.budget) }
         try process.run()
         onLaunch(process)
-        let clock = ContinuousClock()
         let deadline = timeout.map { clock.now.advanced(by: $0) }
         var killAt: ContinuousClock.Instant?
         var drainUntil: ContinuousClock.Instant?
@@ -75,6 +87,15 @@ struct Subprocess {
 
         while process.isRunning || handles[0] != nil || handles[1] != nil {
             let now = clock.now
+            var pollMS: Int32 = 40
+            if let outputDeadline {
+                if now >= outputDeadline {
+                    signal(process, SIGKILL)
+                    return Result(status: process.isRunning ? -1 : process.terminationStatus,
+                                  timedOut: true, outputTruncated: true)
+                }
+                pollMS = Int32(min(40, (now.duration(to: outputDeadline) / .milliseconds(1)).rounded(.up)))
+            }
             if process.isRunning {
                 if let deadline, now >= deadline, !timedOut {
                     timedOut = true
@@ -91,10 +112,17 @@ struct Subprocess {
                 }
             }
 
+            // Both output pipes can close before Foundation reports the exit. Wait for the
+            // process notification instead of polling three disabled descriptors for 40 ms.
+            if handles.allSatisfy({ $0 == nil }) {
+                if !process.isRunning { break }
+                _ = exited.wait(timeout: .now() + .milliseconds(Int(pollMS)))
+                continue
+            }
             var descriptors = handles.enumerated().map { index, handle in
                 pollfd(fd: handle?.fileDescriptor ?? -1, events: Int16(index == 2 ? POLLOUT : POLLIN), revents: 0)
             }
-            let ready = poll(&descriptors, nfds_t(descriptors.count), 40)
+            let ready = poll(&descriptors, nfds_t(descriptors.count), pollMS)
             if ready < 0 {
                 if errno == EINTR { continue }
                 signal(process, SIGKILL)
@@ -104,7 +132,15 @@ struct Subprocess {
                 let count = Darwin.read(descriptors[index].fd, &buffer, buffer.count)
                 if count > 0 {
                     let data = Data(buffer.prefix(count))
-                    if index == 0 { stdout(data) } else { stderr(data) }
+                    if index == 0 {
+                        stdout(data)
+                        if let outputBoundary, outputBoundary.isComplete() {
+                            return Result(status: process.isRunning ? -1 : process.terminationStatus,
+                                          timedOut: false, outputTruncated: false)
+                        }
+                    } else {
+                        stderr(data)
+                    }
                 } else if count == 0 || (errno != EAGAIN && errno != EINTR) {
                     close(index)
                 }

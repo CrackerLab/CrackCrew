@@ -8,50 +8,31 @@ import CFNetwork
 final class EnvironmentResolver: @unchecked Sendable {
     static let shared = EnvironmentResolver()
 
-    private let lock = NSLock()
     private var cachedEnv: [String: String]?
-    private var isWarmingUp = false
     private let warmupQueue = DispatchQueue(label: "app.glasscrew.env.resolver", qos: .utility)
 
     private init() {}
 
     /// Warms up the shell environment cache off MainActor at app launch.
     func warmUpAsync() {
-        lock.lock()
-        let alreadyReady = cachedEnv != nil || isWarmingUp
-        if !alreadyReady { isWarmingUp = true }
-        lock.unlock()
-        guard !alreadyReady else { return }
-
-        warmupQueue.async { [self] in
-            let computed = buildEnvironment()
-            lock.lock()
-            cachedEnv = computed
-            isWarmingUp = false
-            lock.unlock()
-        }
+        warmupQueue.async { [self] in _ = environmentOnQueue() }
     }
 
-    /// Returns cached environment immediately if warmed up; otherwise computes synchronously
-    /// (always invoked on a background queue by CLIRunner, never on MainActor).
+    /// Cold callers share a single bounded login-shell probe.
     func resolvedEnvironment() -> [String: String] {
-        lock.lock()
-        if let cached = cachedEnv {
-            lock.unlock()
-            return cached
-        }
-        lock.unlock()
+        warmupQueue.sync { environmentOnQueue() }
+    }
 
+    private func environmentOnQueue() -> [String: String] {
+        if let cachedEnv { return cachedEnv }
         let computed = buildEnvironment()
-        lock.lock()
         cachedEnv = computed
-        isWarmingUp = false
-        lock.unlock()
         return computed
     }
 
     private func buildEnvironment() -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        let launchEnvironment = ProcessInfo.processInfo.environment
+        var env = launchEnvironment
         // Never inherit launcher shell's working-dir or git-repo env vars across any child CLI
         for hijacked in ["PWD", "OLDPWD", "INIT_CWD", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
             env.removeValue(forKey: hijacked)
@@ -60,9 +41,9 @@ final class EnvironmentResolver: @unchecked Sendable {
         env["HOME"] = home
 
         // 1. Capture login shell env (for proxy vars, custom PATH, CLI keys) when launched from Finder/Dock
-        let shellEnv = captureShellEnvironment()
+        let shellEnv = Self.captureShellEnvironment(environment: launchEnvironment)
         let allowedPrefixes = ["OPENAI_", "DEEPSEEK_", "ANTHROPIC_", "GEMINI_", "GOOGLE_", "CODEX_", "OPENCODE_", "AGY_", "XDG_"]
-        let allowedExact: Set<String> = ["PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "NO_PROXY", "no_proxy"]
+        let allowedExact: Set<String> = ["PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE", "NO_PROXY", "no_proxy", "CRACKCREW_OPENCODE_PLUGINS"]
 
         for (key, value) in shellEnv {
             let upper = key.uppercased()
@@ -141,33 +122,31 @@ final class EnvironmentResolver: @unchecked Sendable {
         return nil
     }
 
-    private func captureShellEnvironment() -> [String: String] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", "env"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
+    static func captureShellEnvironment(environment: [String: String]) -> [String: String] {
+        let marker = "CRACKCREW_ENV_\(UUID().uuidString)"
+        let command = "/usr/bin/printf '%s\\000' '\(marker)'; /usr/bin/env -0 && exec /usr/bin/printf '%s\\000' '\(marker)'"
+        let markerBytes = Data((marker + "\0").utf8)
+        var data = Data()
+        var environmentRange: Range<Data.Index>?
         do {
-            try process.run()
-            let deadline = Date().addingTimeInterval(1.8)
-            while process.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if process.isRunning {
-                process.terminate()
-                return [:]
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard let text = String(data: data, encoding: .utf8) else { return [:] }
-            var result: [String: String] = [:]
-            for line in text.split(separator: "\n") {
-                if let idx = line.firstIndex(of: "=") {
-                    let key = String(line[..<idx])
-                    let val = String(line[line.index(after: idx)...])
-                    result[key] = val
+            let outputBoundary = Subprocess.OutputBoundary(budget: .milliseconds(1_800)) { environmentRange != nil }
+            let execution = try Subprocess.run(executable: URL(fileURLWithPath: "/bin/zsh"),
+                                            arguments: ["-lc", command], environment: environment,
+                                            outputBoundary: outputBoundary, stdout: { bytes in
+                guard data.count <= 512 * 1024 else { return }
+                data.append(bytes)
+                if let start = data.range(of: markerBytes),
+                   let end = data.range(of: markerBytes, in: start.upperBound..<data.endIndex) {
+                    environmentRange = start.upperBound..<end.lowerBound
                 }
+            })
+            guard !execution.timedOut, let environmentRange else { return [:] }
+            var result: [String: String] = [:]
+            for record in data[environmentRange].split(separator: 0) {
+                guard let idx = record.firstIndex(of: 0x3D),
+                      let key = String(bytes: record[..<idx], encoding: .utf8),
+                      let val = String(bytes: record[record.index(after: idx)...], encoding: .utf8) else { continue }
+                result[key] = val
             }
             return result
         } catch {

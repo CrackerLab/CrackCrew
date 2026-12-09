@@ -10,9 +10,16 @@ final class StabilityTests {
         defer { tests.roots.forEach { try? FileManager.default.removeItem(at: $0) } }
         try tests.run("subprocess output and input", tests.testSubprocessDrainsOutputAndInputBeforeReturning)
         try tests.run("subprocess timeout", tests.testSubprocessTimeout)
+        try tests.run("environment probe returns at the closing marker without stopping a background job",
+                      tests.testShellEnvironmentReturnsAfterCompleteOutput)
+        try tests.run("environment probe deadline includes termination and pipe cleanup",
+                      tests.testShellEnvironmentHasTotalDeadline)
         try tests.run("round undo and preserving drafts", tests.testUndoDeletionAndPreserveUserDraft)
         try tests.run("overlapping edit conflict", tests.testUndoRefusesOverlappingEdit)
         try tests.run("manual Git history and one-time legacy undo import", tests.testUndoHistoryOwnership)
+        try tests.run("checkpoint preserves Git stage and recovers stale and interrupted operations", tests.testCheckpointGitIsolationAndRecovery)
+        try tests.run("checkpoint restores file types and preflights write permissions", tests.testCheckpointPathTypeAndPartialRecovery)
+        try tests.run("checkpoint preserves case-only path renames", tests.testCheckpointPreservesCaseOnlyRenames)
         try tests.run("local skills and instructions", tests.testInfrastructureKeepsLocalSkillAndCustomInstructions)
         try tests.run("legacy import and incremental writes", tests.testRepositoryImportsLegacyAndPersistsIncrementalUpdates)
         try await tests.testGalaxyIncrementalDeleteAndRollback()
@@ -23,6 +30,12 @@ final class StabilityTests {
         print("PASS galaxy startup rebuild, incremental update, and lexical search with long text")
         try await tests.testSameTimestampGalaxyEdit()
         print("PASS Galaxy reads changed files with unchanged timestamps")
+        try await tests.testWorkspaceInventoryAndGalaxyLinks()
+        print("PASS cached inventory tracks nested path changes and Galaxy resolves related rooms")
+        tests.testWatchdogProgressGuard()
+        print("PASS new progress supersedes an earlier Watchdog verdict")
+        tests.testReviewDoesNotInterceptWorkspaceActions()
+        print("PASS mixed review and workspace actions use the normal execution route")
         tests.testGalaxyEdgeIndexKeepsVisibleOrder()
         print("PASS galaxy edge selection order")
         try await tests.testPartialCLIFailure()
@@ -34,6 +47,10 @@ final class StabilityTests {
         try tests.testUsageAppendAndMigration()
         print("PASS usage imports old rows and retains more than 10,000 entries")
         try await tests.testRoomWorkflow()
+        try await tests.testCheckpointCorrectConversation()
+        print("PASS checkpoint rewinds the exact deletion-only conversation and preserves later messages")
+        try await HandoffRegressionChecks.run()
+        try await StorageDriverChecks.run()
     }
 
     private func run(_ name: String, _ block: () throws -> Void) rethrows {
@@ -165,13 +182,15 @@ final class StabilityTests {
         let c = store.createNewRoom(title: "fixture C", customMemberIds: [one.id, two.id])
         store.rooms[0].hasAutoTitled = true
         store.agents[0].customCommandTemplate = "printf '%s\\n' 'step 1 done' '[[NEXT: @two | finish step 2]]'"
-        store.agents[1].customCommandTemplate = "printf '%s\\n' 'step 2 done'"
         store.sendUserMessage("请分两步完成：\n1. 让 @one 起草初稿\n2. 让 @two 审校定稿")
         checkEqual(store.currentRoom?.todos?.count, 2)
+        let secondStep = try require(store.currentRoom?.todos?.last)
+        store.agents[1].customCommandTemplate = "printf '%s\\n' 'step 2 done' '[[TODO-DONE: \(secondStep.id.uuidString)]]'"
         try await waitUntil { !store.anyAgentBusyInCurrentRoom }
         let twoReplies = (store.currentRoom?.messages ?? []).filter { $0.agentId == two.id }
         checkEqual(twoReplies.count, 1)
-        checkEqual(store.currentRoom?.todos?.first?.status, .done)
+        // Dispatch starts step 1. Only step 2 has supplied an explicit completion.
+        checkEqual(store.currentRoom?.todos?.map(\.status), [.inProgress, .done])
         store.dismissRoomTodos(in: c.id)
         try await Task.sleep(for: .milliseconds(150))
         let clearedDiskTodo = await WorkspaceManager.shared.readWorkspaceTodoAsync(in: try require(store.currentRoom))
@@ -184,6 +203,13 @@ final class StabilityTests {
             ChatMessage(senderType: .user, senderName: "Tester",
                         content: (index == 0 ? "EARLIEST_CONSTRAINT" : "") + String(repeating: "文x", count: 800))
         }
+        store.rooms[0].compressedUpToCount = -1
+        let initialMetrics = store.currentRoomContextMetrics
+        checkEqual(initialMetrics.activeMessageCount, 24)
+        checkEqual(store.currentRoomContextMetrics, initialMetrics)
+        store.rooms[0].messages[1].content += "补充了一个实际约束"
+        check(store.currentRoomContextMetrics.estimatedTokens > initialMetrics.estimatedTokens)
+        print("PASS context statistics cache and invalid legacy cursor")
         store.rooms[0].compressedUpToCount = 24
         store.rooms[0].agentSessions = [one.id: "previous-session"]
         store.agents[0].customCommandTemplate = "printf failed; exit 1"
@@ -574,7 +600,7 @@ final class StabilityTests {
         checkEqual(result.edges, rebuilt.edges)
     }
 
-    private func fixture() throws -> URL {
+    func fixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("crackcrew-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         roots.append(root)
@@ -583,25 +609,25 @@ final class StabilityTests {
 }
 
 
-private func check(_ condition: Bool, line: UInt = #line) {
+func check(_ condition: Bool, line: UInt = #line) {
     guard condition else {
         FileHandle.standardError.write(Data("Check failed at line \(line)\n".utf8))
         exit(1)
     }
 }
 
-private func checkFalse(_ condition: Bool, line: UInt = #line) {
+func checkFalse(_ condition: Bool, line: UInt = #line) {
     check(!condition, line: line)
 }
 
-private func checkEqual<T: Equatable>(_ actual: T, _ expected: T, line: UInt = #line) {
+func checkEqual<T: Equatable>(_ actual: T, _ expected: T, line: UInt = #line) {
     guard actual == expected else {
         FileHandle.standardError.write(Data("Expected \(expected), got \(actual) at line \(line)\n".utf8))
         exit(1)
     }
 }
 
-private func require<T>(_ value: T?, line: UInt = #line) throws -> T {
+func require<T>(_ value: T?, line: UInt = #line) throws -> T {
     guard let value else { throw LocalSQLite.Failure(message: "Missing value at line \(line)") }
     return value
 }

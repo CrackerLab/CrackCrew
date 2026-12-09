@@ -152,11 +152,14 @@ final class WatchdogService {
         recentMessages: [ChatMessage]
     ) -> (supervisor: AgentConfig, target: AgentConfig?)? {
         let lower = text.lowercased()
+        // Handles name the participants. A handle such as @checkpoint-author is not a review request.
+        let request = lower.replacingOccurrences(of: #"@[\p{L}\p{N}_-]+"#, with: "", options: .regularExpression)
         let reviewKeywords = [
             "审查", "审阅", "复核", "审计", "帮我检查", "检查一下", "检查下",
-            "评审", "挑刺", "找问题", "验收", "把关", "review", "audit", "inspect", "check"
+            "评审", "挑刺", "找问题", "验收", "把关"
         ]
-        guard reviewKeywords.contains(where: { lower.contains($0) }) else { return nil }
+        let englishReview = request.range(of: #"\b(?:review|audit|inspect|check)\b"#, options: .regularExpression) != nil
+        guard englishReview || reviewKeywords.contains(where: { request.contains($0) }) else { return nil }
 
         // Never hijack a multi-step collaboration / creation / editing workflow into a read-only single-turn review!
         guard mentionedAgents.count <= 2 else { return nil }
@@ -167,9 +170,19 @@ final class WatchdogService {
         let writeOrCreateKeywords = [
             "起草", "生成", "落盘", "写入", "修订", "修改", "改写", "合并", "补齐",
             "更新", "创建", "新建", "写一份", "做一份", "分两步", "分三步", "分步",
-            "write", "edit", "fix", "create", "update"
+            "删除", "移除", "重命名", "移动", "替换", "重构", "切换分支"
         ]
-        if writeOrCreateKeywords.contains(where: { lower.contains($0) }) {
+        let englishWrite = request.range(
+            of: #"\b(?:write|edit|fix|create|update|delete|remove|move|rename|replace|refactor)\b"#,
+            options: .regularExpression
+        ) != nil
+        // A branch-switch command in a follow-up clause is a request to change the
+        // workspace. Mentions of Git syntax inside a review can stay read-only.
+        let branchSwitch = request.range(
+            of: #"(?m)(?:^\s*|[，,。;；]\s*|\b(?:then|and)\s+|(?:然后|接着|随后|再|并)\s*)(?:请\s*)?(?:(?:执行|运行)\s*|(?:run|execute)\s+)?`?git[ \t]+(?:checkout|switch)\b(?![ \t]+(?:-h|--help)\b)"#,
+            options: .regularExpression
+        ) != nil
+        if englishWrite || branchSwitch || writeOrCreateKeywords.contains(where: { request.contains($0) }) {
             return nil
         }
 

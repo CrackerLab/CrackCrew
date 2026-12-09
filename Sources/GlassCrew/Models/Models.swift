@@ -371,6 +371,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var resolvedModel: String? = nil
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
+    var sourceUserMessageID: UUID? = nil
 }
 
 // MARK: - Watchdog Configuration & State
@@ -458,6 +459,13 @@ struct TaskTodoItem: Identifiable, Codable, Equatable {
 
 // MARK: - Task Room (1 Room = 1 Isolated Shared Subdirectory)
 
+struct CheckpointChatTurn: Codable, Equatable {
+    let replyID: UUID
+    let userMessageID: UUID?
+    let todosBefore: [TaskTodoItem]?
+    let todosAfter: [TaskTodoItem]?
+}
+
 struct TaskRoom: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var title: String
@@ -474,6 +482,8 @@ struct TaskRoom: Identifiable, Codable, Equatable {
     var memberIds: [String]? = nil // Per-room group roster (nil = all enabled agents for backwards compatibility)
     var hasAutoTitled: Bool? = nil // True once background auto-title summarization has run
     var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)
+    var checkpointTurns: [UUID: CheckpointChatTurn]? = nil
+    var lastAppliedUndo: String? = nil
 }
 
 // MARK: - Persisted App Config
@@ -586,6 +596,7 @@ extension ChatMessage {
         resolvedModel = try c.decodeIfPresent(String.self, forKey: .resolvedModel)
         resolvedReasoningEffort = try c.decodeIfPresent(String.self, forKey: .resolvedReasoningEffort)
         usage = try c.decodeIfPresent(TokenUsageSnapshot.self, forKey: .usage)
+        sourceUserMessageID = try c.decodeIfPresent(UUID.self, forKey: .sourceUserMessageID)
     }
 }
 
@@ -624,6 +635,8 @@ extension TaskRoom {
         memberIds = try c.decodeIfPresent([String].self, forKey: .memberIds)
         hasAutoTitled = try c.decodeIfPresent(Bool.self, forKey: .hasAutoTitled)
         todos = try c.decodeIfPresent([TaskTodoItem].self, forKey: .todos)
+        checkpointTurns = try c.decodeIfPresent([UUID: CheckpointChatTurn].self, forKey: .checkpointTurns)
+        lastAppliedUndo = try c.decodeIfPresent(String.self, forKey: .lastAppliedUndo)
     }
 }
 

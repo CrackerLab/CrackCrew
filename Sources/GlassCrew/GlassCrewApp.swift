@@ -2,7 +2,8 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var finishSaving: (() async -> Void)?
+    var finishSaving: (() async -> [String])?
+    var cancelQuit: (() -> Void)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -16,8 +17,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let finishSaving else { return .terminateNow }
         Task { @MainActor in
-            await finishSaving()
-            sender.reply(toApplicationShouldTerminate: true)
+            let errors = await finishSaving()
+            if errors.isEmpty {
+                sender.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "部分数据尚未保存"
+            alert.informativeText = errors.joined(separator: "\n")
+            alert.addButton(withTitle: "返回重试")
+            alert.addButton(withTitle: "仍然退出")
+            let shouldQuit = alert.runModal() == .alertSecondButtonReturn
+            if !shouldQuit { cancelQuit?() }
+            sender.reply(toApplicationShouldTerminate: shouldQuit)
         }
         return .terminateLater
     }
@@ -49,11 +62,31 @@ struct GlassCrewApp: App {
                 .overlay {
                     if store.isLoadingData { ProgressView("正在打开任务记录") }
                 }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let issue = store.storageReadOnlyError ?? store.storageWriteError ?? store.usageWriteError {
+                        HStack {
+                            Label(issue, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .textSelection(.enabled)
+                            Spacer()
+                            if store.storageReadOnlyError != nil {
+                                Button("打开数据目录") { store.openWorkspaceRootFolder() }
+                            } else {
+                                Button("重试保存") { Task { await store.finishSaving() } }
+                            }
+                        }
+                        .padding(10)
+                        .background(.regularMaterial)
+                    }
+                }
                 .onAppear {
-                    appDelegate.finishSaving = { [weak store] in await store?.prepareToQuit() }
+                    appDelegate.finishSaving = { [weak store] in await store?.prepareToQuit() ?? [] }
+                    appDelegate.cancelQuit = { [weak store] in store?.cancelQuit() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: WorkspaceManager.storageFailure)) { notification in
-                    if let detail = notification.object as? String { store.showToast(detail) }
+                    if let notice = notification.object as? WorkspaceManager.StorageNotice {
+                        store.updateStorageStatus(notice)
+                    }
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -63,7 +96,7 @@ struct GlassCrewApp: App {
                     store.createNewRoom(title: "新任务", seedWelcome: false)
                 }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(store.isLoadingData)
+                .disabled(store.isLoadingData || !store.canModifyData)
             }
 
             CommandMenu("协作") {
@@ -71,11 +104,13 @@ struct GlassCrewApp: App {
                     NotificationCenter.default.post(name: .glassCrewOpenWatchdogSheet, object: nil)
                 }
                 .keyboardShortcut("w", modifiers: [.command, .shift])
+                .disabled(!store.canModifyData)
 
                 Button("添加 AI 成员…") {
                     NotificationCenter.default.post(name: .glassCrewOpenAddAgentSheet, object: nil)
                 }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
+                .disabled(!store.canModifyData)
 
                 Divider()
 
@@ -109,6 +144,7 @@ struct GlassCrewApp: App {
                     store.compressCurrentRoomContext()
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
+                .disabled(!store.canModifyData)
 
                 Button("设置…") {
                     NotificationCenter.default.post(name: .glassCrewOpenSettingsSheet, object: nil)
@@ -117,8 +153,8 @@ struct GlassCrewApp: App {
 
                 if store.canUndoCurrentRoom {
                     Divider()
-                    Button("撤回上一轮文件改动") {
-                        store.undoLastRoundInCurrentRoom()
+                    Button("预览上一轮文件回退…") {
+                        NotificationCenter.default.post(name: .glassCrewOpenCheckpointPreview, object: nil)
                     }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
                 }
