@@ -4,7 +4,9 @@ import Foundation
 final class PendingChatEvents: @unchecked Sendable {
     struct Batch {
         var text = ""
+        var thinking = ""
         var activities: [String] = []
+        var liveUsage: TokenUsageSnapshot? = nil
     }
 
     private let lock = NSLock()
@@ -14,8 +16,16 @@ final class PendingChatEvents: @unchecked Sendable {
         lock.withLock { batch.text += text }
     }
 
+    func append(thinking: String) {
+        lock.withLock { batch.thinking += thinking }
+    }
+
     func append(activity: String) {
         lock.withLock { batch.activities.append(activity) }
+    }
+
+    func update(usage: TokenUsageSnapshot) {
+        lock.withLock { batch.liveUsage = usage }
     }
 
     func drain() -> Batch {
@@ -30,20 +40,67 @@ final class PendingChatEvents: @unchecked Sendable {
 @MainActor
 final class LiveChatMessage: ObservableObject {
     let roomId: UUID
+    let startedAt: Date
     @Published private(set) var message: ChatMessage
+    @Published private(set) var lastEventAt: Date
+    @Published private(set) var firstStreamAt: Date?
+    @Published private(set) var streamedChars: Int = 0
+    @Published private(set) var liveThinkingTokens: Int = 0
+    @Published private(set) var liveOutputTokens: Int = 0
 
-    init(_ message: ChatMessage, roomId: UUID) {
+    init(_ message: ChatMessage, roomId: UUID, startedAt: Date = Date()) {
         self.message = message
         self.roomId = roomId
+        self.startedAt = startedAt
+        self.lastEventAt = startedAt
     }
 
     func append(_ batch: PendingChatEvents.Batch) {
-        guard !batch.text.isEmpty || !batch.activities.isEmpty else { return }
+        let hasDelta = !batch.text.isEmpty || !batch.thinking.isEmpty || !batch.activities.isEmpty || batch.liveUsage != nil
+        guard hasDelta else { return }
+
+        let now = Date()
+        lastEventAt = now
         var updated = message
-        updated.content += batch.text
+
+        if !batch.thinking.isEmpty {
+            if firstStreamAt == nil { firstStreamAt = now }
+            streamedChars += batch.thinking.count
+            let current = updated.thinkingContent ?? ""
+            let merged = current + batch.thinking
+            updated.thinkingContent = merged.count > 8000 ? String(merged.suffix(8000)) : merged
+        }
+
+        if !batch.text.isEmpty {
+            if firstStreamAt == nil { firstStreamAt = now }
+            streamedChars += batch.text.count
+            updated.content += batch.text
+        }
+
         for label in batch.activities where updated.activities.last?.label != label {
             updated.activities.append(ToolActivity(label: label))
         }
+
+        if let usage = batch.liveUsage {
+            if usage.thinkingTokens > liveThinkingTokens {
+                liveThinkingTokens = usage.thinkingTokens
+            }
+            if usage.outputTokens > liveOutputTokens {
+                liveOutputTokens = usage.outputTokens
+            }
+        }
+
         message = updated
+    }
+
+    /// Estimated real-time token/sec throughput once thinking or answer streaming has started.
+    func estimatedTokensPerSecond(at now: Date) -> Double? {
+        guard let first = firstStreamAt else { return nil }
+        let span = max(0.6, now.timeIntervalSince(first))
+        let reportedTokens = liveOutputTokens + liveThinkingTokens
+        let approxFromChars = Int(Double(streamedChars) * 0.72)
+        let effective = max(reportedTokens, approxFromChars)
+        guard effective >= 4 else { return nil }
+        return Double(effective) / span
     }
 }

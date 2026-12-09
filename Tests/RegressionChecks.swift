@@ -262,17 +262,44 @@ final class StabilityTests {
             checkEqual(result.usage?.outputTokens, 3)
         }
 
-        // Verify Subprocess overrides inherited PWD & strips OLDPWD to match workingDirectory
+        // Verify Subprocess sets canonical PWD & strips OLDPWD/INIT_CWD/GIT_* hijacking env vars
         var pwdOutput = Data()
+        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath()
         let pwdRun = try Subprocess.run(
             executable: URL(fileURLWithPath: "/bin/sh"),
-            arguments: ["-c", "printf '%s|%s' \"$PWD\" \"${OLDPWD:-unset}\""],
+            arguments: ["-c", "printf '%s|%s|%s|%s' \"$PWD\" \"${OLDPWD:-unset}\" \"${INIT_CWD:-unset}\" \"${GIT_DIR:-unset}\""],
             directory: root,
-            environment: ["PATH": "/bin:/usr/bin", "PWD": "/tmp/stale-dir", "OLDPWD": "/tmp/old-dir"],
+            environment: [
+                "PATH": "/bin:/usr/bin",
+                "PWD": "/tmp/stale-dir",
+                "OLDPWD": "/tmp/old-dir",
+                "INIT_CWD": "/tmp/init-dir",
+                "GIT_DIR": "/tmp/stale.git"
+            ],
             stdout: { pwdOutput.append($0) }
         )
         checkEqual(pwdRun.status, 0)
-        checkEqual(String(decoding: pwdOutput, as: UTF8.self), "\(root.path)|unset")
+        checkEqual(String(decoding: pwdOutput, as: UTF8.self), "\(canonicalRoot.path)|unset|unset|unset")
+
+        // Verify OpenCode reasoning stream populates thinkingText
+        let thinkExec = root.appendingPathComponent("opencode-thinking")
+        let thinkEvents = """
+            {"type":"step_start","sessionID":"think-session"}
+            {"type":"reasoning","part":{"id":"r1","type":"reasoning","text":"checking files first"}}
+            {"type":"text","part":{"type":"text","text":"all clear"}}
+            {"type":"step_finish","part":{"reason":"stop","tokens":{"input":10,"output":2,"reasoning":6,"cache":{"read":0}}}}
+            """
+        try Data("#!/bin/sh\nprintf '%s\\n' '\(thinkEvents)'\n".utf8).write(to: thinkExec)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: thinkExec.path)
+        var thinkAgent = AgentConfig.defaultRoster()[0]
+        thinkAgent.driver = .opencodeCLI
+        thinkAgent.binaryPath = thinkExec.path
+        let thinkRes = await CLIRunner.shared.run(agent: thinkAgent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+                                                  permissionMode: .turbo, handle: ActiveRunHandle(agentId: thinkAgent.id, roomId: UUID()),
+                                                  onStreamDelta: { _ in }, onActivity: { _ in })
+        checkEqual(thinkRes.finalText, "all clear")
+        checkEqual(thinkRes.thinkingText, "checking files first")
+        checkEqual(thinkRes.usage?.thinkingTokens, 6)
 
         // Verify OpenCode permission-denied tool error with exit code 0 & empty text is NOT swallowed as success
         let deniedExec = root.appendingPathComponent("opencode-denied")

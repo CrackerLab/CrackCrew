@@ -52,9 +52,10 @@ final class EnvironmentResolver: @unchecked Sendable {
 
     private func buildEnvironment() -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        // Never inherit launcher shell's PWD/OLDPWD (e.g. when launched from a dev directory)
-        env.removeValue(forKey: "PWD")
-        env.removeValue(forKey: "OLDPWD")
+        // Never inherit launcher shell's working-dir or git-repo env vars across any child CLI
+        for hijacked in ["PWD", "OLDPWD", "INIT_CWD", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
+            env.removeValue(forKey: hijacked)
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         env["HOME"] = home
 

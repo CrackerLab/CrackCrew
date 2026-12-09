@@ -134,7 +134,9 @@ final class CLIRunner: Sendable {
         permissionMode: ExecutionPermissionMode = .auto,
         handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
-        onActivity: @escaping @Sendable (String) -> Void
+        onActivity: @escaping @Sendable (String) -> Void,
+        onThinkingDelta: @escaping @Sendable (String) -> Void = { _ in },
+        onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void = { _ in }
     ) async -> RunnerResult {
         guard !handle.isCancelled, !Task.isCancelled else {
             return RunnerResult(finalText: "", sessionId: sessionId, activities: [], errorKind: .cancelled,
@@ -144,7 +146,8 @@ final class CLIRunner: Sendable {
         case .openAIAPI:
             let task = Task {
                 await runOpenAIAPI(agent: agent, prompt: prompt, handle: handle,
-                                   onStreamDelta: onStreamDelta, onActivity: onActivity)
+                                   onStreamDelta: onStreamDelta, onActivity: onActivity,
+                                   onThinkingDelta: onThinkingDelta, onUsageUpdate: onUsageUpdate)
             }
             handle.attachNetwork { task.cancel() }
             defer { handle.detachNetwork() }
@@ -163,7 +166,9 @@ final class CLIRunner: Sendable {
                 permissionMode: permissionMode,
                 handle: handle,
                 onStreamDelta: onStreamDelta,
-                onActivity: onActivity
+                onActivity: onActivity,
+                onThinkingDelta: onThinkingDelta,
+                onUsageUpdate: onUsageUpdate
             )
         }
     }
@@ -179,9 +184,12 @@ final class CLIRunner: Sendable {
         permissionMode: ExecutionPermissionMode,
         handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
-        onActivity: @escaping @Sendable (String) -> Void
+        onActivity: @escaping @Sendable (String) -> Void,
+        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         let start = Date()
+        let canonicalWorkingDir = workingDirectory.standardizedFileURL.resolvingSymlinksInPath()
         let effectiveMode: ExecutionPermissionMode = readOnly ? .safe : permissionMode
 
         let executablePath: String
@@ -250,7 +258,7 @@ final class CLIRunner: Sendable {
                 arguments += [sid, "-"]
                 stdinPrompt = prompt
             } else {
-                arguments = ["--search", "exec", "--json", "-C", workingDirectory.path]
+                arguments = ["--search", "exec", "--json", "-C", canonicalWorkingDir.path]
                 if effectiveMode == .turbo {
                     arguments.append("--dangerously-bypass-approvals-and-sandbox")
                 } else {
@@ -272,8 +280,8 @@ final class CLIRunner: Sendable {
                 return missingBinaryResult("未找到本机 opencode CLI，请先安装或检查路径。", start: start)
             }
             executablePath = bin
-            // Verified against opencode 1.19.6: explicitly bind instance root via --dir
-            arguments = ["run", "--format", "json", "--dir", workingDirectory.path]
+            // Verified against opencode 1.19.6: explicitly bind instance root via --dir & stream reasoning via --thinking
+            arguments = ["run", "--format", "json", "--thinking", "--dir", canonicalWorkingDir.path]
             if !trimmedModel.isEmpty {
                 arguments += ["--model", trimmedModel]
             }
@@ -293,7 +301,8 @@ final class CLIRunner: Sendable {
             }
             let escaped = prompt.replacingOccurrences(of: "'", with: "'\\''")
             let cmd = template.replacingOccurrences(of: "{{prompt}}", with: "'\(escaped)'")
-            arguments = ["-lc", cmd]
+            // Use non-login -c so user ~/.zprofile `cd` statements never hijack canonicalWorkingDir
+            arguments = ["-c", cmd]
 
         case .openAIAPI:
             return missingBinaryResult("内部驱动路由错误。", start: start)
@@ -309,7 +318,7 @@ final class CLIRunner: Sendable {
                     var launchURL = URL(fileURLWithPath: executablePath)
                     var launchArguments = arguments
                     if effectiveMode != .turbo && (agent.driver == .opencodeCLI || agent.driver == .customCLI) {
-                        guard let profile = WorkspaceSandbox.profile(mode: effectiveMode, directory: workingDirectory,
+                        guard let profile = WorkspaceSandbox.profile(mode: effectiveMode, directory: canonicalWorkingDir,
                                                                      driver: agent.driver, environment: environment) else {
                             continuation.resume(returning: self.missingBinaryResult("这个成员无法启用当前权限档位。请检查系统沙盒是否可用。", start: start))
                             return
@@ -324,6 +333,9 @@ final class CLIRunner: Sendable {
                     var stdoutLineBuffer = Data()
                     func consume(_ line: String) {
                         let parsed = parser.consume(line: line)
+                        if let thinking = parsed.thinkingDelta, !thinking.isEmpty {
+                            onThinkingDelta(thinking)
+                        }
                         if let delta = parsed.textDelta, !delta.isEmpty {
                             handle.appendOutput(delta)
                             onStreamDelta(delta)
@@ -332,6 +344,9 @@ final class CLIRunner: Sendable {
                             handle.recordActivity(activity)
                             capturedActivities.append(ToolActivity(label: activity))
                             onActivity(activity)
+                        }
+                        if parsed.usageUpdated, let snap = parser.capturedUsage {
+                            onUsageUpdate(snap)
                         }
                     }
 
@@ -344,7 +359,7 @@ final class CLIRunner: Sendable {
                             return
                         }
                         execution = try Subprocess.run(
-                            executable: launchURL, arguments: launchArguments, directory: workingDirectory,
+                            executable: launchURL, arguments: launchArguments, directory: canonicalWorkingDir,
                             environment: environment, input: stdinPrompt.map { Data($0.utf8) },
                             onLaunch: { handle.attach(process: $0) },
                             stdout: { data in
@@ -397,6 +412,7 @@ final class CLIRunner: Sendable {
                     }()
 
                     let capturedUsage = parser.capturedUsage
+                    let capturedThinking = parser.accumulatedThinkingText()
 
                     if handle.isCancelled {
                         continuation.resume(returning: RunnerResult(
@@ -408,7 +424,8 @@ final class CLIRunner: Sendable {
                             durationSeconds: elapsed,
                             resolvedModel: resolvedModelId,
                             resolvedReasoningEffort: resolvedEffort,
-                            usage: capturedUsage
+                            usage: capturedUsage,
+                            thinkingText: capturedThinking
                         ))
                         return
                     }
@@ -432,7 +449,8 @@ final class CLIRunner: Sendable {
                             durationSeconds: elapsed,
                             resolvedModel: resolvedModelId,
                             resolvedReasoningEffort: resolvedEffort,
-                            usage: capturedUsage
+                            usage: capturedUsage,
+                            thinkingText: capturedThinking
                         ))
                         return
                     }
@@ -446,7 +464,8 @@ final class CLIRunner: Sendable {
                         durationSeconds: elapsed,
                         resolvedModel: resolvedModelId,
                         resolvedReasoningEffort: resolvedEffort,
-                        usage: capturedUsage
+                        usage: capturedUsage,
+                        thinkingText: capturedThinking
                     ))
                 }
             }
@@ -462,7 +481,9 @@ final class CLIRunner: Sendable {
         prompt: String,
         handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
-        onActivity: @escaping @Sendable (String) -> Void
+        onActivity: @escaping @Sendable (String) -> Void,
+        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         let start = Date()
         var base = agent.apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -501,6 +522,7 @@ final class CLIRunner: Sendable {
         onActivity("正在连接 API...")
 
         var accumulated = ""
+        var accumulatedThinking = ""
         var reportedModel: String? = nil
         var apiUsage: TokenUsageSnapshot? = nil
         var finished = false
@@ -579,14 +601,23 @@ final class CLIRunner: Sendable {
                         cacheWriteTokens: 0,
                         totalTokens: tot
                     )
-                    if snap.hasData { apiUsage = snap }
+                    if snap.hasData {
+                        apiUsage = snap
+                        onUsageUpdate(snap)
+                    }
                 }
                 guard let choices = json["choices"] as? [[String: Any]],
-                      let delta = choices.first?["delta"] as? [String: Any],
-                      let content = delta["content"] as? String else { continue }
-                accumulated += content
-                handle.appendOutput(content)
-                onStreamDelta(content)
+                      let delta = choices.first?["delta"] as? [String: Any] else { continue }
+                if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
+                   !reasoning.isEmpty {
+                    accumulatedThinking += reasoning
+                    onThinkingDelta(reasoning)
+                }
+                if let content = delta["content"] as? String, !content.isEmpty {
+                    accumulated += content
+                    handle.appendOutput(content)
+                    onStreamDelta(content)
+                }
             }
 
             return RunnerResult(
@@ -597,7 +628,8 @@ final class CLIRunner: Sendable {
                 errorMessage: finished ? nil : "API 输出在结束前断开，已保留收到的内容。",
                 durationSeconds: Date().timeIntervalSince(start),
                 resolvedModel: reportedModel ?? requestedModel,
-                usage: apiUsage
+                usage: apiUsage,
+                thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         } catch {
             let kind: RunnerErrorKind = (handle.isCancelled || Task.isCancelled) ? .cancelled : .network
@@ -677,13 +709,16 @@ private final class StreamEventParser {
     let driver: DriverType
     private let lock = NSLock()
     private var accumulatedText = ""
+    private var accumulatedThinking = ""
     private var lastFullMessage = ""
     private var seenActivityKeys: Set<String> = []
+    private var seenReasoningPartLengths: [String: Int] = [:]
     private var _capturedSessionId: String?
     private var _capturedError: String?
     private var _capturedToolError: String?
     private var _capturedModel: String?
     private var _capturedUsage: TokenUsageSnapshot?
+    private var _agyAccumulatedUsage = TokenUsageSnapshot()
     private var _openCodeAccumulatedUsage = TokenUsageSnapshot()
     private var _openCodeCurrentStepText = ""
     private var _openCodeFinalStopText = ""
@@ -718,14 +753,23 @@ private final class StreamEventParser {
         if let u = _capturedUsage, u.hasData {
             return u
         }
+        if driver == .agyCLI && _agyAccumulatedUsage.hasData {
+            return _agyAccumulatedUsage
+        }
         return _openCodeAccumulatedUsage.hasData ? _openCodeAccumulatedUsage : nil
+    }
+
+    func accumulatedThinkingText() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     init(driver: DriverType) {
         self.driver = driver
     }
 
-    func consume(line: String) -> (textDelta: String?, activity: String?) {
+    func consume(line: String) -> (textDelta: String?, thinkingDelta: String?, activity: String?, usageUpdated: Bool) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -735,26 +779,29 @@ private final class StreamEventParser {
             if driver == .customCLI {
                 let chunk = accumulatedText.isEmpty ? line : "\n\(line)"
                 accumulatedText += chunk
-                return (chunk, nil)
+                return (chunk, nil, nil, false)
             }
-            return (nil, nil)
+            return (nil, nil, nil, false)
         }
 
         // Capture session / conversation / thread ID, actual runtime model & exact token/cache telemetry
         captureSessionId(from: json)
         captureRuntimeModel(from: json)
-        captureTokenUsage(from: json)
+        let usageUpdated = captureTokenUsage(from: json)
 
+        let res: (textDelta: String?, thinkingDelta: String?, activity: String?)
         switch driver {
         case .agyCLI:
-            return consumeAgyEvent(json)
+            res = consumeAgyEvent(json)
         case .codexCLI:
-            return consumeCodexEvent(json)
+            res = consumeCodexEvent(json)
         case .opencodeCLI:
-            return consumeOpenCodeEvent(json)
+            res = consumeOpenCodeEvent(json)
         case .customCLI, .openAIAPI:
-            return consumeGenericEvent(json)
+            let g = consumeGenericEvent(json)
+            res = (g.textDelta, nil, g.activity)
         }
+        return (res.textDelta, res.thinkingDelta, res.activity, usageUpdated)
     }
 
     func finalAccumulatedText() -> String {
@@ -775,7 +822,7 @@ private final class StreamEventParser {
 
     // MARK: - 1. Antigravity CLI (`agy 1.5.26` --output-format stream-json)
 
-    private func consumeAgyEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+    private func consumeAgyEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
         let agyEvent = (json["event"] as? String ?? "").lowercased()
 
         if agyEvent == "step_update", let step = json["step_update"] as? [String: Any] {
@@ -785,37 +832,57 @@ private final class StreamEventParser {
             let stepType = (step["step_type"] as? String ?? "").lowercased()
             let state = (step["state"] as? String ?? "").uppercased()
 
-            if stepType == "agent_response" {
-                if let delta = step["text_delta"] as? String, !delta.isEmpty {
-                    accumulatedText += delta
-                    return (delta, nil)
+            if stepType == "thinking" || stepType == "thought" || stepType == "reasoning" {
+                if let delta = (step["thinking_delta"] as? String) ?? (step["thought_delta"] as? String) ?? (step["text_delta"] as? String),
+                   !delta.isEmpty {
+                    accumulatedThinking += delta
+                    return (nil, delta, nil)
                 }
-                return (nil, nil)
+                return (nil, nil, nil)
             }
 
-            if stepType == "tool" && state == "ACTIVE" {
-                let stepIdx = (step["step_index"] as? Int).map(String.init) ?? ""
+            if stepType == "agent_response" {
+                if let tDelta = (step["thinking_delta"] as? String) ?? (step["thought_delta"] as? String), !tDelta.isEmpty {
+                    accumulatedThinking += tDelta
+                    return (nil, tDelta, nil)
+                }
+                if let delta = step["text_delta"] as? String, !delta.isEmpty {
+                    accumulatedText += delta
+                    return (delta, nil, nil)
+                }
+                return (nil, nil, nil)
+            }
+
+            if stepType == "tool" {
                 let toolInfo = step["tool_info"] as? [String: Any]
                 let toolName = (step["tool_name"] as? String)
                     ?? (toolInfo?["name"] as? String)
                     ?? "工具"
-                let dedupeKey = "agy-tool-\(stepIdx)-\(toolName)"
-                guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
-                seenActivityKeys.insert(dedupeKey)
-
-                if let params = toolInfo?["parameters"] as? [String: Any] {
-                    if let cmd = (params["CommandLine"] as? String) ?? (params["command"] as? String), !cmd.isEmpty {
-                        return (nil, "执行：\(compactCommand(cmd))")
-                    }
-                    if let path = (params["Path"] as? String) ?? (params["TargetFile"] as? String) ?? (params["AbsolutePath"] as? String), !path.isEmpty {
-                        let base = (path as NSString).lastPathComponent
-                        return (nil, "\(friendlyToolVerb(toolName)) \(base)")
-                    }
+                if state == "ERROR" || state == "FAILED" || state == "DENIED" {
+                    let errMsg = (step["error"] as? String) ?? (toolInfo?["error"] as? String) ?? "工具调用失败（\(state)）"
+                    _capturedToolError = "工具 \(toolName) 执行失败：\(errMsg)"
+                    return (nil, nil, nil)
                 }
-                return (nil, "调用 \(toolName)")
+                if state == "ACTIVE" {
+                    let stepIdx = (step["step_index"] as? Int).map(String.init) ?? ""
+                    let dedupeKey = "agy-tool-\(stepIdx)-\(toolName)"
+                    guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
+                    seenActivityKeys.insert(dedupeKey)
+
+                    if let params = toolInfo?["parameters"] as? [String: Any] {
+                        if let cmd = (params["CommandLine"] as? String) ?? (params["command"] as? String), !cmd.isEmpty {
+                            return (nil, nil, "执行：\(compactCommand(cmd))")
+                        }
+                        if let path = (params["Path"] as? String) ?? (params["TargetFile"] as? String) ?? (params["AbsolutePath"] as? String), !path.isEmpty {
+                            let base = (path as NSString).lastPathComponent
+                            return (nil, nil, "\(friendlyToolVerb(toolName)) \(base)")
+                        }
+                    }
+                    return (nil, nil, "调用 \(toolName)")
+                }
             }
 
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         if agyEvent == "result", let res = json["result"] as? [String: Any] {
@@ -826,7 +893,7 @@ private final class StreamEventParser {
             let response = (res["response"] as? String) ?? ""
             if accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 accumulatedText = response
-                return (response, nil)
+                return (response, nil, nil)
             }
 
             if let denied = res["denied_actions"] as? [[String: Any]], !denied.isEmpty,
@@ -840,22 +907,23 @@ private final class StreamEventParser {
                let errMsg = (res["error"] as? String) ?? (res["message"] as? String), !errMsg.isEmpty {
                 _capturedError = errMsg
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         if agyEvent == "error" {
             if let errMsg = (json["error"] as? String) ?? (json["message"] as? String), !errMsg.isEmpty {
                 _capturedError = errMsg
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
-        return consumeGenericEvent(json)
+        let g = consumeGenericEvent(json)
+        return (g.textDelta, nil, g.activity)
     }
 
     // MARK: - 2. Codex CLI (`codex-cli 0.174.0` exec --json)
 
-    private func consumeCodexEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+    private func consumeCodexEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
         let eventType = (json["type"] as? String ?? "").lowercased()
 
         if eventType == "error" || eventType == "turn.failed" {
@@ -866,11 +934,11 @@ private final class StreamEventParser {
             if let msg, !msg.isEmpty {
                 _capturedError = msg
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         guard let item = json["item"] as? [String: Any] else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         let itemType = (item["type"] as? String ?? "").lowercased()
@@ -878,54 +946,60 @@ private final class StreamEventParser {
 
         if itemType == "agent_message" || itemType == "message" {
             if let text = item["text"] as? String, !text.isEmpty {
-                return (computeDelta(newText: text), nil)
+                return (computeDelta(newText: text), nil, nil)
             }
             if let contentArr = item["content"] as? [[String: Any]] {
                 let joined = contentArr.compactMap { $0["text"] as? String }.joined()
                 if !joined.isEmpty {
-                    return (computeDelta(newText: joined), nil)
+                    return (computeDelta(newText: joined), nil, nil)
                 }
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         // Deduplicate started/completed activity items by item.id
         let dedupeKey = itemId.isEmpty ? "codex-\(itemType)-\(eventType)" : "codex-\(itemId)"
         if itemType == "command_execution" {
-            guard eventType == "item.started" || !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
-            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            let status = (item["status"] as? String ?? "").lowercased()
+            let exitCode = item["exit_code"] as? Int
+            if status == "failed" || (exitCode != nil && exitCode != 0) {
+                let cmd = (item["command"] as? String) ?? "终端命令"
+                let errOut = (item["aggregated_output"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                _capturedToolError = "命令执行失败（\(compactCommand(cmd))）：\(errOut.isEmpty ? "退出码 \(exitCode ?? -1)" : String(errOut.prefix(180)))"
+            }
+            guard eventType == "item.started" || !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
+            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
             seenActivityKeys.insert(dedupeKey)
             let cmd = (item["command"] as? String) ?? "终端命令"
-            return (nil, "执行：\(compactCommand(cmd))")
+            return (nil, nil, "执行：\(compactCommand(cmd))")
         }
 
         if itemType == "file_change" {
-            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
             seenActivityKeys.insert(dedupeKey)
-            return (nil, "更新了工作区文件")
+            return (nil, nil, "更新了工作区文件")
         }
 
         if itemType == "reasoning" {
-            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil) }
+            let key = itemId.isEmpty ? "codex-reasoning-\(seenReasoningPartLengths.count)" : "codex-reasoning-\(itemId)"
             if let text = item["text"] as? String, !text.isEmpty {
-                seenActivityKeys.insert(dedupeKey)
-                let short = String(text.prefix(56)).replacingOccurrences(of: "\n", with: " ")
-                return (nil, "思考：\(short)")
+                let delta = appendReasoningChunk(partKey: key, fullText: text)
+                return (nil, delta, nil)
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
-        return (nil, nil)
+        return (nil, nil, nil)
     }
 
-    // MARK: - 3. OpenCode CLI (`opencode 1.19.6` run --format json)
+    // MARK: - 3. OpenCode CLI (`opencode 1.19.6` run --format json --thinking)
 
-    private func consumeOpenCodeEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+    private func consumeOpenCodeEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
         let eventType = (json["type"] as? String ?? "").lowercased()
 
         if eventType == "step_start" {
             _openCodeCurrentStepText = ""
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         if eventType == "step_finish" {
@@ -938,7 +1012,7 @@ private final class StreamEventParser {
             // If reason == "tool-calls", any short English narration emitted before calling tools
             // stays out of `_openCodeFinalStopText` so the final bubble contains ONLY the clean final answer!
             _openCodeCurrentStepText = ""
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         if eventType == "error" {
@@ -946,11 +1020,17 @@ private final class StreamEventParser {
                !err.isEmpty {
                 _capturedError = err
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
 
         if let part = json["part"] as? [String: Any] {
             let partType = (part["type"] as? String ?? eventType).lowercased()
+            if partType == "reasoning" || eventType == "reasoning",
+               let text = part["text"] as? String, !text.isEmpty {
+                let partId = (part["id"] as? String) ?? "oc-reasoning-\(seenReasoningPartLengths.count)"
+                let delta = appendReasoningChunk(partKey: partId, fullText: text)
+                return (nil, delta, nil)
+            }
             if partType == "text", let text = part["text"] as? String, !text.isEmpty {
                 _openCodeCurrentStepText = text
                 // Only stream non-English-narration text live, or stream normally and let finalAccumulatedText replace with clean stop text
@@ -958,9 +1038,9 @@ private final class StreamEventParser {
                 let looksLikeEnglishToolNarration = trimmed.count < 260
                     && (trimmed.hasPrefix("I'll ") || trimmed.hasPrefix("Let me ") || trimmed.hasPrefix("Now I'll ") || trimmed.hasPrefix("I have the full picture") || trimmed.hasPrefix("Skills reviewed"))
                 if looksLikeEnglishToolNarration {
-                    return (nil, "正在检索工作区与技能…")
+                    return (nil, nil, "正在检索工作区与技能…")
                 }
-                return (computeDelta(newText: text), nil)
+                return (computeDelta(newText: text), nil, nil)
             }
             if partType == "tool" || eventType == "tool_use" {
                 let toolName = (part["tool"] as? String) ?? (part["name"] as? String) ?? "工具"
@@ -982,15 +1062,26 @@ private final class StreamEventParser {
                 } else {
                     label = "调用 \(toolName)"
                 }
-                return (nil, label)
+                return (nil, nil, label)
             }
         }
 
         if let text = json["text"] as? String, !text.isEmpty {
-            return (computeDelta(newText: text), nil)
+            return (computeDelta(newText: text), nil, nil)
         }
 
-        return (nil, nil)
+        return (nil, nil, nil)
+    }
+
+    private func appendReasoningChunk(partKey: String, fullText: String) -> String? {
+        let prevLen = seenReasoningPartLengths[partKey] ?? 0
+        guard fullText.count > prevLen else { return nil }
+        let suffix = String(fullText.dropFirst(prevLen))
+        seenReasoningPartLengths[partKey] = fullText.count
+        let prefix = (prevLen == 0 && !accumulatedThinking.isEmpty && !accumulatedThinking.hasSuffix("\n")) ? "\n" : ""
+        let chunk = prefix + suffix
+        accumulatedThinking += chunk
+        return chunk
     }
 
     // MARK: - Generic Fallback
@@ -1076,7 +1167,8 @@ private final class StreamEventParser {
     }
 
     /// Extracts exact token & prompt-cache telemetry normalized across agy, codex, and opencode JSON streams.
-    private func captureTokenUsage(from json: [String: Any]) {
+    @discardableResult
+    private func captureTokenUsage(from json: [String: Any]) -> Bool {
         func intVal(_ obj: [String: Any]?, _ key: String) -> Int {
             if let v = obj?[key] as? Int { return v }
             if let v = obj?[key] as? Double { return Int(v) }
@@ -1085,16 +1177,13 @@ private final class StreamEventParser {
 
         switch driver {
         case .agyCLI:
-            let usageObj = (json["result"] as? [String: Any])?["usage"] as? [String: Any]
-                ?? (json["step_update"] as? [String: Any])?["usage"] as? [String: Any]
-                ?? json["usage"] as? [String: Any]
-            if let u = usageObj {
-                let inp = intVal(u, "input_tokens")
-                let out = intVal(u, "output_tokens")
-                let think = intVal(u, "thinking_tokens")
-                let cacheRead = intVal(u, "cache_read_tokens")
-                let cacheWrite = intVal(u, "cache_write_tokens")
-                let tot = intVal(u, "total_tokens")
+            if let resultUsage = (json["result"] as? [String: Any])?["usage"] as? [String: Any] {
+                let inp = intVal(resultUsage, "input_tokens")
+                let out = intVal(resultUsage, "output_tokens")
+                let think = intVal(resultUsage, "thinking_tokens")
+                let cacheRead = intVal(resultUsage, "cache_read_tokens")
+                let cacheWrite = intVal(resultUsage, "cache_write_tokens")
+                let tot = intVal(resultUsage, "total_tokens")
                 let snap = TokenUsageSnapshot(
                     inputTokens: max(inp, cacheRead),
                     outputTokens: out,
@@ -1103,8 +1192,28 @@ private final class StreamEventParser {
                     cacheWriteTokens: cacheWrite,
                     totalTokens: tot > 0 ? tot : (inp + out)
                 )
-                if snap.hasData { _capturedUsage = snap }
+                if snap.hasData {
+                    _capturedUsage = snap
+                    return true
+                }
+            } else if let stepUsage = (json["step_update"] as? [String: Any])?["usage"] as? [String: Any] ?? json["usage"] as? [String: Any] {
+                let inp = intVal(stepUsage, "input_tokens")
+                let out = intVal(stepUsage, "output_tokens")
+                let think = intVal(stepUsage, "thinking_tokens")
+                let cacheRead = intVal(stepUsage, "cache_read_tokens")
+                let cacheWrite = intVal(stepUsage, "cache_write_tokens")
+                let tot = intVal(stepUsage, "total_tokens")
+                if inp > 0 || out > 0 || think > 0 {
+                    _agyAccumulatedUsage.inputTokens += max(inp, cacheRead)
+                    _agyAccumulatedUsage.outputTokens += out
+                    _agyAccumulatedUsage.thinkingTokens += think
+                    _agyAccumulatedUsage.cacheReadTokens += cacheRead
+                    _agyAccumulatedUsage.cacheWriteTokens += cacheWrite
+                    _agyAccumulatedUsage.totalTokens += (tot > 0 ? tot : (inp + out))
+                    return true
+                }
             }
+            return false
 
         case .codexCLI:
             let usageObj = json["usage"] as? [String: Any]
@@ -1124,8 +1233,12 @@ private final class StreamEventParser {
                     cacheWriteTokens: 0,
                     totalTokens: tot > 0 ? tot : (inp + out)
                 )
-                if snap.hasData { _capturedUsage = snap }
+                if snap.hasData {
+                    _capturedUsage = snap
+                    return true
+                }
             }
+            return false
 
         case .opencodeCLI:
             // OpenCode emits per-step token stats on `step_finish` (`part.tokens` + `part.cost`), where
@@ -1143,7 +1256,7 @@ private final class StreamEventParser {
                 let stepTotal = tot > 0 ? tot : (normalizedInput + out + reasoning)
                 let stepCost = (part?["cost"] as? Double) ?? (json["cost"] as? Double)
 
-                if stepTotal > 0 || normalizedInput > 0 || out > 0 {
+                if stepTotal > 0 || normalizedInput > 0 || out > 0 || reasoning > 0 {
                     _openCodeAccumulatedUsage.inputTokens += normalizedInput
                     _openCodeAccumulatedUsage.outputTokens += out
                     _openCodeAccumulatedUsage.thinkingTokens += reasoning
@@ -1153,8 +1266,10 @@ private final class StreamEventParser {
                     if let c = stepCost {
                         _openCodeAccumulatedUsage.costUSD = (_openCodeAccumulatedUsage.costUSD ?? 0) + c
                     }
+                    return true
                 }
             }
+            return false
 
         case .customCLI, .openAIAPI:
             if let u = json["usage"] as? [String: Any] {
@@ -1170,8 +1285,12 @@ private final class StreamEventParser {
                     cacheWriteTokens: 0,
                     totalTokens: tot > 0 ? tot : (inp + out)
                 )
-                if snap.hasData { _capturedUsage = snap }
+                if snap.hasData {
+                    _capturedUsage = snap
+                    return true
+                }
             }
+            return false
         }
     }
 

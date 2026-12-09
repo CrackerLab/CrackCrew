@@ -22,11 +22,14 @@ struct Subprocess {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
-        process.currentDirectoryURL = directory
-        if let directory {
+        let canonicalDirectory = directory?.standardizedFileURL.resolvingSymlinksInPath()
+        process.currentDirectoryURL = canonicalDirectory
+        if let canonicalDirectory {
             var resolvedEnv = environment ?? ProcessInfo.processInfo.environment
-            resolvedEnv["PWD"] = directory.path
-            resolvedEnv.removeValue(forKey: "OLDPWD")
+            resolvedEnv["PWD"] = canonicalDirectory.path
+            for hijacked in ["OLDPWD", "INIT_CWD", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
+                resolvedEnv.removeValue(forKey: hijacked)
+            }
             process.environment = resolvedEnv
         } else {
             process.environment = environment

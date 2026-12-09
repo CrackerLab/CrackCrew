@@ -360,6 +360,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var agentId: String?
     var senderName: String
     var content: String
+    var thinkingContent: String? = nil
     var activities: [ToolActivity] = []
     var fileCards: [FileCardItem] = []
     var relayTarget: String?
@@ -370,6 +371,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var resolvedModel: String? = nil
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
+    var thinkingText: String = ""
 }
 
 // MARK: - Watchdog Configuration & State
@@ -508,4 +510,5 @@ struct RunnerResult {
     var resolvedModel: String? = nil
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
+    var thinkingText: String = ""
 }

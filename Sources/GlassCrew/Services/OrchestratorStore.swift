@@ -1413,7 +1413,7 @@ final class OrchestratorStore: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(33))
                 guard !Task.isCancelled, let live else { return }
                 let batch = events.drain()
-                dirty = dirty || !batch.text.isEmpty || !batch.activities.isEmpty
+                dirty = dirty || !batch.text.isEmpty || !batch.thinking.isEmpty || !batch.activities.isEmpty
                 live.append(batch)
                 if dirty && clock.now >= saveAt {
                     self?.persistImmediatelyAsync()
@@ -1426,7 +1426,9 @@ final class OrchestratorStore: ObservableObject {
             agent: agent, prompt: compiledPrompt, workingDirectory: roomDir, sessionId: existingSessionId,
             readOnly: reviewState != nil, permissionMode: effectivePermission, handle: handle,
             onStreamDelta: { events.append(text: $0) },
-            onActivity: { events.append(activity: $0) }
+            onActivity: { events.append(activity: $0) },
+            onThinkingDelta: { events.append(thinking: $0) },
+            onUsageUpdate: { events.update(usage: $0) }
         )
         recordUsageEntry(roomId: roomId, roomTitle: roomSnapshot.title, agent: agent,
                          resolvedModelId: result.resolvedModel, usage: result.usage,
@@ -1509,6 +1511,14 @@ final class OrchestratorStore: ObservableObject {
         rooms[finalRoomIdx].messages[finalMsgIdx].isStreaming = false
         rooms[finalRoomIdx].messages[finalMsgIdx].durationSeconds = result.durationSeconds
         rooms[finalRoomIdx].messages[finalMsgIdx].fileCards = changedCards
+        let finalThinking = result.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !finalThinking.isEmpty {
+            rooms[finalRoomIdx].messages[finalMsgIdx].thinkingContent = finalThinking.count > 8000
+                ? String(finalThinking.suffix(8000))
+                : finalThinking
+        } else if let liveThink = live.message.thinkingContent?.trimmingCharacters(in: .whitespacesAndNewlines), !liveThink.isEmpty {
+            rooms[finalRoomIdx].messages[finalMsgIdx].thinkingContent = liveThink
+        }
         if let actualModel = result.resolvedModel, !actualModel.isEmpty {
             rooms[finalRoomIdx].messages[finalMsgIdx].resolvedModel = actualModel
         }
@@ -1536,6 +1546,17 @@ final class OrchestratorStore: ObservableObject {
             }
             persistImmediatelyAsync()
             if checkpoint != nil { refreshGalaxyIndexInBackground(roomId: roomId) }
+            return
+        }
+
+        let silentEmptyTurn = cleanText.isEmpty && changedCards.isEmpty && relayDirective == nil && !explicitlyCompleted && parsedTodos == nil
+        if silentEmptyTurn {
+            let note = "本轮未收到有效回复且工作区无文件变动（可能被工具权限拦截、上下文超限或上游静默中断），建议重试或切换同事。"
+            rooms[finalRoomIdx].messages[finalMsgIdx].isError = true
+            rooms[finalRoomIdx].messages[finalMsgIdx].content = note
+            rooms[finalRoomIdx].updatedAt = Date()
+            setRuntime(.error(note), agentId: agent.id, roomId: roomId)
+            persistImmediatelyAsync()
             return
         }
 

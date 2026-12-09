@@ -8,8 +8,14 @@ struct LiveMessageBubble: View {
     let onVisibleOutput: () -> Void
 
     var body: some View {
-        MessageBubbleView(message: live.message, agent: agent, isOrchestrator: isOrchestrator, onOpenFile: onOpenFile)
-            .onReceive(live.$message.dropFirst()) { _ in onVisibleOutput() }
+        MessageBubbleView(
+            message: live.message,
+            agent: agent,
+            isOrchestrator: isOrchestrator,
+            onOpenFile: onOpenFile,
+            liveState: live
+        )
+        .onReceive(live.$message.dropFirst()) { _ in onVisibleOutput() }
     }
 }
 
@@ -18,9 +24,11 @@ struct MessageBubbleView: View {
     let agent: AgentConfig?
     let isOrchestrator: Bool
     let onOpenFile: (FileCardItem) -> Void
+    var liveState: LiveChatMessage? = nil
 
     @Environment(\.colorScheme) private var scheme
     @State private var showActivities = false
+    @State private var userToggledThinking: Bool? = nil
     @State private var isHovered = false
 
     private var accentColor: Color {
@@ -234,6 +242,8 @@ struct MessageBubbleView: View {
                         ProgressView()
                             .controlSize(.mini)
                             .scaleEffect(0.72)
+
+                        liveTelemetryLabel
                     } else if let dur = message.durationSeconds {
                         Text(String(format: "%.1fs", dur))
                             .font(.system(size: 10.5).monospacedDigit())
@@ -266,6 +276,11 @@ struct MessageBubbleView: View {
                     activityMicroPill
                 }
 
+                if let thinking = message.thinkingContent?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !thinking.isEmpty {
+                    thinkingChainPanel(thinking)
+                }
+
                 if !message.content.isEmpty {
                     Text(markdownAttributed(message.content))
                         .font(.system(size: 13.5, weight: .regular))
@@ -276,8 +291,8 @@ struct MessageBubbleView: View {
                         )
                         .textSelection(.enabled)
                         .lineSpacing(4)
-                } else if message.isStreaming {
-                    Text("正在思考…")
+                } else if message.isStreaming && (message.thinkingContent?.isEmpty ?? true) {
+                    Text(visibleActivities.isEmpty ? "正在思考…" : "正在执行工具并整理结果…")
                         .font(.system(size: 13))
                         .foregroundColor(GlassTheme.textTertiary)
                 }
@@ -303,6 +318,105 @@ struct MessageBubbleView: View {
             .adaptiveChatSurface(cornerRadius: 18, isError: message.isError)
 
             Spacer(minLength: 44)
+        }
+    }
+
+    // MARK: - Unified Live Streaming Telemetry (Elapsed Timer + Stage + Token/s Rate)
+
+    private var liveTelemetryLabel: some View {
+        let startedAt = liveState?.startedAt ?? message.timestamp
+        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let now = context.date
+            let elapsed = max(0, Int(now.timeIntervalSince(startedAt)))
+            let lastEvent = liveState?.lastEventAt ?? startedAt
+            let idle = max(0, Int(now.timeIntervalSince(lastEvent)))
+            let hasThinking = !(message.thinkingContent ?? "").isEmpty
+
+            let phase: String = {
+                if !message.content.isEmpty { return "输出中" }
+                if hasThinking { return "思考中" }
+                if !visibleActivities.isEmpty { return "工具处理中" }
+                if idle >= 20 { return "深度思考（等待响应）" }
+                return "思考中"
+            }()
+
+            let ratePart: String = {
+                if let rate = liveState?.estimatedTokensPerSecond(at: now), rate >= 1 {
+                    return " · ~\(Int(round(rate))) tok/s"
+                }
+                return ""
+            }()
+
+            let thinkTokPart: String = {
+                if let tk = liveState?.liveThinkingTokens, tk > 0 {
+                    return " · 思考 \(UsageDashboardView.formatCompactTokens(tk))"
+                }
+                return ""
+            }()
+
+            Text("\(phase) \(elapsed)s\(ratePart)\(thinkTokPart)")
+                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                .foregroundColor(idle >= 20 && message.content.isEmpty && !hasThinking ? GlassTheme.appleOrange : GlassTheme.textSecondary)
+                .lineLimit(1)
+        }
+    }
+
+    // MARK: - Collapsible Thinking Chain Panel (Unified Across OpenCode / Codex / OpenAI API / agy)
+
+    private func thinkingChainPanel(_ thinking: String) -> some View {
+        let isActivelyThinking = message.isStreaming && message.content.isEmpty
+        let isExpanded = userToggledThinking ?? isActivelyThinking
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                    userToggledThinking = !isExpanded
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(GlassTheme.textTertiary)
+                    Image(systemName: "brain")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(isActivelyThinking ? GlassTheme.appleBlue : GlassTheme.textTertiary)
+                    Text(isActivelyThinking ? "正在思考（\(thinking.count) 字）" : "思考过程（\(thinking.count) 字）")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(GlassTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(GlassTheme.subtlePillFill(scheme))
+                        .overlay(Capsule().strokeBorder(GlassTheme.hairlineSubtle(scheme), lineWidth: 0.5))
+                )
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(thinking)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(GlassTheme.textSecondary)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 148)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(GlassTheme.subtlePillFill(scheme).opacity(0.65))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(GlassTheme.hairlineSubtle(scheme), lineWidth: 0.5)
+                        )
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
         }
     }
 
