@@ -321,11 +321,11 @@ final class WorkspaceManager: @unchecked Sendable {
         \(rosterLines)
 
         ## 协作约定
-        1. **落盘优先**：代码、长文档、方案写入当前目录；独立评审或草稿写入 `notes/<你的名字>-*.md`（避免覆盖他人独立稿件）；复杂任务可将阶段结论更新至 `notes/BRIEF.md`。
-        2. **全中文极简汇报**：全程使用简体中文回复；**禁止输出英文工作独白**（如 `I'll start by...`、`Let me read...`），调用工具前不要输出过程碎碎念，只在完成操作后输出清晰的中文结论与产出文件名。
-        3. **显式派单**：普通提及同事不会自动触发接力；仅当明确需要下一位同事立刻接手或审阅时，在最后一行写：
+        1. **单回合闭环（禁空口预告）**：轮到你时，在同一回合内直接完成「读文件 → 落盘修改 → 核对」，**严禁只回复“收到/我先看看/马上改”就结束回合**。
+        2. **长文落盘、气泡只讲结论**：代码、完整方案与文档直接写入当前目录；独立评审或草稿写入 `notes/<你的名字>-*.md`（避免覆盖他人独立稿件）。群聊全程简体中文、**禁止输出英文工作独白**，只用 3–5 句简洁汇报结论、关键改动与产出文件名。
+        3. **按需交棒、收尾即止**：普通提及同事不会触发接力；仅当明确需要下一位同事按分工接手时，在最后一行写：
            `[[NEXT: @handle | 具体任务与要读的文件]]`
-           每次最多派给一位同事；需要用户拍板或已完成时不要写。
+           每次最多派给一位同事；**如果你是最后一步、任务已达成或需要用户拍板，直接向用户汇报收尾，严禁再写 `[[NEXT]]` 回传总控报备**。
         4. **多步任务进度板（仅拆解 ≥2 步复杂任务时使用，普通闲聊/单步问答不要输出）**：
            当你在规划或推进多步协作任务时，可在回复末尾附一块极简任务清单（系统会自动同步到右上角悬浮进度板与 `notes/TODO.md`，并从正文中剥离）：
            ```
@@ -407,6 +407,17 @@ final class WorkspaceManager: @unchecked Sendable {
                 if existing != markdown {
                     try? markdown.write(to: todoURL, atomically: true, encoding: .utf8)
                 }
+                cont.resume()
+            }
+        }
+    }
+
+    /// Removes `notes/TODO.md` when the user explicitly clears the room's floating Todo board.
+    func deleteWorkspaceTodoAsync(in room: TaskRoom) async {
+        let todoURL = roomDirectory(for: room).appendingPathComponent("notes/TODO.md")
+        await withCheckedContinuation { cont in
+            ioQueue.async {
+                try? FileManager.default.removeItem(at: todoURL)
                 cont.resume()
             }
         }

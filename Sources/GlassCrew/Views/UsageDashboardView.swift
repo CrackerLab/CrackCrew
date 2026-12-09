@@ -1136,28 +1136,15 @@ struct UsageDashboardView: View {
 
     private var roomRankingChartCard: some View {
         let topRooms = Array(roomBuckets.prefix(7))
-        let points: [ModelBarPoint] = topRooms.flatMap { bucket -> [ModelBarPoint] in
-            var arr: [ModelBarPoint] = []
-            let name = String(bucket.title.prefix(12))
-            if bucket.metrics.cacheReadTokens > 0 {
-                arr.append(ModelBarPoint(name: name, category: "缓存命中", tokens: bucket.metrics.cacheReadTokens))
-            }
-            if bucket.metrics.uncachedInputTokens > 0 {
-                arr.append(ModelBarPoint(name: name, category: "常规输入", tokens: bucket.metrics.uncachedInputTokens))
-            }
-            if bucket.metrics.outputTokens > 0 {
-                arr.append(ModelBarPoint(name: name, category: "输出与思考", tokens: bucket.metrics.outputTokens))
-            }
-            return arr
-        }
+        let maxTokens = max(1, topRooms.map(\.metrics.totalTokens).max() ?? 1)
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("任务群 Token 消耗排行")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(GlassTheme.textPrimary)
-                    Text("定位最耗 Token 的长对话，可点击下方任务直接跳回群聊执行一键压缩")
+                    Text("定位最耗 Token 的长对话 · 悬停查看明细，点击柱条可直接跳回对应任务群")
                         .font(.system(size: 11))
                         .foregroundColor(GlassTheme.textSecondary)
                 }
@@ -1165,43 +1152,102 @@ struct UsageDashboardView: View {
                 chartLegendStrip
             }
 
-            Chart(points) { pt in
-                BarMark(
-                    x: .value("Tokens", pt.tokens),
-                    y: .value("任务群", pt.name),
-                    height: .fixed(16)
-                )
-                .foregroundStyle(by: .value("类型", pt.category))
-                .cornerRadius(4)
-            }
-            .chartForegroundStyleScale([
-                "缓存命中": GlassTheme.appleGreen,
-                "常规输入": GlassTheme.appleBlue,
-                "输出与思考": Color(red: 0.66, green: 0.40, blue: 0.96)
-            ])
-            .chartLegend(.hidden)
-            .chartXAxis {
-                AxisMarks { val in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(GlassTheme.hairline(scheme))
-                    if let n = val.as(Int.self) {
-                        AxisValueLabel(formatCompactTokens(n))
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(GlassTheme.textTertiary)
+            if !topRooms.isEmpty {
+                VStack(spacing: 14) {
+                    ForEach(topRooms) { bucket in
+                        roomBarRow(bucket: bucket, maxTokens: maxTokens)
                     }
+
+                    // Clean horizontal scale ticks aligned with bar track
+                    HStack(spacing: 12) {
+                        Color.clear.frame(width: 124, height: 1)
+                        HStack {
+                            Text("0")
+                            Spacer()
+                            Text(formatCompactTokens(maxTokens / 2))
+                            Spacer()
+                            Text(formatCompactTokens(maxTokens))
+                        }
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundColor(GlassTheme.textTertiary)
+                        Color.clear.frame(width: 56, height: 1)
+                    }
+                    .padding(.top, 2)
                 }
+                .padding(.vertical, 6)
             }
-            .chartYAxis {
-                AxisMarks { _ in
-                    AxisValueLabel()
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(GlassTheme.textPrimary)
-                }
-            }
-            .frame(height: CGFloat(max(64, topRooms.count * 34)))
         }
         .padding(16)
         .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private func roomBarRow(bucket: RoomBucket, maxTokens: Int) -> some View {
+        let total = max(0, bucket.metrics.totalTokens)
+        let overallRatio = min(1.0, max(0.02, Double(total) / Double(max(1, maxTokens))))
+        let denom = Double(max(1, bucket.metrics.cacheReadTokens + bucket.metrics.uncachedInputTokens + bucket.metrics.outputTokens))
+        let cacheShare = Double(bucket.metrics.cacheReadTokens) / denom
+        let uncachedShare = Double(bucket.metrics.uncachedInputTokens) / denom
+        let tooltipText = "\(bucket.title)（总 \(formatCompactTokens(total)) · \(bucket.metrics.callCount) 轮 · 缓存 \(String(format: "%.0f%%", bucket.metrics.cacheHitRate * 100))）"
+
+        return Button {
+            if bucket.roomExists {
+                onJumpToRoom(bucket.id)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Text(bucket.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(bucket.roomExists ? GlassTheme.textPrimary : GlassTheme.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 124, alignment: .leading)
+                    .help(tooltipText)
+
+                GeometryReader { geo in
+                    let trackW = max(12, geo.size.width)
+                    let filledW = max(8, trackW * CGFloat(overallRatio))
+                    let cacheW = filledW * CGFloat(cacheShare)
+                    let uncachedW = filledW * CGFloat(uncachedShare)
+                    let outW = max(0, filledW - cacheW - uncachedW)
+
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(GlassTheme.subtlePillFill(scheme).opacity(0.65))
+                            .frame(height: 12)
+
+                        HStack(spacing: 0) {
+                            if cacheW > 0.5 {
+                                Rectangle()
+                                    .fill(GlassTheme.appleGreen)
+                                    .frame(width: cacheW, height: 12)
+                            }
+                            if uncachedW > 0.5 {
+                                Rectangle()
+                                    .fill(GlassTheme.appleBlue)
+                                    .frame(width: uncachedW, height: 12)
+                            }
+                            if outW > 0.5 {
+                                Rectangle()
+                                    .fill(Color(red: 0.66, green: 0.40, blue: 0.96))
+                                    .frame(width: outW, height: 12)
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .frame(maxHeight: .infinity, alignment: .center)
+                }
+                .frame(height: 24)
+                .help(tooltipText)
+
+                Text(formatCompactTokens(total))
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(GlassTheme.textSecondary)
+                    .frame(width: 56, alignment: .trailing)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!bucket.roomExists)
     }
 
     private var roomBreakdownListCard: some View {

@@ -32,6 +32,7 @@ struct MainWindowView: View {
     @State private var showGalaxyView = false
     @State private var showUsageView = false
     @State private var isTodoCardExpanded = false
+    @State private var topChromeHeight: CGFloat = 54
     @State private var mentionSelectedIndex = 0
     @State private var mentionDismissedAtText: String?
 
@@ -59,7 +60,8 @@ struct MainWindowView: View {
         if after.contains(" ") || after.contains("\n") { return nil }
         if atIdx > inputText.startIndex {
             let prev = inputText[inputText.index(before: atIdx)]
-            if prev.isLetter || prev.isNumber { return nil }
+            // Only ignore ASCII alphanumeric prefixes (e.g. email@domain.com); allow CJK characters like "让@"
+            if prev.isASCII && (prev.isLetter || prev.isNumber) { return nil }
         }
         return after.lowercased()
     }
@@ -244,6 +246,11 @@ struct MainWindowView: View {
                 // Implicit Dynamic Island Review Pill & Watchdog HUD (0px height when idle)
                 WatchdogBannerView(store: store)
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                topChromeHeight = max(47, newHeight)
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomComposerArea
@@ -259,12 +266,13 @@ struct MainWindowView: View {
                     store: store,
                     isExpanded: $isTodoCardExpanded
                 )
-                .padding(.top, 54)
+                .padding(.top, max(54, topChromeHeight + 6))
                 .padding(.trailing, 18)
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)))
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.currentRoom?.todos?.count ?? 0)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.currentRoom?.todos?.isEmpty == false)
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: topChromeHeight)
     }
 
     // MARK: - Left Collapsible Sidebar (Native macOS Adaptive Sidebar Vibrancy)
@@ -328,6 +336,7 @@ struct MainWindowView: View {
                         SidebarRoomRow(
                             room: room,
                             isSelected: !showGalaxyView && !showUsageView && room.id == store.selectedRoomId,
+                            isRunning: store.isRoomBusy(room.id),
                             hasWatchdog: room.watchdog?.isEnabled == true,
                             timeLabel: shortDate(room.updatedAt),
                             onSelect: {
@@ -2029,29 +2038,40 @@ private struct FloatingTodoOverlayView: View {
                         isExpanded = false
                     }
                 } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(GlassTheme.textTertiary)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Circle())
+                    HStack(spacing: 3) {
+                        Text("收起")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundColor(GlassTheme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
                 }
                 .buttonStyle(.plain)
-                .help("收起为小胶囊")
+                .help("收起为右上角小胶囊（不会清除进度）")
 
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        isExpanded = false
-                        store.dismissRoomTodos(in: roomId)
+                Menu {
+                    Button(role: .destructive) {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            isExpanded = false
+                            store.dismissRoomTodos(in: roomId)
+                        }
+                    } label: {
+                        Label("清空任务进度板", systemImage: "trash")
                     }
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .semibold))
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(GlassTheme.textTertiary)
                         .frame(width: 22, height: 22)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .help("隐藏本次任务进度板")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("更多进度板操作")
             }
 
             // Sleek progress bar
@@ -2181,6 +2201,7 @@ private struct FloatingTodoRow: View {
 private struct SidebarRoomRow: View {
     let room: TaskRoom
     let isSelected: Bool
+    let isRunning: Bool
     let hasWatchdog: Bool
     let timeLabel: String
     let onSelect: () -> Void
@@ -2211,6 +2232,12 @@ private struct SidebarRoomRow: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if isRunning {
+                    SidebarRunningSpinner()
+                        .help("该任务群正在运行中")
+                        .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -2234,6 +2261,34 @@ private struct SidebarRoomRow: View {
             Button("删除任务群", role: .destructive) {
                 onDelete()
             }
+        }
+    }
+}
+
+private struct SidebarRunningSpinner: View {
+    @State private var angle: Double = 0
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(GlassTheme.textTertiary.opacity(0.28), lineWidth: 1.6)
+            Circle()
+                .trim(from: 0, to: 0.34)
+                .stroke(
+                    GlassTheme.appleBlue,
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+                )
+                .rotationEffect(.degrees(angle))
+        }
+        .frame(width: 12, height: 12)
+        .onAppear {
+            angle = 0
+            withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                angle = 360
+            }
+        }
+        .onDisappear {
+            angle = 0
         }
     }
 }

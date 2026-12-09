@@ -55,6 +55,7 @@ final class OrchestratorStore: ObservableObject {
         let maxHops: Int
         var hops = 0
         var cancelled = false
+        var visitedAgentIds: Set<String> = []
         init(maxHops: Int) { self.maxHops = maxHops }
     }
 
@@ -232,7 +233,14 @@ final class OrchestratorStore: ObservableObject {
 
     var anyAgentBusyInCurrentRoom: Bool {
         guard let room = currentRoom else { return false }
-        return occupiedRooms.contains(room.id)
+        return isRoomBusy(room.id)
+    }
+
+    func isRoomBusy(_ roomId: UUID) -> Bool {
+        if occupiedRooms.contains(roomId) || compressingRoomIDs.contains(roomId) {
+            return true
+        }
+        return runtimeByRoom[roomId]?.values.contains(where: \.isBusy) == true
     }
 
     /// Implicit review state scoped to the currently selected room (nil when idle).
@@ -448,7 +456,13 @@ final class OrchestratorStore: ObservableObject {
     func dismissRoomTodos(in roomId: UUID) {
         guard let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
         rooms[rIdx].todos = nil
+        let roomCopy = rooms[rIdx]
         persistImmediatelyAsync()
+        enqueueRoomJob(roomId, canStop: false) { [self] _ in
+            guard rooms.first(where: { $0.id == roomId })?.todos == nil else { return }
+            await workspace.deleteWorkspaceTodoAsync(in: roomCopy)
+            refreshGalaxyIndexInBackground(roomId: roomId)
+        }
     }
 
     @Published private(set) var isGalaxyRefreshing = false
@@ -1237,9 +1251,28 @@ final class OrchestratorStore: ObservableObject {
             }
         }
 
+        // 5. If user explicitly sent a numbered multi-step assignment with >=2 known @handles,
+        //    populate the floating Todo board immediately (instead of waiting for a later orchestrator turn).
+        if todoAssignment == nil {
+            let existingTodos = rooms[idx].todos ?? []
+            let canReplaceExisting = existingTodos.isEmpty || existingTodos.allSatisfy { $0.status == .done }
+            if canReplaceExisting {
+                let rosterHandles = Set(members(in: rooms[idx]).map { $0.handle.lowercased() })
+                let userPlan = WorkspaceManager.extractNaturalNumberedPlan(from: trimmed, knownHandles: rosterHandles)
+                if userPlan.count >= 2 {
+                    rooms[idx].todos = userPlan
+                    persistImmediatelyAsync()
+                    queueTodoMirror(userPlan, room: rooms[idx])
+                }
+            }
+        }
+
         enqueueRoomJob(roomId) { [self] chain in
             for target in targets {
                 if chain.cancelled { break }
+                // Deduplicate: if an earlier agent already handed off to this target via [[NEXT]] relay,
+                // never re-run the same target a second time for the same user message!
+                if chain.visitedAgentIds.contains(target.id) { continue }
                 await executeTurn(
                     roomId: roomId,
                     agent: target,
@@ -1287,6 +1320,7 @@ final class OrchestratorStore: ObservableObject {
     ) async {
         guard !chain.cancelled, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
               let agent = agents.first(where: { $0.id == requestedAgent.id && $0.isEnabled }) else { return }
+        chain.visitedAgentIds.insert(agent.id)
         let configurationRevision = configurationRevisions[agent.id, default: 0]
         let effectivePermission = permissionMode
         let isOrchestrator = agent.id == activeOrchestratorId
@@ -1452,6 +1486,19 @@ final class OrchestratorStore: ObservableObject {
             }
             if explicitlyCompleted, let todoItemID, let item = plan.firstIndex(where: { $0.id == todoItemID }) {
                 plan[item].status = .done
+            } else if parsedTodos == nil, diskTodos == nil, plan.count >= 2 {
+                // Auto-advance multi-step Todo progress when an assignee relays onward or writes deliverable files
+                let agentHandle = agent.handle.lowercased()
+                let didSubstantiveStep = (relayDirective != nil) || !changedCards.isEmpty
+                if didSubstantiveStep,
+                   let ownIdx = plan.firstIndex(where: { $0.assigneeHandle?.lowercased() == agentHandle && $0.status == .inProgress })
+                    ?? plan.firstIndex(where: { $0.assigneeHandle?.lowercased() == agentHandle && $0.status == .pending }) {
+                    plan[ownIdx].status = .done
+                }
+                if let nextHandle = relayDirective?.targetHandle.lowercased(),
+                   let nextIdx = plan.firstIndex(where: { $0.assigneeHandle?.lowercased() == nextHandle && $0.status == .pending }) {
+                    plan[nextIdx].status = .inProgress
+                }
             }
             if plan != existing {
                 rooms[finalRoomIdx].todos = plan
@@ -1516,9 +1563,12 @@ final class OrchestratorStore: ObservableObject {
             if let nextAgent = findAgent(byHandle: relay.targetHandle), nextAgent.id != agent.id {
                 chain.hops += 1
 
-                // If the relay instruction asks the next colleague to review/audit, surface the implicit review pill!
+                // Surface the implicit review pill ONLY for read-only reviews/audits;
+                // if the relay explicitly asks the colleague to edit/revise/write files, keep write access enabled!
                 let relayLower = relay.instruction.lowercased()
-                let isRelayReview = ["审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
+                let hasReviewVerb = ["审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
+                let hasWriteVerb = ["修订", "修改", "更新", "写入", "合并", "补全", "落盘", "改写", "直接改", "fix", "edit", "update", "write"].contains(where: { relayLower.contains($0) })
+                let isRelayReview = hasReviewVerb && !hasWriteVerb
                 let relayReviewState: ActiveReviewState? = isRelayReview ? ActiveReviewState(
                     roomId: roomId,
                     kind: .explicitReview,
@@ -2104,11 +2154,11 @@ final class OrchestratorStore: ObservableObject {
         let roster = members(in: room).map { "@\($0.handle)(\($0.name))" }.joined(separator: "、")
         let roleNote: String
         if let review = reviewState {
-            roleNote = "你是「\(agent.name)」（@\(agent.handle)），正在审查「\(review.targetName)」的工作。直接读取工作区文件核查，先给结论再列关键问题；长评审意见写入 notes/\(agent.handle)-review.md。"
+            roleNote = "你是「\(agent.name)」（@\(agent.handle)），正在审查「\(review.targetName)」的工作。直接读取工作区文件核查，单回合给清结论与关键问题；长评审意见写入 notes/\(agent.handle)-review.md。"
         } else if isOrchestrator {
-            roleNote = "你是本群总控「\(agent.name)」（@\(agent.handle)）。拆解并推进任务；需同事接手时在末行写 [[NEXT: @handle | 具体任务]]；仅当任务需拆解为 ≥2 步协作时，在末尾附 [[TODO]]...[doing/todo] 步骤 | @handle...[[/TODO]] 更新进度板（简单单步问答不要输出）。"
+            roleNote = "你是本群总控「\(agent.name)」（@\(agent.handle)）。单回合直接完成本步读改与落盘，严禁只发“收到/我先看看”；仅需同事接手时末行写 [[NEXT: @handle | 任务与文件]]，若是收尾步直接向用户交付、勿再回传。仅 ≥2 步协作任务在末尾附 [[TODO]]...[done/doing/todo] 步骤 | @handle...[[/TODO]]。"
         } else {
-            roleNote = "你是成员「\(agent.name)」（@\(agent.handle)），专长：\(agent.roleSummary)。文件直接落盘当前目录，群聊简报结论与文件名；需转交时在末行写 [[NEXT: @handle | 具体说明]]；若推进了任务进度板中的步骤，可在末尾用 [[TODO]]...[[/TODO]] 更新状态。"
+            roleNote = "你是成员「\(agent.name)」（@\(agent.handle)），专长：\(agent.roleSummary)。单回合直接完成读文件、落盘修改与核对，严禁空口预告；群聊简报结论与文件名；仅需下一位接手时末行写 [[NEXT: @handle | 说明]]，收尾完成直接向用户汇报、严禁再回传总控。"
         }
 
         let recentSummary = nonSystem

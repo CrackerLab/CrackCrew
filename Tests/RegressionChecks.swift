@@ -162,6 +162,24 @@ final class StabilityTests {
         checkEqual(store.currentRoom?.todos?.first?.status, .done)
         print("PASS room-bound Watchdog and Todo completion")
 
+        let c = store.createNewRoom(title: "fixture C", customMemberIds: [one.id, two.id])
+        store.rooms[0].hasAutoTitled = true
+        store.agents[0].customCommandTemplate = "printf '%s\\n' 'step 1 done' '[[NEXT: @two | finish step 2]]'"
+        store.agents[1].customCommandTemplate = "printf '%s\\n' 'step 2 done'"
+        store.sendUserMessage("请分两步完成：\n1. 让 @one 起草初稿\n2. 让 @two 审校定稿")
+        checkEqual(store.currentRoom?.todos?.count, 2)
+        try await waitUntil { !store.anyAgentBusyInCurrentRoom }
+        let twoReplies = (store.currentRoom?.messages ?? []).filter { $0.agentId == two.id }
+        checkEqual(twoReplies.count, 1)
+        checkEqual(store.currentRoom?.todos?.first?.status, .done)
+        store.dismissRoomTodos(in: c.id)
+        try await Task.sleep(for: .milliseconds(150))
+        let clearedDiskTodo = await WorkspaceManager.shared.readWorkspaceTodoAsync(in: try require(store.currentRoom))
+        check(clearedDiskTodo == nil)
+        store.deleteRoom(c)
+        store.selectRoom(b.id)
+        print("PASS multi-mention relay dedup, immediate Todo, and clean Todo dismissal")
+
         store.rooms[0].messages = (0..<24).map { index in
             ChatMessage(senderType: .user, senderName: "Tester",
                         content: (index == 0 ? "EARLIEST_CONSTRAINT" : "") + String(repeating: "文x", count: 800))

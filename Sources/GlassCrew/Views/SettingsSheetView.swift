@@ -237,10 +237,16 @@ struct SettingsSheetView: View {
             }
 
             Section("群聊协作") {
-                Stepper("自动接力最大跳数：\(store.maxAutoHops) 跳", value: $store.maxAutoHops, in: 1...6)
-                    .onChange(of: store.maxAutoHops) { _, _ in
-                        store.persist()
-                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    Stepper("自动接力最大跳数：\(store.maxAutoHops) 跳", value: $store.maxAutoHops, in: 1...6)
+                        .onChange(of: store.maxAutoHops) { _, _ in
+                            store.persist()
+                        }
+                    Text("单次提问后，AI 同事之间通过 [[NEXT]] 自动交接棒的最大连续次数（例如 A → B → C 为 2 跳）。设上限可防互相转派死循环烧额度，到达后自动暂停等你确认继续。")
+                        .font(.system(size: 11))
+                        .foregroundColor(GlassTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
