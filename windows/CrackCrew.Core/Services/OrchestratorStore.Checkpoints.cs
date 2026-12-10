@@ -225,11 +225,11 @@ public sealed partial class OrchestratorStore
                     {
                         await Workspace.SaveUndoState(persisted);
                     }
-                    catch (Exception storageFailure)
+                    catch (Exception)
                     {
                         try { await Workspace.CompensateCheckpointUndo(undo, current); }
                         catch { throw new WorkspaceHistoryException(WorkspaceHistoryException.FailureKind.PendingRecovery); }
-                        throw storageFailure;
+                        throw; // preserve the original stack — bare rethrow of the catch exception
                     }
                     ValueList<TaskTodoItem>? previousTodos = null;
                     var currentIdx = LockedRoomIndex(roomId);

@@ -176,8 +176,8 @@ public static class QuitGuard
             window.Tag = "saved";
             // Re-close from a fresh dispatcher turn. When PrepareToQuit completes synchronously the
             // continuation is still inside the Closing callback, and Close() there throws
-            // "cannot call Close while the window is closing".
-            window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () => window.Close());
+            // "cannot call Close while the window is closing". Fire and forget on purpose.
+            _ = window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () => window.Close());
             return;
         }
         window.Tag = null;

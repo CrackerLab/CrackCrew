@@ -573,10 +573,10 @@ public sealed class PayloadValueMapConverterFactory : JsonConverterFactory
         var keyType = typeToConvert.GetGenericArguments()[0];
         var valueType = typeToConvert.GetGenericArguments()[1];
         return (JsonConverter?)Activator.CreateInstance(
-            typeof(PayloadValueMapConverter<,>).MakeGenericType(keyType, valueType), options);
+            typeof(PayloadValueMapConverter<,>).MakeGenericType(keyType, valueType));
     }
 
-    private sealed class PayloadValueMapConverter<TKey, TValue>(JsonSerializerOptions options) : JsonConverter<ValueMap<TKey, TValue>>
+    private sealed class PayloadValueMapConverter<TKey, TValue>() : JsonConverter<ValueMap<TKey, TValue>>
         where TKey : notnull
     {
         public override ValueMap<TKey, TValue> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)

@@ -18,13 +18,13 @@ public sealed class WorkspaceHistoryException : Exception
     public IReadOnlyList<string> Paths { get; }
 
     public WorkspaceHistoryException(FailureKind kind, string detail = "", IReadOnlyList<string>? paths = null)
-        : base(Message(kind, detail, paths ?? []))
+        : base(MessageFor(kind, detail, paths ?? []))
     {
         Kind = kind;
         Paths = paths ?? [];
     }
 
-    private static string Message(FailureKind kind, string detail, IReadOnlyList<string> paths) => kind switch
+    private static string MessageFor(FailureKind kind, string detail, IReadOnlyList<string> paths) => kind switch
     {
         FailureKind.Git => detail.Length == 0 ? "Git 操作失败。" : detail,
         FailureKind.NoRound => "当前没有可撤回的轮次。",

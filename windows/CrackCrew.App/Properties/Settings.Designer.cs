@@ -1,3 +1,4 @@
+#nullable enable
 namespace CrackCrew.App.Properties;
 
 // Backs the appearance preference (AppAppearanceMode). Other persisted state lives in the

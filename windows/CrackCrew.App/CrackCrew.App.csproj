@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\CrackCrew.Core\CrackCrew.Core.csproj" />
-    <Reference Include="System.Configuration" />
+    <!-- ApplicationSettingsBase ships in the Windows desktop runtime; the .NET Framework-style
+         reference only produced MSB3245 (unresolved) and MSB3243 (version clash) warnings. -->
   </ItemGroup>
 </Project>

@@ -132,10 +132,10 @@ public sealed class ValueMapConverterFactory : JsonConverterFactory
         var keyType = typeToConvert.GetGenericArguments()[0];
         var valueType = typeToConvert.GetGenericArguments()[1];
         var converterType = typeof(ValueMapConverter<,>).MakeGenericType(keyType, valueType);
-        return (JsonConverter?)Activator.CreateInstance(converterType, options);
+        return (JsonConverter?)Activator.CreateInstance(converterType);
     }
 
-    private sealed class ValueMapConverter<TKey, TValue>(JsonSerializerOptions options) : JsonConverter<ValueMap<TKey, TValue>>
+    private sealed class ValueMapConverter<TKey, TValue>() : JsonConverter<ValueMap<TKey, TValue>>
         where TKey : notnull
     {
         public override ValueMap<TKey, TValue> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)

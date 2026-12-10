@@ -16,7 +16,7 @@ try {
         dotnet build CrackCrew.Checks/CrackCrew.Checks.csproj -c Release -nologo -v q
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    $arguments = @("CrackCrew.Checks/bin/Release/net8.0/CrackCrew.Checks.dll")
+    $arguments = @("CrackCrew.Checks/bin/Release/net8.0-windows/CrackCrew.Checks.dll")
     if ($Filter) { $arguments += $Filter }
     dotnet @arguments
     exit $LASTEXITCODE

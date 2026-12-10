@@ -408,8 +408,7 @@ public static class RoomsChecks
     }
 
     /// WorkspaceCoordinationChecks.concurrentRoomSetupAndAttachmentsShareTheSameRoomCoordinator.
-    /// The `git rev-parse` assertion needs the checkpoint engine's InitializeIfNeeded and fails
-    /// while the WorkspaceHistory stub is in place — pending the history merge.
+    /// Needs the checkpoint engine's InitializeIfNeeded, which arrived with the history merge.
     [Check("Rooms: concurrent room setup and attachments share the same room coordinator")]
     public static async Task ConcurrentRoomSetupAndAttachments()
     {
