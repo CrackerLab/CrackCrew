@@ -1,0 +1,57 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Apple macOS 26 adaptive design system, dark variant (GlassTheme.swift). -->
+
+    <!-- Semantic text -->
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#99FFFFFF" />
+    <SolidColorBrush x:Key="TextTertiaryBrush" Color="#4DFFFFFF" />
+
+    <!-- Adaptive native surfaces -->
+    <SolidColorBrush x:Key="DetailCanvasBackgroundBrush" Color="#FF1C1C1E" />
+    <SolidColorBrush x:Key="SheetBackgroundBrush" Color="#FF202022" />
+    <SolidColorBrush x:Key="SidebarTintBrush" Color="#B0202022" />
+    <SolidColorBrush x:Key="IncomingBubbleFillBrush" Color="#FF2A2A2D" />
+    <SolidColorBrush x:Key="SubtlePillFillBrush" Color="#10FFFFFF" />
+    <SolidColorBrush x:Key="SidebarRowSelectedFillBrush" Color="#1FFFFFFF" />
+    <SolidColorBrush x:Key="SidebarRowHoverFillBrush" Color="#0EFFFFFF" />
+    <SolidColorBrush x:Key="HairlineBrush" Color="#1AFFFFFF" />
+    <SolidColorBrush x:Key="HairlineSubtleBrush" Color="#11FFFFFF" />
+    <SolidColorBrush x:Key="UserBubbleBlueBrush" Color="#FF0A84FF" />
+    <SolidColorBrush x:Key="ErrorTextBrush" Color="#FFFF8F86" />
+    <SolidColorBrush x:Key="ControlSurfaceBrush" Color="#14FFFFFF" />
+    <SolidColorBrush x:Key="ControlSurfaceStrongBrush" Color="#1FFFFFFF" />
+
+    <!-- Apple HIG system colors -->
+    <SolidColorBrush x:Key="AppleBlueBrush" Color="#FF0A84FF" />
+    <SolidColorBrush x:Key="AppleGreenBrush" Color="#FF30D158" />
+    <SolidColorBrush x:Key="AppleOrangeBrush" Color="#FFFF9F0A" />
+    <SolidColorBrush x:Key="AppleRedBrush" Color="#FF453A" />
+    <SolidColorBrush x:Key="ApplePurpleBrush" Color="#FFBF5AF2" />
+    <SolidColorBrush x:Key="AppleYellowBrush" Color="#FFFFD60A" />
+
+    <!-- Floating glass -->
+    <SolidColorBrush x:Key="GlassShadowBrush" Color="#47000000" />
+    <SolidColorBrush x:Key="GlassMaterialBrush" Color="#B028282C" />
+    <SolidColorBrush x:Key="ShimmerBrush" Color="#24FFFFFF" />
+    <LinearGradientBrush x:Key="GlassRimBrush" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#38FFFFFF" Offset="0" />
+        <GradientStop Color="#0FFFFFFF" Offset="0.5" />
+        <GradientStop Color="#1FFFFFFF" Offset="1" />
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="EmblemStrokeBrush" Color="#7AFFFFFF" />
+    <SolidColorBrush x:Key="EmblemFillBrush" Color="#0BFFFFFF" />
+
+    <!-- Agent accents (AgentAccent) -->
+    <SolidColorBrush x:Key="AccentCyanBrush" Color="#FF0A84FF" />
+    <SolidColorBrush x:Key="AccentEmeraldBrush" Color="#FF30D158" />
+    <SolidColorBrush x:Key="AccentIndigoBrush" Color="#FF7573FF" />
+    <SolidColorBrush x:Key="AccentAmberBrush" Color="#FFFF9F0A" />
+    <SolidColorBrush x:Key="AccentRoseBrush" Color="#FFFF453A" />
+    <SolidColorBrush x:Key="AccentPurpleBrush" Color="#FFBF5AF2" />
+
+    <!-- Icon font: Segoe Fluent Icons stands in for SF Symbols -->
+    <FontFamily x:Key="IconFontFamily">Segoe Fluent Icons, Segoe MDL2 Assets, Segoe UI Symbol</FontFamily>
+    <FontFamily x:Key="AppFontFamily">Segoe UI Variable, Segoe UI, Microsoft YaHei UI</FontFamily>
+</ResourceDictionary>

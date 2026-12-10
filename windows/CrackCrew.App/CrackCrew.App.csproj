@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>CrackCrew</AssemblyName>
+    <RootNamespace>CrackCrew.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets/CrackCrew.ico</ApplicationIcon>
+    <Platforms>AnyCPU</Platforms>
+    <Prefer32Bit>false</Prefer32Bit>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Brand icons are shared with the macOS app (MIT-licensed @lobehub/icons-static-png). -->
+    <Resource Include="..\..\Resources\ModelIcons\*.png" Link="Assets\ModelIcons\%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CrackCrew.Core\CrackCrew.Core.csproj" />
+    <Reference Include="System.Configuration" />
+  </ItemGroup>
+</Project>
