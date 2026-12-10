@@ -667,13 +667,7 @@ public sealed class CLIRunner : AgentTurnRunning
                 ?? ((trimmedFinal.Length == 0 || terminalMissing) ? parser.CapturedToolError : null)
                 ?? (terminalMissing ? "CLI 未返回本轮完成事件，已保留收到的内容。" : null);
 
-            // WIN: `execution.outputTruncated` cannot be trusted yet — Subprocess keeps the parent's
-            // own duplicates of the child's stdout/stderr write handles open until its pipe set is
-            // disposed (after the drain window), so the output pumps never see EOF and the flag is
-            // raised for every clean run. Treat a finished run as clean until Infrastructure closes
-            // those duplicates right after launching the child; then restore `execution.OutputTruncated`
-            // in the condition below (see "Needs elsewhere" in the port notes).
-            var outputTruncated = false;
+            var outputTruncated = execution.OutputTruncated;
             if (exitCode != 0 || parserErr is not null || outputTruncated)
             {
                 var pieces = new List<string>();
