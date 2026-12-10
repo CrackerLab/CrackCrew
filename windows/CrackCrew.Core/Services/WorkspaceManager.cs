@@ -265,7 +265,7 @@ public sealed class WorkspaceManager
         => _history.Perform(RoomDirectory(room), history => history.HasUndo());
 
     public Task<WorkspaceHistory.UndoPreview?> PreviewLastRoundUndoAsync(TaskRoom room)
-        => _history.Perform(RoomDirectory(room), history => history.UndoPreviewSnapshot());
+        => _history.Perform(RoomDirectory(room), history => history.UndoPreview());
 
     public Task<WorkspaceHistory.PendingUndo> ApplyCheckpointUndo(TaskRoom room, string expectedAfter)
         => _history.Perform(RoomDirectory(room), history => history.StartUndo(expectedAfter));

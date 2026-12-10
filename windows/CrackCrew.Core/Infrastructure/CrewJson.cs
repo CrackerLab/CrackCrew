@@ -80,7 +80,9 @@ public sealed class RawEnumConverterFactory : JsonConverterFactory
     /// Raw names come from `RawValue()` extension methods generated for every persisted enum.
     internal static EnumName[] Names<TEnum>() where TEnum : struct, Enum => Cache.GetOrAdd(typeof(TEnum), static type =>
     {
-        var values = (Enum[])Enum.GetValues(type);
+        // `Enum.GetValues(Type)` returns the enum's own array type; casting it to Enum[] throws
+        // InvalidCastException for value-type enums.
+        var values = Enum.GetValues(type).Cast<Enum>().ToArray();
         var method = type.GetMethods(BindingFlags.Public | BindingFlags.Static)
             .FirstOrDefault(candidate => candidate.Name == "RawValue" && candidate.GetParameters().Length == 1
                 && candidate.GetParameters()[0].ParameterType == type);
@@ -119,9 +121,13 @@ public sealed class ValueMapConverterFactory : JsonConverterFactory
             while (reader.Read())
             {
                 if (reader.TokenType == JsonTokenType.EndObject) return map;
+                // A property name is already unescaped text, not JSON to parse.
                 var keyText = reader.GetString()!;
                 reader.Read();
-                var key = JsonSerializer.Deserialize<TKey>(keyText, options)
+                TKey key;
+                if (typeof(TKey) == typeof(string)) key = (TKey)(object)keyText;
+                else if (typeof(TKey) == typeof(Guid)) key = (TKey)(object)Guid.Parse(keyText);
+                else key = JsonSerializer.Deserialize<TKey>("\"" + JsonSerializer.Serialize(keyText)[1..^1] + "\"", options)
                     ?? throw new JsonException($"Invalid dictionary key '{keyText}'.");
                 var value = JsonSerializer.Deserialize<TValue>(ref reader, options)!;
                 map[key] = value;

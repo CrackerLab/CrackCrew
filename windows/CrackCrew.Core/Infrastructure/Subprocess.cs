@@ -116,7 +116,7 @@ public static class Subprocess
 {
     private static readonly string[] HostAgentEnvironmentKeys =
     [
-        "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDEDE", "CLAUDE_CODE_ENTRYPOINT",
+        "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
         "CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX"
     ];
 
