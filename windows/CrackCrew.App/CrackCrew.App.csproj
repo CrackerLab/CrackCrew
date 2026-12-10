@@ -15,6 +15,11 @@
     <Resource Include="..\..\Resources\ModelIcons\*.png" Link="Assets\ModelIcons\%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>
+    <!-- Community feedback QR cards and the app emblem, shared with the macOS app bundle. -->
+    <Resource Include="..\..\Resources\Community\*.png" Link="Assets\Community\%(Filename)%(Extension)" />
+    <Resource Include="Assets\CrackCrew.ico" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\CrackCrew.Core\CrackCrew.Core.csproj" />
     <Reference Include="System.Configuration" />
   </ItemGroup>
