@@ -93,7 +93,8 @@ public static class SheetControls
         bool multiline = false, double? minHeight = null)
     {
         var field = new PlaceholderTextBox(placeholder, text, multiline);
-        field.Editor.TextChanged += (_, _) => onChanged(field.Editor.Text);
+        // plain fields always have an Editor (only `secure: true` swaps in a PasswordBox)
+        field.Editor!.TextChanged += (_, _) => onChanged(field.Editor!.Text);
         if (minHeight is { } height) field.MinHeight = height;
         return FormRow(field, multiline ? 8 : 9);
     }

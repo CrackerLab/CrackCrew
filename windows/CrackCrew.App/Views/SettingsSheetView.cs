@@ -60,11 +60,11 @@ public sealed class SettingsSheetView : StoreView
     private bool _copiedQQGroupNumber;
     private bool _copiedEnvInfo;
 
-    private readonly PlaceholderTextBox _memoryEditor;
-    private readonly SpacedPanel _tabRows;
-    private readonly TextBlock _headerTitle;
-    private readonly ContentControl _detailHost;
-    private readonly Grid _root;
+    private readonly PlaceholderTextBox _memoryEditor = null!;
+    private readonly SpacedPanel _tabRows = null!;
+    private readonly TextBlock _headerTitle = null!;
+    private readonly ContentControl _detailHost = null!;
+    private readonly Grid _root = null!;
 
     private static readonly string QQGroupNumber = "1135123492";
     private const string GitHubIssuesURL = "https://github.com/CrackerLab/CrackCrew/issues";
@@ -72,7 +72,7 @@ public sealed class SettingsSheetView : StoreView
     public SettingsSheetView(OrchestratorStore store) : base(store)
     {
         _memoryEditor = new PlaceholderTextBox("", multiline: true) { Height = 170 };
-        _memoryEditor.Editor.TextChanged += (_, _) => _memoryText = _memoryEditor.Editor.Text;
+        _memoryEditor.Editor!.TextChanged += (_, _) => _memoryText = _memoryEditor.Editor!.Text;
 
         _tabRows = ViewKit.Column(4);
         _headerTitle = new TextBlock
@@ -1428,9 +1428,9 @@ public sealed class SettingsSheetView : StoreView
         {
             _memoryText = memory;
             _skillNames = skills;
-            if (_memoryEditor.Editor.Text.Length == 0)
+            if (_memoryEditor.Editor!.Text.Length == 0)
             {
-                _memoryEditor.Editor.Text = memory;
+                _memoryEditor.Editor!.Text = memory;
             }
             Update();
         });

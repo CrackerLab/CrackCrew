@@ -168,7 +168,7 @@ public static class SandboxChecks
         var node = Subprocess.SearchPath("node.exe");
         Check.NotNull(node, "node.exe is required for the CLI drivers and must be on PATH");
         var output = new System.Text.StringBuilder();
-        await Subprocess.Run(node, ["-e", "process.stdin.pipe(process.stdout)"],
+        await Subprocess.Run(node!, ["-e", "process.stdin.pipe(process.stdout)"],
             data => { lock (output) output.Append(data.LenientUtf8()); },
             input: System.Text.Encoding.UTF8.GetBytes(prompt), timeout: TimeSpan.FromSeconds(30));
         Check.Equal(prompt, output.ToString(), "stdin did not arrive intact");
@@ -217,7 +217,7 @@ public static class SandboxChecks
         var stderr = new List<byte>();
         try
         {
-            var result = await Subprocess.Run(node, [script],
+            var result = await Subprocess.Run(node!, [script],
                 data => { lock (stdout) stdout.AddRange(data); },
                 stderr: data => { lock (stderr) stderr.AddRange(data); },
                 input: input, timeout: TimeSpan.FromSeconds(8));

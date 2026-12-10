@@ -21,11 +21,11 @@ public sealed class WatchdogSetupSheet : StoreView
     private string _goalText = "";
     private bool _localFirst = true;
 
-    private readonly PlaceholderTextBox _goalField;
-    private readonly Button _targetMenu;
-    private readonly Button _supervisorMenu;
-    private readonly Button _intervalMenu;
-    private readonly Border _startButton;
+    private readonly PlaceholderTextBox _goalField = null!;
+    private readonly Button _targetMenu = null!;
+    private readonly Button _supervisorMenu = null!;
+    private readonly Button _intervalMenu = null!;
+    private readonly Border _startButton = null!;
     private bool _seeded;
 
     public WatchdogSetupSheet(OrchestratorStore store) : base(store)
@@ -64,7 +64,7 @@ public sealed class WatchdogSetupSheet : StoreView
         {
             MinHeight = 50
         };
-        _goalField.Editor.TextChanged += (_, _) => _goalText = _goalField.Editor.Text;
+        _goalField.Editor!.TextChanged += (_, _) => _goalText = _goalField.Editor!.Text;
 
         var stepperRow = SheetControls.FormRow(BuildStepper(), 5);
         var form = SheetControls.CardRows(

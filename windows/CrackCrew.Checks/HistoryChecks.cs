@@ -143,7 +143,7 @@ public static class HistoryChecks
             Bytes(originalIndex, File.ReadAllBytes(index), "the checkpoint rounds leave the checked-in index alone (finish)");
             var first = history.UndoPreview();
             Check.NotNull(first, "first preview");
-            Check.Equal(round.Id, first.RoundID, "first round id");
+            Check.Equal(round.Id, first!.RoundID, "first round id");
             var second = history.Begin();
             var newFile = Paths.Append(root, "second.md");
             File.WriteAllText(newFile, "later round");

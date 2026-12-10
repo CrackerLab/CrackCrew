@@ -300,7 +300,7 @@ public static class RoomsChecks
             var reopened = new CrewRepository(root);
             var loaded = reopened.LoadState();
             Check.NotNull(loaded, "the reopened repository loads state");
-            Check.True(loaded.Rooms.Select(loadedRoom => loadedRoom.Id).SequenceEqual(new[] { room.Id }),
+            Check.True(loaded!.Rooms.Select(loadedRoom => loadedRoom.Id).SequenceEqual(new[] { room.Id }),
                 "the room id is preserved");
             Check.True(loaded.Rooms[0].Messages.Select(message => message.Content)
                 .SequenceEqual(new[] { "第一轮", "第二轮" }), "both rounds persisted");

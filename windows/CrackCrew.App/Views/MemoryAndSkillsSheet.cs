@@ -19,9 +19,9 @@ public sealed class MemoryAndSkillsSheet : StoreView
     private string _memoryText = "";
     private List<string> _skillNames = [];
 
-    private readonly SegmentedPicker _tabs;
-    private readonly SpacedPanel _content;
-    private readonly PlaceholderTextBox _memoryEditor;
+    private readonly SegmentedPicker _tabs = null!;
+    private readonly SpacedPanel _content = null!;
+    private readonly PlaceholderTextBox _memoryEditor = null!;
 
     public MemoryAndSkillsSheet(OrchestratorStore store) : base(store)
     {
@@ -34,7 +34,7 @@ public sealed class MemoryAndSkillsSheet : StoreView
         };
 
         _memoryEditor = new PlaceholderTextBox("", multiline: true);
-        _memoryEditor.Editor.TextChanged += (_, _) => _memoryText = _memoryEditor.Editor.Text;
+        _memoryEditor.Editor!.TextChanged += (_, _) => _memoryText = _memoryEditor.Editor!.Text;
 
         var header = ViewKit.Row(8);
         header.Children.Add(_tabs.Container);
@@ -228,7 +228,7 @@ public sealed class MemoryAndSkillsSheet : StoreView
         {
             _memoryText = memory;
             _skillNames = skills;
-            if (_memoryEditor.Editor.Text.Length == 0) _memoryEditor.Editor.Text = memory;
+            if (_memoryEditor.Editor!.Text.Length == 0) _memoryEditor.Editor!.Text = memory;
             Update();
         });
     }

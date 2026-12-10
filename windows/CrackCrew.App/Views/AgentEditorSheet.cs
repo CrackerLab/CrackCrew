@@ -14,35 +14,35 @@ namespace CrackCrew.App.Views;
 /// </summary>
 public sealed class AgentEditorSheet : StoreView
 {
-    private readonly AgentConfig _draft;
+    private readonly AgentConfig _draft = null!;
     private readonly bool _isNew;
 
-    private readonly TextBlock _title;
-    private readonly PlaceholderTextBox _nameField;
-    private readonly PlaceholderTextBox _handleField;
-    private readonly PlaceholderTextBox _roleField;
-    private readonly Button _accentButton;
-    private readonly Button _driverButton;
+    private readonly TextBlock _title = null!;
+    private readonly PlaceholderTextBox _nameField = null!;
+    private readonly PlaceholderTextBox _handleField = null!;
+    private readonly PlaceholderTextBox _roleField = null!;
+    private readonly Button _accentButton = null!;
+    private readonly Button _driverButton = null!;
 
-    private readonly Border _quotaHint;
-    private readonly Border _apiHint;
-    private readonly Border _quickModelRow;
-    private readonly Button _quickModelMenu;
-    private readonly PlaceholderTextBox _modelIdField;
-    private readonly Border _effortRow;
-    private readonly Button _effortMenu;
-    private readonly TextBlock _effortLabel;
-    private readonly PlaceholderTextBox _apiBaseField;
-    private readonly PlaceholderTextBox _apiKeyField;
-    private readonly PlaceholderTextBox _customCommandField;
-    private readonly PlaceholderTextBox _binaryPathField;
-    private readonly Border _apiBaseRow;
-    private readonly Border _apiKeyRow;
-    private readonly Border _customCommandRow;
-    private readonly Border _binaryPathRow;
+    private readonly Border _quotaHint = null!;
+    private readonly Border _apiHint = null!;
+    private readonly Border _quickModelRow = null!;
+    private readonly Button _quickModelMenu = null!;
+    private readonly PlaceholderTextBox _modelIdField = null!;
+    private readonly Border _effortRow = null!;
+    private readonly Button _effortMenu = null!;
+    private readonly TextBlock _effortLabel = null!;
+    private readonly PlaceholderTextBox _apiBaseField = null!;
+    private readonly PlaceholderTextBox _apiKeyField = null!;
+    private readonly PlaceholderTextBox _customCommandField = null!;
+    private readonly PlaceholderTextBox _binaryPathField = null!;
+    private readonly Border _apiBaseRow = null!;
+    private readonly Border _apiKeyRow = null!;
+    private readonly Border _customCommandRow = null!;
+    private readonly Border _binaryPathRow = null!;
 
-    private readonly Button _removeButton;
-    private readonly Border _saveButton;
+    private readonly Button _removeButton = null!;
+    private readonly Border _saveButton = null!;
 
     public AgentEditorSheet(OrchestratorStore store, AgentConfig? editing) : base(store)
     {
@@ -84,9 +84,9 @@ public sealed class AgentEditorSheet : StoreView
         _nameField = new PlaceholderTextBox("显示名称（如 MiniMax / Claude）", _draft.Name);
         _handleField = new PlaceholderTextBox("@代号（英文或拼音，如 minimax）", _draft.Handle);
         _roleField = new PlaceholderTextBox("专长描述（供总控协作参考）", _draft.RoleSummary);
-        _nameField.Editor.TextChanged += (_, _) => { _draft.Name = _nameField.Editor.Text; RefreshSaveButton(); };
-        _handleField.Editor.TextChanged += (_, _) => _draft.Handle = _handleField.Editor.Text;
-        _roleField.Editor.TextChanged += (_, _) => _draft.RoleSummary = _roleField.Editor.Text;
+        _nameField.Editor!.TextChanged += (_, _) => { _draft.Name = _nameField.Editor!.Text; RefreshSaveButton(); };
+        _handleField.Editor!.TextChanged += (_, _) => _draft.Handle = _handleField.Editor!.Text;
+        _roleField.Editor!.TextChanged += (_, _) => _draft.RoleSummary = _roleField.Editor!.Text;
 
         _accentButton = PillButton(() => ShowAccentMenu(_accentButton));
         RefreshAccentLabel();
@@ -118,7 +118,7 @@ public sealed class AgentEditorSheet : StoreView
         _quickModelRow = SheetControls.FormRow(PickerRow("快捷选模型", _quickModelMenu), 7);
 
         _modelIdField = new PlaceholderTextBox(ModelPlaceholder, _draft.ModelId);
-        _modelIdField.Editor.TextChanged += (_, _) => _draft.ModelId = _modelIdField.Editor.Text;
+        _modelIdField.Editor!.TextChanged += (_, _) => _draft.ModelId = _modelIdField.Editor!.Text;
 
         _effortMenu = PillButton(() => ShowEffortMenu(_effortMenu));
         var brain = Icons.Element("brain", 10.5, ViewKit.Brush("TextSecondaryBrush"));
@@ -135,13 +135,13 @@ public sealed class AgentEditorSheet : StoreView
         _effortRow = SheetControls.FormRow(PickerRow("思考深度", _effortMenu), 7);
 
         _apiBaseField = new PlaceholderTextBox("API Base URL（如 https://api.deepseek.com/v1）", _draft.ApiBaseURL);
-        _apiBaseField.Editor.TextChanged += (_, _) => _draft.ApiBaseURL = _apiBaseField.Editor.Text;
+        _apiBaseField.Editor!.TextChanged += (_, _) => _draft.ApiBaseURL = _apiBaseField.Editor!.Text;
         _apiKeyField = new PlaceholderTextBox("API Key（sk-...）", _draft.ApiKey, secure: true);
         _apiKeyField.TextChanged += () => _draft.ApiKey = _apiKeyField.Text;
         _customCommandField = new PlaceholderTextBox("命令模板（使用 {{prompt}} 占位）", _draft.CustomCommandTemplate);
-        _customCommandField.Editor.TextChanged += (_, _) => _draft.CustomCommandTemplate = _customCommandField.Editor.Text;
+        _customCommandField.Editor!.TextChanged += (_, _) => _draft.CustomCommandTemplate = _customCommandField.Editor!.Text;
         _binaryPathField = new PlaceholderTextBox("自定义 CLI 路径（留空自动探测）", _draft.BinaryPath);
-        _binaryPathField.Editor.TextChanged += (_, _) => _draft.BinaryPath = _binaryPathField.Editor.Text;
+        _binaryPathField.Editor!.TextChanged += (_, _) => _draft.BinaryPath = _binaryPathField.Editor!.Text;
         _apiBaseRow = SheetControls.FormRow(_apiBaseField);
         _apiKeyRow = SheetControls.FormRow(_apiKeyField);
         _customCommandRow = SheetControls.FormRow(_customCommandField);

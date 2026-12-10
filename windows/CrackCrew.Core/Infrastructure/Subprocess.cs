@@ -717,9 +717,9 @@ public static class Subprocess
                 }
             }
 
-            Native.ResumeThread(thread.DangerousGetHandle());
+            Native.ResumeThread(thread!.DangerousGetHandle());  // set by Bind above
             thread.Dispose();
-            return new ChildProcess(process, job.IsInvalid ? null : job, processId);
+            return new ChildProcess(process!, job.IsInvalid ? null : job, processId);
 
             void Bind(Native.ProcessInformation information)
             {

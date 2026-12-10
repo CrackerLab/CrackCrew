@@ -106,8 +106,8 @@ public static class ReviewRoutingChecks
             Check.NotNull(changes, "the round recorded file changes");
             Check.True(changes!.Select(change => change.Path)
                     .SequenceEqual(["added.md", "obsolete.md", "updated.md"]),
-                "changed paths were " + string.Join(",", changes.Select(change => change.Path)));
-            Check.True(changes.Select(change => change.Kind)
+                "changed paths were " + string.Join(",", changes!.Select(change => change.Path)));
+            Check.True(changes!.Select(change => change.Kind)
                     .SequenceEqual([ReviewFileChangeKind.Added, ReviewFileChangeKind.Deleted, ReviewFileChangeKind.Modified]),
                 "changed kinds");
 
