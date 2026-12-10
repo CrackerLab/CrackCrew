@@ -116,57 +116,24 @@ public partial class App : Application
 }
 
 /// <summary>
-/// Preview windows for single views, opened with CRACKCREW_PREVIEW=<name>. Each one puts its view in
-/// the place the main window will give it and, where cheap, seeds the store state the view needs.
+/// Preview windows for single views, opened with CRACKCREW_PREVIEW=&lt;name&gt;. A view contributes
+/// its preview as a <c>public static class Preview&lt;Name&gt;</c> with
+/// <c>public static bool TryShow(string name, OrchestratorStore store, string? screenshot)</c>;
+/// <see cref="Show"/> asks each of them in turn. Previews run against an empty fixture profile.
 /// </summary>
-public static class Previews
+public static partial class Previews
 {
     public static void Show(string name, OrchestratorStore store, string? screenshot)
     {
-        switch (name)
+        foreach (var type in typeof(Previews).Assembly.GetTypes())
         {
-            case "banner":
-            {
-                var window = new Window
-                {
-                    Title = "CrackCrew — WatchdogBannerView",
-                    Width = 760, Height = 190,
-                    WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
-                    WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                    Background = (Brush)Application.Current.FindResource("DetailCanvasBackgroundBrush")
-                };
-                var root = new DockPanel();
-                DockPanel.SetDock(root, Dock.Top);
-                var banner = new Views.WatchdogBannerView(store);
-                root.Children.Add(banner);
-                window.Content = root;
-                window.Loaded += async (_, _) =>
-                {
-                    // Wait for the initial load like the checks do.
-                    while (store.IsLoadingData) await Task.Delay(40);
-                    var roster = AgentConfig.DefaultRoster();
-                    store.Agents = new ValueList<AgentConfig>(roster);
-                    var room = store.CreateNewRoom("fixture", customMemberIds: [roster[0].Id, roster[1].Id]);
-                    store.UpdateRoom(room.Id, stored => stored.Watchdog = new WatchdogConfig
-                    {
-                        IsEnabled = true,
-                        TargetAgentId = roster[0].Id,
-                        SupervisorAgentId = roster[1].Id,
-                        IntervalMinutes = 30,
-                        MaxRestarts = 3,
-                        RestartsUsed = 1,
-                        NextCheckAt = DateTimeOffset.Now.AddMinutes(12)
-                    });
-                    App.Screenshot(window, screenshot, name);
-                };
-                window.Show();
-                return;
-            }
-            default:
-                MessageBox.Show("Unknown CRACKCREW_PREVIEW '" + name + "'.");
-                Application.Current.Shutdown();
-                return;
+            if (!type.IsClass || !type.IsAbstract || !type.IsSealed || !type.Name.StartsWith("Preview", StringComparison.Ordinal)) continue;
+            var handler = type.GetMethod("TryShow", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static,
+                [typeof(string), typeof(OrchestratorStore), typeof(string)]);
+            if (handler?.Invoke(null, [name, store, screenshot]) is true) return;
         }
+        MessageBox.Show("Unknown CRACKCREW_PREVIEW '" + name + "'.");
+        Application.Current.Shutdown();
     }
 }
 
