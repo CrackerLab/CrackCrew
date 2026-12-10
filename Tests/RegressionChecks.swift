@@ -652,12 +652,26 @@ final class StabilityTests {
         }
         let incremental = GalaxyRAGEngine(workspace: workspace)
         _ = await incremental.rebuildIndexAsync(rooms: [room])
-        try Data("Conference circuit agenda commercial research".utf8)
-            .write(to: directory.appendingPathComponent("report-81.md"), options: .atomic)
-        let result = await incremental.rebuildIndexAsync(rooms: [room], changedRoomIDs: [room.id])
+        let updatedFile = directory.appendingPathComponent("report-81.md")
+        let updatedText = "Conference circuit agenda commercial research"
+        try Data(updatedText.utf8).write(to: updatedFile, options: .atomic)
+        let result = await incremental.rebuildIndexAsync(rooms: [room], changedRoomIDs: [room.id],
+                                                         invalidatedPaths: [updatedFile.path])
         let clean = GalaxyRAGEngine(workspace: workspace)
         let rebuilt = await clean.rebuildIndexAsync(rooms: [room])
-        checkEqual(result.edges, rebuilt.edges)
+        checkEqual(result.nodes.first { $0.title == "report-81.md" }?.summary, updatedText)
+        checkEqual(result.edges.count, rebuilt.edges.count)
+        for (incrementalEdge, rebuiltEdge) in zip(result.edges, rebuilt.edges) {
+            checkEqual(incrementalEdge.sourceId, rebuiltEdge.sourceId)
+            checkEqual(incrementalEdge.targetId, rebuiltEdge.targetId)
+            checkEqual(incrementalEdge.relation, rebuiltEdge.relation)
+            // Accelerate computes weights in Float. Full and incremental rebuilds may differ by a few ULPs.
+            guard abs(incrementalEdge.weight - rebuiltEdge.weight) <= 1e-6 else {
+                throw LocalSQLite.Failure(
+                    message: "Edge weight diverged for \(incrementalEdge.sourceId) → \(incrementalEdge.targetId): \(incrementalEdge.weight) vs \(rebuiltEdge.weight)"
+                )
+            }
+        }
     }
 
     func fixture() throws -> URL {
