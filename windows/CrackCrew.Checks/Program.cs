@@ -99,12 +99,27 @@ static class Program
         // Tools print GBK on Chinese Windows; keep the console readable without extra packages.
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
+        var live = args.Contains("--live");
         var filter = args.FirstOrDefault(argument => !argument.StartsWith('-'));
+
+        // Live checks drive the real OpenCode CLI. Give it a throwaway profile unless the caller
+        // pointed XDG_* somewhere on purpose, so test sessions never land in the user's history.
+        var isolated = Path.Combine(profile, "opencode-profile");
+        if (live && Environment.GetEnvironmentVariable("XDG_DATA_HOME") is null)
+        {
+            foreach (var part in new[] { "data", "state", "cache", "config" })
+            {
+                Directory.CreateDirectory(Path.Combine(isolated, part));
+                Environment.SetEnvironmentVariable("XDG_" + part.ToUpperInvariant() + "_HOME", Path.Combine(isolated, part));
+            }
+        }
         var methods = Assembly.GetExecutingAssembly().GetTypes()
             .SelectMany(type => type.GetMethods(BindingFlags.Public | BindingFlags.Static))
             .Where(method => method.GetCustomAttribute<CheckAttribute>() is not null
                 && (method.ReturnType == typeof(void) || method.ReturnType == typeof(Task)))
             .Select(method => (Method: method, Name: method.GetCustomAttribute<CheckAttribute>()!.Name))
+            // Live checks call a real CLI and a real model; they only run on request.
+            .Where(entry => live || !entry.Name.StartsWith("Live:", StringComparison.Ordinal))
             .Where(entry => filter is null || entry.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
                 || entry.Method.DeclaringType!.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
             .OrderBy(entry => entry.Name, StringComparer.Ordinal)

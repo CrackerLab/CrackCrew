@@ -112,7 +112,11 @@ public static class WorkspaceSandbox
 
             if (plan.Driver == DriverType.OpencodeCLI)
             {
-                foreach (var path in OpenCodeDataDirectories(plan.Directory, plan.Environment)) SetLabel(path, LowLabel);
+                foreach (var path in OpenCodeDataDirectories(plan.Directory, plan.Environment))
+                {
+                    Directory.CreateDirectory(path);
+                    SetLabel(path, LowLabel);
+                }
             }
         }
     }
@@ -257,8 +261,10 @@ public static class WorkspaceSandbox
         }
 
         var roomPrefix = room.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+        var index = 0;
         foreach (var root in roots)
         {
+            var standard = index++ < 3;
             string path;
             try
             {
@@ -272,7 +278,10 @@ public static class WorkspaceSandbox
             if (path.Equals(room, StringComparison.OrdinalIgnoreCase)) continue;
             if (path.StartsWith(roomPrefix, StringComparison.OrdinalIgnoreCase)) continue;
             if (room.StartsWith(path.TrimEnd('\\', '/') + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
-            if (Directory.Exists(path)) yield return path;
+            // The three XDG directories are OpenCode's own whatever their state: on a fresh profile they
+            // do not exist yet and the sandboxed child cannot create them, so Apply makes them first.
+            // The AppData locations are granted only when something already lives there.
+            if (Directory.Exists(path) || standard) yield return path;
         }
     }
 

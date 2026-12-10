@@ -80,6 +80,10 @@ Differences that remain:
 - The temp allowance is a private scratch directory (`%LOCALAPPDATA%\CrackCrew\SandboxTemp`), not
   the user's temp directory.
 - The room directory must be on NTFS or ReFS.
+- OpenCode's data, state and cache directories are created and labelled if they do not exist yet,
+  because a sandboxed child cannot create them. Its *config* directory stays unwritable, exactly as
+  on macOS — and since OpenCode creates that directory on first launch, it has to have been started
+  once outside the app before it can be used in Safe or Auto mode.
 
 Like the seatbelt profile this is a guardrail, not a security boundary: reads and network are open.
 
@@ -88,9 +92,14 @@ Like the seatbelt profile this is a guardrail, not a security boundary: reads an
 - Windows has no `SIGTERM` for pipe-attached console children. A stop request and a forced kill both
   end the process tree; the stdin pipe is closed first so CLIs can flush their session.
 - Every child runs in a job object, so nothing a CLI spawns outlives the run.
-- npm installs CLIs as `.cmd` shims. A shim is resolved to `node.exe <entry.js>` and never routed
-  through `cmd.exe`, which would reinterpret `&`, `|`, `%` and `"` inside a prompt passed as an
-  argument.
+- npm installs CLIs as `.cmd` shims. A shim is resolved to its target — `node.exe <entry.js>` for a
+  script package, the program itself when the package ships a native executable (opencode ≥ 1.19
+  does) — and never routed through `cmd.exe`, which would reinterpret `&`, `|`, `%` and `"` inside a
+  prompt passed as an argument.
+- `opencode` is the one driver that could be exercised against the real CLI and a real model on
+  Windows (opencode 1.19.6, the version the macOS arguments were verified against): answering,
+  tool use, usage reporting and prefix-cache hits all behave as on macOS in Safe and Auto mode.
+  `agy`, `codex` and the OpenAI-compatible API driver are translated but were not available to run.
 - The custom-CLI host shell is PowerShell (`-NoProfile -NonInteractive -Command`) instead of
   `/bin/zsh -c`; single-quote escaping is the same.
 

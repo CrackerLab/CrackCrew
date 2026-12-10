@@ -398,7 +398,21 @@ public static class Subprocess
                 $"无法安全启动脚本型程序 {Path.GetFileName(path)}，请把成员的执行路径指向 .exe 程序。",
                 Native.ErrorInvalidParameter);
         }
-        return new Command(host, JoinArguments([host, entry, .. arguments]));
+        return new Command(host, JoinArguments(entry.Length == 0 ? [host, .. arguments] : [host, entry, .. arguments]));
+    }
+
+    private static bool IsNativeImage(string path)
+    {
+        try
+        {
+            Span<byte> header = stackalloc byte[2];
+            using var stream = File.OpenRead(path);
+            return stream.Read(header) == 2 && header[0] == (byte)'M' && header[1] == (byte)'Z';
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Finds `executable` the way the shell does: as given, or on PATH with PATHEXT extensions.</summary>
@@ -473,12 +487,13 @@ public static class Subprocess
 
     /// <summary>
     /// Reads an npm `.cmd` shim and returns the node host plus the package entry it forwards to
-    /// (`"%_prog%" "%dp0%\node_modules\<package>\<entry>" %*`).
+    /// (`"%_prog%" "%dp0%\node_modules\<package>\<entry>" %*`; `node_modules\.bin` shims point at
+    /// `..\package\…` the same way).
     /// </summary>
     internal static class ScriptShimResolver
     {
         private static readonly Regex EntryPattern = new(
-            @"""%dp0%\\(?<entry>node_modules\\[^""\r\n]+)""",
+            @"""%dp0%\\(?<entry>[^""\r\n]+)""",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
         public static bool TryResolve(string shimPath, out string host, out string entry)
@@ -488,12 +503,32 @@ public static class Subprocess
             try
             {
                 if (new FileInfo(shimPath).Length > 64 * 1024) return false;
-                var match = EntryPattern.Match(File.ReadAllText(shimPath));
-                if (!match.Success) return false;
-
                 var directory = Path.GetDirectoryName(Path.GetFullPath(shimPath))!;
-                entry = Path.GetFullPath(Path.Combine(directory, match.Groups["entry"].Value));
-                if (!File.Exists(entry)) return false;
+
+                // The shim mentions "%dp0%\node.exe" before the package entry; the entry is the first
+                // quoted path that exists and is not the interpreter's own probe.
+                string? found = null;
+                foreach (Match match in EntryPattern.Matches(File.ReadAllText(shimPath)))
+                {
+                    var candidate = Path.GetFullPath(Path.Combine(directory, match.Groups["entry"].Value));
+                    if (Path.GetFileName(candidate).Equals("node.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (File.Exists(candidate))
+                    {
+                        found = candidate;
+                        break;
+                    }
+                }
+                if (found is null) return false;
+                entry = found;
+
+                // Some packages put a native program behind the shim (opencode ships bin\opencode.exe):
+                // that runs as is, not through node.
+                if (Path.GetExtension(entry).Equals(".exe", StringComparison.OrdinalIgnoreCase) || IsNativeImage(entry))
+                {
+                    host = entry;
+                    entry = "";
+                    return true;
+                }
 
                 var adjacentNode = Path.Combine(directory, "node.exe");
                 host = File.Exists(adjacentNode) ? adjacentNode : SearchPath("node.exe") ?? "";
