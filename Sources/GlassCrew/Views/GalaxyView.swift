@@ -818,8 +818,9 @@ struct GalaxyView: View {
         edgeIndex = nil
         indexedNodes = [:]
         let build = Task.detached(priority: .utility) {
-            let tree = GalaxyQuadtree(bounds: .init(minX: -5000, minY: -5000, maxX: 5000, maxY: 5000), capacity: 24)
-            for n in current.nodes { tree.insert(n) }
+            let tree = GalaxyQuadtree(
+                bounds: .init(minX: -5000, minY: -5000, maxX: 5000, maxY: 5000), nodes: current.nodes
+            )
             let map = Dictionary(current.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return (tree, GalaxyEdgeIndex(edges: current.edges), map)
         }

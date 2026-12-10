@@ -14,7 +14,7 @@ let package = Package(
             name: "GlassCrew",
             path: "Sources/GlassCrew",
             swiftSettings: [
-                .swiftLanguageMode(.v5)
+                .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),

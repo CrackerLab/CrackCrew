@@ -205,7 +205,11 @@ final class WatchdogService {
             return (supervisor, namedTarget)
         }
 
-        if let lastOtherMsg = recentMessages.last(where: { $0.senderType == .agent && $0.agentId != nil && $0.agentId != supervisor.id }),
+        if let lastOtherMsg = recentMessages.last(where: {
+            $0.senderType == .agent && $0.agentId != nil && $0.agentId != supervisor.id &&
+                $0.reviewReceipt == nil && !$0.isStreaming &&
+                (!$0.isError || !$0.fileCards.isEmpty || $0.workspaceChanges?.isEmpty == false)
+        }),
            let lastAgent = allAgents.first(where: { $0.id == lastOtherMsg.agentId }) {
             return (supervisor, lastAgent)
         }

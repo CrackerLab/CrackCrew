@@ -2,6 +2,7 @@ import Foundation
 import SQLite3
 
 @main
+@MainActor
 final class StabilityTests {
     private var roots: [URL] = []
 
@@ -14,6 +15,8 @@ final class StabilityTests {
                       tests.testShellEnvironmentReturnsAfterCompleteOutput)
         try tests.run("environment probe deadline includes termination and pipe cleanup",
                       tests.testShellEnvironmentHasTotalDeadline)
+        try tests.run("host agent environment stays out of child processes",
+                      tests.testHostAgentEnvironmentIsRemovedFromChildProcesses)
         try tests.run("round undo and preserving drafts", tests.testUndoDeletionAndPreserveUserDraft)
         try tests.run("overlapping edit conflict", tests.testUndoRefusesOverlappingEdit)
         try tests.run("manual Git history and one-time legacy undo import", tests.testUndoHistoryOwnership)
@@ -36,12 +39,18 @@ final class StabilityTests {
         print("PASS new progress supersedes an earlier Watchdog verdict")
         tests.testReviewDoesNotInterceptWorkspaceActions()
         print("PASS mixed review and workspace actions use the normal execution route")
+        try await tests.testReviewEvidenceUsesActualChangedPaths()
+        print("PASS review evidence uses exact change paths and scopes follow-up to the same subject")
         tests.testGalaxyEdgeIndexKeepsVisibleOrder()
         print("PASS galaxy edge selection order")
+        tests.testGalaxyQuadtreeBuildsCoincidentStars()
+        print("PASS immutable galaxy quadtree handles coincident and boundary stars")
         try await tests.testPartialCLIFailure()
         print("PASS CLI preserves partial output and reports failure")
         try await tests.testDriverEventContracts()
         print("PASS synthesized agy, Codex and OpenCode event contracts")
+        try await tests.testFastCatalogIsPublishedWhileAnotherDriverIsBusy()
+        print("PASS batch model discovery publishes ready catalogs before a slow driver")
         try tests.testWorkspacePermissions()
         print("PASS workspace sandbox read-only and automatic")
         try tests.testUsageAppendAndMigration()
@@ -138,6 +147,40 @@ final class StabilityTests {
             let snapshot = await engine.rebuildIndexAsync(rooms: [room], changedRoomIDs: [room.id], invalidatedPaths: paths)
             checkEqual(snapshot.nodes.first(where: { $0.title == "draft.txt" })?.summary, text)
         }
+    }
+
+    func testFastCatalogIsPublishedWhileAnotherDriverIsBusy() async throws {
+        let root = try fixture()
+        let marker = root.appendingPathComponent("continue")
+        let driver = root.appendingPathComponent("slow-agy")
+        let quickDriver = root.appendingPathComponent("quick-opencode")
+        let script = """
+        #!/bin/sh
+        while [ ! -f "$(dirname "$0")/continue" ]; do /bin/sleep 0.05; done
+        printf '%s\\n' 'agy-catalog-fixture'
+        """
+        try Data(script.utf8).write(to: driver)
+        try Data("#!/bin/sh\nprintf '%s\\n' 'fixture/catalog'\n".utf8).write(to: quickDriver)
+        for executable in [driver, quickDriver] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        }
+        defer { try? Data().write(to: marker) }
+
+        let store = OrchestratorStore()
+        try await waitUntil { !store.isLoadingData }
+        var slow = AgentConfig.defaultRoster()[0]
+        slow.driver = .agyCLI
+        slow.binaryPath = driver.path
+        var quick = slow
+        quick.driver = .opencodeCLI
+        quick.binaryPath = quickDriver.path
+        store.agents = [slow, quick]
+
+        store.refreshModelCatalogsInBackground(forceRefresh: true)
+        try await waitUntil { store.modelCatalogs[.opencodeCLI]?.options.first?.id == "fixture/catalog" }
+        checkEqual(store.modelCatalogs[.agyCLI]?.isLoading, true)
+        try Data().write(to: marker)
+        try await waitUntil { store.modelCatalogs[.agyCLI]?.options.first?.id == "agy-catalog-fixture" }
     }
 
     @MainActor func testRoomWorkflow() async throws {
@@ -543,6 +586,23 @@ final class StabilityTests {
         let index = GalaxyEdgeIndex(edges: edges)
         checkEqual(index.visible(["a", "b"]), [edges[0], edges[2]])
         checkEqual(index.incident(to: "a"), [edges[0], edges[2]])
+    }
+
+    func testGalaxyQuadtreeBuildsCoincidentStars() {
+        let bounds = GalaxyQuadtree.Rect(minX: -20, minY: -20, maxX: 20, maxY: 20)
+        func node(_ id: String, x: Double, y: Double, importance: Double) -> GalaxyNode {
+            GalaxyNode(id: id, kind: .doc, title: id, summary: "", roomId: nil, filePath: nil,
+                       clusterId: "", clusterLabel: "", posX: x, posY: y, importance: importance,
+                       updatedAt: .distantPast, degree: 0)
+        }
+        let overlapping = (0..<40).map { node("overlap-\($0)", x: 0, y: 0, importance: Double($0)) }
+        let corner = node("corner", x: 20, y: 20, importance: 0)
+        let outside = node("outside", x: 21, y: 21, importance: 100)
+        let tree = GalaxyQuadtree(bounds: bounds, capacity: 4, nodes: overlapping + [corner, outside])
+        let center = GalaxyQuadtree.Rect(minX: 0, minY: 0, maxX: 0, maxY: 0)
+        checkEqual(tree.query(in: center, limit: 3).map(\.id), ["overlap-39", "overlap-38", "overlap-37"])
+        checkEqual(Set(tree.query(in: bounds, limit: 100).map(\.id)), Set(overlapping.map(\.id) + ["corner"]))
+        check(tree.query(in: bounds, limit: 0).isEmpty)
     }
 
     func testGalaxyIndexesAndSearchesLongText() async throws {

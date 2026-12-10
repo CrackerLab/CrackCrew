@@ -1,22 +1,31 @@
 import Foundation
+import Synchronization
 
 /// Live handle for an active CLI or API run, exposing kill control and rolling telemetry for Watchdog.
-final class ActiveRunHandle: @unchecked Sendable {
+final class ActiveRunHandle: Sendable {
     let agentId: String
     let roomId: UUID
     let startedAt: Date = Date()
 
-    private let lock = NSLock()
-    private var process: Process?
-    private var cancelNetwork: (() -> Void)?
-    private var _isCancelled = false
-    private var _killedByWatchdog = false
+    private struct State: Sendable {
+        var process: Process?
+        var cancelNetwork: (@Sendable () -> Void)?
+        var isCancelled = false
+        var killedByWatchdog = false
+        var lastProgressAt = ContinuousClock.now
+        var progressGeneration: UInt64 = 0
+        var recentActivities: [String] = []
+        var outputTail = ""
+        var stderrTail = ""
+
+        mutating func markProgress() {
+            lastProgressAt = .now
+            progressGeneration &+= 1
+        }
+    }
+
     private let startedInstant = ContinuousClock.now
-    private var lastProgressAt = ContinuousClock.now
-    private var progressGeneration: UInt64 = 0
-    private var _recentActivities: [String] = []
-    private var _outputTail: String = ""
-    private var _stderrTail: String = ""
+    private let state = Mutex(State())
 
     init(agentId: String, roomId: UUID) {
         self.agentId = agentId
@@ -24,76 +33,61 @@ final class ActiveRunHandle: @unchecked Sendable {
     }
 
     func attach(process: Process) {
-        lock.lock()
-        self.process = process
-        let cancelled = _isCancelled
-        lock.unlock()
-        if cancelled {
-            terminateProcess(process)
+        let cancelled = state.withLock {
+            $0.process = process
+            return $0.isCancelled
         }
+        if cancelled { terminateProcess(process) }
     }
 
-    func attachNetwork(_ cancel: @escaping () -> Void) {
-        let alreadyCancelled = lock.withLock {
-            cancelNetwork = cancel
-            return _isCancelled
+    func attachNetwork(_ cancel: @escaping @Sendable () -> Void) {
+        let cancelled = state.withLock {
+            $0.cancelNetwork = cancel
+            return $0.isCancelled
         }
-        if alreadyCancelled { cancel() }
+        if cancelled { cancel() }
     }
 
     func detachNetwork() {
-        lock.withLock { cancelNetwork = nil }
+        state.withLock { $0.cancelNetwork = nil }
     }
 
     func recordActivity(_ text: String) {
-        lock.lock()
-        markProgress()
-        _recentActivities.append(text)
-        if _recentActivities.count > 40 {
-            _recentActivities.removeFirst(_recentActivities.count - 40)
+        state.withLock {
+            $0.markProgress()
+            $0.recentActivities.append(text)
+            if $0.recentActivities.count > 40 {
+                $0.recentActivities.removeFirst($0.recentActivities.count - 40)
+            }
         }
-        lock.unlock()
     }
 
     func appendOutput(_ chunk: String) {
-        lock.lock()
-        markProgress()
-        _outputTail += chunk
-        if _outputTail.count > 4000 {
-            _outputTail = String(_outputTail.suffix(4000))
+        state.withLock {
+            $0.markProgress()
+            $0.outputTail += chunk
+            if $0.outputTail.count > 4000 {
+                $0.outputTail = String($0.outputTail.suffix(4000))
+            }
         }
-        lock.unlock()
     }
 
     func appendStderr(_ chunk: String) {
-        lock.lock()
-        _stderrTail += chunk
-        if _stderrTail.count > 2000 {
-            _stderrTail = String(_stderrTail.suffix(2000))
+        state.withLock {
+            $0.stderrTail += chunk
+            if $0.stderrTail.count > 2000 {
+                $0.stderrTail = String($0.stderrTail.suffix(2000))
+            }
         }
-        lock.unlock()
     }
 
-    private func markProgress() {
-        lastProgressAt = .now
-        progressGeneration &+= 1
-    }
+    func recordProgress() { state.withLock { $0.markProgress() } }
 
-    func recordProgress() { lock.withLock { markProgress() } }
+    var progressVersion: UInt64 { state.withLock { $0.progressGeneration } }
 
-    var progressVersion: UInt64 { lock.withLock { progressGeneration } }
+    var isCancelled: Bool { state.withLock { $0.isCancelled } }
 
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isCancelled
-    }
-
-    var killedByWatchdog: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _killedByWatchdog
-    }
+    var killedByWatchdog: Bool { state.withLock { $0.killedByWatchdog } }
 
     func cancel(byWatchdog: Bool = false) {
         _ = cancel(expectedProgress: nil, byWatchdog: byWatchdog)
@@ -104,35 +98,31 @@ final class ActiveRunHandle: @unchecked Sendable {
     }
 
     private func cancel(expectedProgress: UInt64?, byWatchdog: Bool) -> Bool {
-        lock.lock()
-        if _isCancelled || expectedProgress.map({ $0 != progressGeneration }) == true {
-            lock.unlock()
-            return false
+        let work: (Process?, (@Sendable () -> Void)?)? = state.withLock { value in
+            guard !value.isCancelled, expectedProgress.map({ $0 == value.progressGeneration }) ?? true else {
+                return nil
+            }
+            value.isCancelled = true
+            value.killedByWatchdog = byWatchdog
+            return (value.process, value.cancelNetwork)
         }
-        _isCancelled = true
-        if byWatchdog { _killedByWatchdog = true }
-        let proc = process
-        let stopNetwork = cancelNetwork
-        lock.unlock()
-
+        guard let (process, stopNetwork) = work else { return false }
         stopNetwork?()
-        if let proc = proc {
-            terminateProcess(proc)
-        }
+        if let process { terminateProcess(process) }
         return true
     }
 
     func telemetrySnapshot() -> (elapsedSeconds: Int, idleSeconds: Int, activities: [String], outputTail: String, stderrTail: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        let now = ContinuousClock.now
-        return (
-            Int(startedInstant.duration(to: now).components.seconds),
-            Int(lastProgressAt.duration(to: now).components.seconds),
-            _recentActivities,
-            _outputTail,
-            _stderrTail
-        )
+        state.withLock {
+            let now = ContinuousClock.now
+            return (
+                Int(startedInstant.duration(to: now).components.seconds),
+                Int($0.lastProgressAt.duration(to: now).components.seconds),
+                $0.recentActivities,
+                $0.outputTail,
+                $0.stderrTail
+            )
+        }
     }
 
     private func terminateProcess(_ proc: Process) {
@@ -351,7 +341,7 @@ final class CLIRunner: Sendable {
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.global(qos: .userInitiated).async { [arguments, stdinPrompt, codexLastMsgURL] in
                     defer {
                         if let codexLastMsgURL { try? FileManager.default.removeItem(at: codexLastMsgURL) }
                     }

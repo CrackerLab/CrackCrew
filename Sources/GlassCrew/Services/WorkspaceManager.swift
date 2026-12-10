@@ -781,7 +781,7 @@ final class WorkspaceManager: @unchecked Sendable {
 
     // MARK: - Workspace history
 
-    private func gitOperation<T>(at directory: URL, _ operation: @escaping (WorkspaceHistory) throws -> T) async throws -> T {
+    private func gitOperation<T: Sendable>(at directory: URL, _ operation: @escaping @Sendable (WorkspaceHistory) throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             gitQueue.async {
                 continuation.resume(with: Result { try operation(WorkspaceHistory(directory: directory)) })
@@ -793,7 +793,7 @@ final class WorkspaceManager: @unchecked Sendable {
         try await gitOperation(at: roomDirectory(for: room)) { try $0.begin() }
     }
 
-    struct FinishedRound {
+    struct FinishedRound: Sendable {
         let changes: [WorkspaceHistory.Change]
         let cards: [FileCardItem]
     }

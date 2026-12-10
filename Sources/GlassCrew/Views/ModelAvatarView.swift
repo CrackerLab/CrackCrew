@@ -41,6 +41,7 @@ enum ModelBrand: String, Equatable {
     }
 }
 
+@MainActor
 private final class BrandIconCache {
     static let shared = BrandIconCache()
     private var cache: [ModelBrand: NSImage] = [:]

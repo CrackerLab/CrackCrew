@@ -26,7 +26,7 @@ enum AppAppearanceMode: String, CaseIterable, Identifiable {
         }
     }
 
-    func applyToApplication() {
+    @MainActor func applyToApplication() {
         switch self {
         case .system:
             NSApp.appearance = nil
@@ -196,11 +196,17 @@ struct LiquidGlassCardModifier: ViewModifier {
         if reduceTransparency {
             content
                 .background(shape.fill(GlassTheme.incomingBubbleFill(scheme)))
-                .overlay(shape.strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6))
+                .overlay {
+                    shape.strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6)
+                        .allowsHitTesting(false)
+                }
         } else if #available(macOS 26.0, *) {
             content
                 .glassEffect(glassStyle, in: shape)
-                .overlay(shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5))
+                .overlay {
+                    shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .shadow(color: GlassTheme.glassShadow(scheme), radius: 14, x: 0, y: 5)
         } else {
             content
@@ -212,7 +218,10 @@ struct LiquidGlassCardModifier: ViewModifier {
                         }
                     }
                 )
-                .overlay(shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5))
+                .overlay {
+                    shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .shadow(color: GlassTheme.glassShadow(scheme), radius: 14, x: 0, y: 5)
         }
     }
@@ -235,26 +244,36 @@ struct LiquidGlassCapsuleModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
+        let shape = Capsule()
         if reduceTransparency {
             content
-                .background(Capsule().fill(GlassTheme.incomingBubbleFill(scheme)))
-                .overlay(Capsule().strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6))
+                .background(shape.fill(GlassTheme.incomingBubbleFill(scheme)))
+                .overlay {
+                    shape.strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6)
+                        .allowsHitTesting(false)
+                }
         } else if #available(macOS 26.0, *) {
             content
-                .glassEffect(glassStyle, in: Capsule())
-                .overlay(Capsule().strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5))
+                .glassEffect(glassStyle, in: shape)
+                .overlay {
+                    shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .shadow(color: GlassTheme.glassShadow(scheme), radius: 10, x: 0, y: 4)
         } else {
             content
                 .background(
                     ZStack {
-                        Capsule().fill(.regularMaterial)
+                        shape.fill(.regularMaterial)
                         if let tint {
-                            Capsule().fill(tint.opacity(scheme == .dark ? 0.12 : 0.07))
+                            shape.fill(tint.opacity(scheme == .dark ? 0.12 : 0.07))
                         }
                     }
                 )
-                .overlay(Capsule().strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5))
+                .overlay {
+                    shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                }
                 .shadow(color: GlassTheme.glassShadow(scheme), radius: 10, x: 0, y: 4)
         }
     }

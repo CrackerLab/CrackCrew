@@ -1,4 +1,5 @@
 import SwiftUI
+import Synchronization
 import UniformTypeIdentifiers
 
 extension Notification.Name {
@@ -153,7 +154,6 @@ struct MainWindowView: View {
                     .transition(.opacity)
                 }
             }
-            .ignoresSafeArea(.container, edges: .top)
 
             // Drag & Drop Liquid Glass Overlay
             if isDropTargeted {
@@ -284,7 +284,7 @@ struct MainWindowView: View {
             VStack(spacing: 6) {
                 topFloatingHUDBar
                     .padding(.horizontal, 18)
-                    .padding(.top, 11)
+                    .padding(.top, 32)
                     .padding(.bottom, 4)
 
                 // Implicit Dynamic Island Review Pill & Watchdog HUD (0px height when idle)
@@ -370,7 +370,7 @@ struct MainWindowView: View {
                 }
             }
             .frame(height: 34)
-            .liquidGlassCard(cornerRadius: 10, interactive: true)
+            .liquidGlassCard(cornerRadius: 10, interactive: false)
             .padding(.horizontal, 12)
             .padding(.top, 48)
 
@@ -500,6 +500,7 @@ struct MainWindowView: View {
             }
         }
         .frame(width: 222)
+        .allowsWindowActivationEvents()
         .background(AdaptiveSidebarBackdrop(material: .sidebar).ignoresSafeArea())
         .overlay(
             Rectangle()
@@ -519,96 +520,27 @@ struct MainWindowView: View {
         let busyIds = Set(roomCrew.filter { store.runtimeStates[$0.id]?.isBusy == true }.map(\.id))
 
         return GlassGroup(spacing: 10) {
-            ZStack {
-                // Far-Left & Far-Right Utility Controls
-                HStack(alignment: .center, spacing: 12) {
-                    // Far-Left: Sidebar toggle
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                            sidebarVisible.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(GlassTheme.textSecondary)
-                            .frame(width: 32, height: 32)
-                            .liquidGlassCapsule(interactive: true)
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        sidebarVisible.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .help(sidebarVisible ? "收起任务栏" : "展开任务栏")
-
-                    Spacer(minLength: 16)
-
-                    // Far-Right: Ultra-Clean Utility Pill (Undo when available + Task Overview Inspector + Folder)
-                    HStack(spacing: 2) {
-                        if store.canUndoCurrentRoom || store.isUndoingInCurrentRoom || showUndoCheckpointPopover {
-                            Button {
-                                store.refreshCanUndoForCurrentRoom()
-                                showUndoCheckpointPopover.toggle()
-                            } label: {
-                                Group {
-                                    if store.isUndoingInCurrentRoom {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .scaleEffect(0.72)
-                                    } else {
-                                        Image(systemName: "arrow.uturn.backward")
-                                            .font(.system(size: 12, weight: .medium))
-                                            .foregroundColor(showUndoCheckpointPopover ? GlassTheme.appleBlue : GlassTheme.textSecondary)
-                                    }
-                                }
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    Circle().fill(showUndoCheckpointPopover ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
-                                )
-                                .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.isUndoingInCurrentRoom)
-                            .help("检查点回退：查看上一轮文件改动并选择回退方式")
-                            .popover(isPresented: $showUndoCheckpointPopover, arrowEdge: .bottom) {
-                                undoCheckpointPopover
-                            }
-                            .transition(.scale(scale: 0.8).combined(with: .opacity))
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(GlassTheme.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .background {
+                            Color.clear.liquidGlassCapsule(interactive: false).allowsHitTesting(false)
                         }
-
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
-                                showOverviewInspector.toggle()
-                            }
-                        } label: {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(showOverviewInspector ? GlassTheme.appleBlue : GlassTheme.textSecondary)
-                                .frame(width: 28, height: 28)
-                                .background(
-                                    Circle().fill(showOverviewInspector ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
-                                )
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("展开或收起任务摘要面板（⌘I）")
-
-                        Button {
-                            store.openCurrentRoomFolder()
-                        } label: {
-                            Image(systemName: "folder")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundColor(GlassTheme.textSecondary)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("在访达中打开当前任务文件夹")
-                    }
-                    .padding(.horizontal, 4)
-                    .frame(height: 32)
-                    .liquidGlassCapsule(interactive: false)
-                    .animation(.spring(response: 0.25, dampingFraction: 0.85), value: store.canUndoCurrentRoom)
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+                .help(sidebarVisible ? "收起任务栏" : "展开任务栏")
+                    .frame(width: 96, alignment: .leading)
 
-                // Dead-Center: 1:1 macOS iMessage Group Header Cluster
-                // Center Big Bubble = Orchestrator (click to switch) | Attached Small Bubbles = Crew Members (click to manage/invite)
+                windowDragArea
+
                 VStack(spacing: 3) {
                     IMessageGroupHeaderCluster(
                         orchestrator: currentOrch,
@@ -667,10 +599,91 @@ struct MainWindowView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 3)
-                    .liquidGlassCapsule(interactive: true)
+                    .liquidGlassCapsule(interactive: false)
                 }
+
+                windowDragArea
+
+                topUtilityControls
+                    .frame(width: 96, alignment: .trailing)
             }
         }
+        .allowsWindowActivationEvents()
+    }
+
+    private var windowDragArea: some View {
+        Spacer(minLength: 0)
+            .frame(height: 32)
+            .contentShape(Rectangle())
+            .gesture(WindowDragGesture())
+    }
+
+    private var topUtilityControls: some View {
+        HStack(spacing: 2) {
+            if store.canUndoCurrentRoom || store.isUndoingInCurrentRoom || showUndoCheckpointPopover {
+                Button {
+                    store.refreshCanUndoForCurrentRoom()
+                    showUndoCheckpointPopover.toggle()
+                } label: {
+                    Group {
+                        if store.isUndoingInCurrentRoom {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.72)
+                        } else {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(showUndoCheckpointPopover ? GlassTheme.appleBlue : GlassTheme.textSecondary)
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Circle().fill(showUndoCheckpointPopover ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
+                    )
+                    .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isUndoingInCurrentRoom)
+                .help("检查点回退：查看上一轮文件改动并选择回退方式")
+                .popover(isPresented: $showUndoCheckpointPopover, arrowEdge: .bottom) {
+                    undoCheckpointPopover
+                }
+                .transition(.scale(scale: 0.8).combined(with: .opacity))
+            }
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    showOverviewInspector.toggle()
+                }
+            } label: {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(showOverviewInspector ? GlassTheme.appleBlue : GlassTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Circle().fill(showOverviewInspector ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("展开或收起任务摘要面板（⌘I）")
+
+            Button {
+                store.openCurrentRoomFolder()
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(GlassTheme.textSecondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("在访达中打开当前任务文件夹")
+        }
+        .padding(.horizontal, 4)
+        .frame(height: 32)
+        .liquidGlassCapsule(interactive: false)
+        .animation(.spring(response: 0.25, dampingFraction: 0.85), value: store.canUndoCurrentRoom)
     }
 
     // MARK: - Checkpoint Undo Preview Popover (Transparent File Diff + Dual Mode)
@@ -824,6 +837,7 @@ struct MainWindowView: View {
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(GlassTheme.textTertiary)
                         .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("刷新本机 CLI 可用模型清单")
@@ -885,6 +899,7 @@ struct MainWindowView: View {
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3.5)
                                         .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -1049,6 +1064,7 @@ struct MainWindowView: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(Capsule().fill(GlassTheme.userBubbleBlue(scheme)))
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .fixedSize(horizontal: true, vertical: false)
@@ -1578,8 +1594,12 @@ struct MainWindowView: View {
                         .background(
                             Capsule()
                                 .fill(GlassTheme.appleRed.opacity(0.14))
-                                .overlay(Capsule().strokeBorder(GlassTheme.appleRed.opacity(0.26), lineWidth: 0.5))
+                                .overlay {
+                                    Capsule().strokeBorder(GlassTheme.appleRed.opacity(0.26), lineWidth: 0.5)
+                                        .allowsHitTesting(false)
+                                }
                         )
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .transition(.scale(scale: 0.9).combined(with: .opacity))
@@ -1608,6 +1628,7 @@ struct MainWindowView: View {
                                 : GlassTheme.subtlePillFill(scheme)
                         )
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, 2)
@@ -1630,6 +1651,7 @@ struct MainWindowView: View {
                                     : GlassTheme.userBubbleBlue(scheme)
                             )
                         )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(trimmedInput.isEmpty)
@@ -1638,6 +1660,7 @@ struct MainWindowView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .liquidGlassCard(cornerRadius: 24, interactive: false)
+            .allowsWindowActivationEvents()
         }
         .frame(maxWidth: .infinity)
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: mentionCandidates.count)
@@ -1953,23 +1976,20 @@ struct MainWindowView: View {
     }
 
     private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
-        var collected: [URL] = []
+        guard let roomId = store.currentRoom?.id, !providers.isEmpty else { return false }
+        let collected = Mutex<[URL?]>(Array(repeating: nil, count: providers.count))
         let group = DispatchGroup()
-        for provider in providers {
+        for (index, provider) in providers.enumerated() {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
                 defer { group.leave() }
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    collected.append(url)
-                } else if let url = item as? URL {
-                    collected.append(url)
-                }
+                let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                collected.withLock { $0[index] = url }
             }
         }
         group.notify(queue: .main) {
-            if !collected.isEmpty {
-                store.attachFiles(collected)
-            }
+            let urls = collected.withLock { $0.compactMap { $0 } }
+            store.attachFiles(urls, roomId: roomId)
         }
         return true
     }
@@ -2633,9 +2653,13 @@ private struct IMessageGroupHeaderCluster: View {
                             .foregroundColor(GlassTheme.textSecondary)
                             .frame(width: satSize, height: satSize)
                             .background(Circle().fill(GlassTheme.incomingBubbleFill(scheme)))
-                            .overlay(Circle().strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6))
+                            .overlay {
+                                Circle().strokeBorder(GlassTheme.hairline(scheme), lineWidth: 0.6)
+                                    .allowsHitTesting(false)
+                            }
                             .padding(1.5)
                             .background(Circle().fill(haloColor))
+                            .contentShape(Circle())
                             .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.12), radius: 3.5, x: 0, y: 1.5)
                     }
                     .buttonStyle(.plain)
@@ -2657,12 +2681,14 @@ private struct IMessageGroupHeaderCluster: View {
             )
             .padding(2)
             .background(Circle().fill(haloColor))
-            .overlay(
+            .overlay {
                 Circle().strokeBorder(
                     orchestratorBusy ? GlassTheme.appleBlue.opacity(0.65) : GlassTheme.hairline(scheme),
                     lineWidth: orchestratorBusy ? 1.5 : 0.7
                 )
-            )
+                .allowsHitTesting(false)
+            }
+            .contentShape(Circle())
             .shadow(color: Color.black.opacity(scheme == .dark ? 0.38 : 0.13), radius: 6, x: 0, y: 2)
         }
         .buttonStyle(.plain)
@@ -2679,6 +2705,7 @@ private struct IMessageGroupHeaderCluster: View {
             )
             .padding(1.5)
             .background(Circle().fill(haloColor))
+            .contentShape(Circle())
             .shadow(color: Color.black.opacity(scheme == .dark ? 0.36 : 0.12), radius: 3.5, x: 0, y: 1.5)
         }
         .buttonStyle(.plain)

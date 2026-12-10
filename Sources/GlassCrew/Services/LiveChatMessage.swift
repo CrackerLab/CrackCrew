@@ -1,37 +1,37 @@
 import Combine
 import Foundation
+import Synchronization
 
-final class PendingChatEvents: @unchecked Sendable {
-    struct Batch {
+final class PendingChatEvents: Sendable {
+    struct Batch: Sendable {
         var text = ""
         var thinking = ""
         var activities: [String] = []
         var liveUsage: TokenUsageSnapshot? = nil
     }
 
-    private let lock = NSLock()
-    private var batch = Batch()
+    private let batch = Mutex(Batch())
 
     func append(text: String) {
-        lock.withLock { batch.text += text }
+        batch.withLock { $0.text += text }
     }
 
     func append(thinking: String) {
-        lock.withLock { batch.thinking += thinking }
+        batch.withLock { $0.thinking += thinking }
     }
 
     func append(activity: String) {
-        lock.withLock { batch.activities.append(activity) }
+        batch.withLock { $0.activities.append(activity) }
     }
 
     func update(usage: TokenUsageSnapshot) {
-        lock.withLock { batch.liveUsage = usage }
+        batch.withLock { $0.liveUsage = usage }
     }
 
     func drain() -> Batch {
-        lock.withLock {
-            let current = batch
-            batch = Batch()
+        batch.withLock { pending in
+            let current = pending
+            pending = Batch()
             return current
         }
     }

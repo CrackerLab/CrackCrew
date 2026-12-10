@@ -1,14 +1,15 @@
 import Foundation
 import CFNetwork
+import Synchronization
 
 /// Resolves user shell environment, proxy settings, and native CLI binary paths
 /// while deliberately preserving default CLI home/session directories so QuotaView
 /// monitors every spawned CLI natively with zero hacks.
 /// Thread-safe and warmed up asynchronously off MainActor at app launch.
-final class EnvironmentResolver: @unchecked Sendable {
+final class EnvironmentResolver: Sendable {
     static let shared = EnvironmentResolver()
 
-    private var cachedEnv: [String: String]?
+    private let cachedEnv = Mutex<[String: String]?>(nil)
     private let warmupQueue = DispatchQueue(label: "app.glasscrew.env.resolver", qos: .utility)
 
     private init() {}
@@ -20,18 +21,18 @@ final class EnvironmentResolver: @unchecked Sendable {
 
     /// Cold callers share a single bounded login-shell probe.
     func resolvedEnvironment() -> [String: String] {
-        warmupQueue.sync { environmentOnQueue() }
+        if let cached = cachedEnv.withLock({ $0 }) { return cached }
+        return warmupQueue.sync { environmentOnQueue() }
     }
 
     private func environmentOnQueue() -> [String: String] {
-        if let cachedEnv { return cachedEnv }
-        let computed = buildEnvironment()
-        cachedEnv = computed
+        if let cached = cachedEnv.withLock({ $0 }) { return cached }
+        let computed = Self.buildEnvironment()
+        cachedEnv.withLock { $0 = computed }
         return computed
     }
 
-    private func buildEnvironment() -> [String: String] {
-        let launchEnvironment = ProcessInfo.processInfo.environment
+    static func buildEnvironment(launchEnvironment: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var env = launchEnvironment
         // Never inherit launcher shell's working-dir or git-repo env vars across any child CLI
         for hijacked in ["PWD", "OLDPWD", "INIT_CWD", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
@@ -89,7 +90,8 @@ final class EnvironmentResolver: @unchecked Sendable {
         env["NO_COLOR"] = "1"
         env["TERM"] = "dumb"
 
-        return env
+        // Filter after merging because login profiles can export host session variables too.
+        return Subprocess.removingHostAgentEnvironment(from: env)
     }
 
     func resolveBinary(for driver: DriverType, overridePath: String) -> String? {
@@ -154,7 +156,7 @@ final class EnvironmentResolver: @unchecked Sendable {
         }
     }
 
-    private func readSystemProxyEnv() -> [String: String] {
+    private static func readSystemProxyEnv() -> [String: String] {
         guard let proxySettings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
             return [:]
         }

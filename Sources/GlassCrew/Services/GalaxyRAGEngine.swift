@@ -5,7 +5,7 @@ import Accelerate
 
 // MARK: - Galaxy Knowledge Graph & RAG Data Types
 
-enum GalaxyNodeKind: String, Codable, CaseIterable, Identifiable {
+enum GalaxyNodeKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case memory
     case task
     case doc
@@ -41,7 +41,7 @@ enum GalaxyNodeKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct GalaxyNode: Identifiable, Hashable {
+struct GalaxyNode: Identifiable, Hashable, Sendable {
     let id: String
     let kind: GalaxyNodeKind
     let title: String
@@ -57,14 +57,14 @@ struct GalaxyNode: Identifiable, Hashable {
     let degree: Int
 }
 
-struct GalaxyEdge: Hashable {
+struct GalaxyEdge: Hashable, Sendable {
     let sourceId: String
     let targetId: String
     let weight: Double
     let relation: String
 }
 
-struct GalaxyCluster: Identifiable, Hashable {
+struct GalaxyCluster: Identifiable, Hashable, Sendable {
     let id: String
     let label: String
     let colorIndex: Int
@@ -74,14 +74,14 @@ struct GalaxyCluster: Identifiable, Hashable {
     let nodeCount: Int
 }
 
-struct GalaxySearchHit: Identifiable, Hashable {
+struct GalaxySearchHit: Identifiable, Hashable, Sendable {
     var id: String { node.id }
     let node: GalaxyNode
     let score: Double
     let matchSource: String // e.g. "混合检索" / "图谱关联"
 }
 
-struct GalaxySnapshot {
+struct GalaxySnapshot: Sendable {
     let nodes: [GalaxyNode]
     let edges: [GalaxyEdge]
     let clusters: [GalaxyCluster]
@@ -90,67 +90,76 @@ struct GalaxySnapshot {
 
 // MARK: - Spatial Quadtree for 120fps Viewport Culling (10,000+ Nodes)
 
-final class GalaxyQuadtree: @unchecked Sendable {
-    struct Rect {
+final class GalaxyQuadtree: Sendable {
+    struct Rect: Sendable {
         let minX: Double, minY: Double, maxX: Double, maxY: Double
+
         func contains(x: Double, y: Double) -> Bool {
             x >= minX && x <= maxX && y >= minY && y <= maxY
         }
+
         func intersects(_ other: Rect) -> Bool {
             !(other.minX > maxX || other.maxX < minX || other.minY > maxY || other.maxY < minY)
         }
     }
 
     private let bounds: Rect
-    private let capacity: Int
-    private var items: [GalaxyNode] = []
-    private var children: [GalaxyQuadtree]? = nil
+    private let items: [GalaxyNode]
+    private let children: [GalaxyQuadtree]
+    private let isOverflowLeaf: Bool
 
-    init(bounds: Rect, capacity: Int = 24) {
+    convenience init(bounds: Rect, capacity: Int = 24, nodes: [GalaxyNode]) {
+        let indices = nodes.indices.filter { bounds.contains(x: nodes[$0].posX, y: nodes[$0].posY) }
+        self.init(bounds: bounds, capacity: max(1, capacity), nodes: nodes, indices: indices, depth: 0)
+    }
+
+    private init(bounds: Rect, capacity: Int, nodes: [GalaxyNode], indices: [Int], depth: Int) {
         self.bounds = bounds
-        self.capacity = capacity
-    }
-
-    func insert(_ node: GalaxyNode) {
-        guard bounds.contains(x: node.posX, y: node.posY) else { return }
-        if children == nil {
-            if items.count < capacity {
-                items.append(node)
-                return
-            }
-            subdivide()
+        if indices.count <= capacity {
+            items = indices.map { nodes[$0] }
+            children = []
+            isOverflowLeaf = false
+            return
         }
-        if let kids = children {
-            for child in kids {
-                if child.bounds.contains(x: node.posX, y: node.posY) {
-                    child.insert(node)
-                    return
-                }
-            }
-        }
-    }
 
-    private func subdivide() {
         let midX = (bounds.minX + bounds.maxX) * 0.5
         let midY = (bounds.minY + bounds.maxY) * 0.5
-        let kids = [
-            GalaxyQuadtree(bounds: Rect(minX: bounds.minX, minY: bounds.minY, maxX: midX, maxY: midY), capacity: capacity),
-            GalaxyQuadtree(bounds: Rect(minX: midX, minY: bounds.minY, maxX: bounds.maxX, maxY: midY), capacity: capacity),
-            GalaxyQuadtree(bounds: Rect(minX: bounds.minX, minY: midY, maxX: midX, maxY: bounds.maxY), capacity: capacity),
-            GalaxyQuadtree(bounds: Rect(minX: midX, minY: midY, maxX: bounds.maxX, maxY: bounds.maxY), capacity: capacity)
+        let first = nodes[indices[0]]
+        let coincident = indices.dropFirst().allSatisfy { nodes[$0].posX == first.posX && nodes[$0].posY == first.posY }
+        if coincident || depth >= 64 {
+            // A finite leaf also handles coincident stars and coordinates at floating-point precision.
+            items = indices.map { nodes[$0] }.sorted { $0.importance > $1.importance }
+            children = []
+            isOverflowLeaf = true
+            return
+        }
+
+        let quadrants = [
+            Rect(minX: bounds.minX, minY: bounds.minY, maxX: midX, maxY: midY),
+            Rect(minX: midX, minY: bounds.minY, maxX: bounds.maxX, maxY: midY),
+            Rect(minX: bounds.minX, minY: midY, maxX: midX, maxY: bounds.maxY),
+            Rect(minX: midX, minY: midY, maxX: bounds.maxX, maxY: bounds.maxY)
         ]
-        children = kids
-        let existing = items
-        items.removeAll(keepingCapacity: false)
-        for node in existing {
-            insert(node)
+        var buckets = Array(repeating: [Int](), count: quadrants.count)
+        for index in indices {
+            let node = nodes[index]
+            let x = node.posX <= midX ? 0 : 1
+            let y = node.posY <= midY ? 0 : 2
+            buckets[x + y].append(index)
+        }
+        items = []
+        isOverflowLeaf = false
+        children = zip(quadrants, buckets).compactMap { quadrant, bucket in
+            guard !bucket.isEmpty else { return nil }
+            return GalaxyQuadtree(bounds: quadrant, capacity: capacity, nodes: nodes, indices: bucket, depth: depth + 1)
         }
     }
 
     func query(in range: Rect, limit: Int = 260) -> [GalaxyNode] {
+        guard limit > 0 else { return [] }
         var found: [GalaxyNode] = []
         found.reserveCapacity(min(limit, 128))
-        queryRecursive(in: range, into: &found, limit: limit * 2)
+        queryRecursive(in: range, into: &found, limit: min(limit, Int.max / 2) * 2)
         if found.count > limit {
             found.sort { $0.importance > $1.importance }
             return Array(found.prefix(limit))
@@ -160,13 +169,14 @@ final class GalaxyQuadtree: @unchecked Sendable {
 
     private func queryRecursive(in range: Rect, into out: inout [GalaxyNode], limit: Int) {
         guard bounds.intersects(range), out.count < limit else { return }
-        if let kids = children {
-            for child in kids {
-                child.queryRecursive(in: range, into: &out, limit: limit)
-            }
-        } else {
+        if children.isEmpty {
             for item in items where range.contains(x: item.posX, y: item.posY) {
                 out.append(item)
+                if isOverflowLeaf, out.count >= limit { break }
+            }
+        } else {
+            for child in children {
+                child.queryRecursive(in: range, into: &out, limit: limit)
             }
         }
     }

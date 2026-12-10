@@ -6,7 +6,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var cancelQuit: (() -> Void)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
         configureMainWindow()
     }
 
@@ -36,14 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func configureMainWindow() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            for window in NSApp.windows {
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.styleMask.insert(.fullSizeContentView)
-                window.isMovableByWindowBackground = true
-                window.minSize = NSSize(width: 820, height: 560)
-            }
+        DispatchQueue.main.async {
+            let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
+            window?.isMovableByWindowBackground = false
+            NSApp.activate()
+            window?.makeKeyAndOrderFront(nil)
         }
     }
 }

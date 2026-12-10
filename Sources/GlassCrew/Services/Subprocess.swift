@@ -2,6 +2,19 @@ import Foundation
 import Darwin
 
 struct Subprocess {
+    private static let hostAgentEnvironmentKeys = [
+        "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX"
+    ]
+
+    static func removingHostAgentEnvironment(from environment: [String: String]) -> [String: String] {
+        var sanitized = environment
+        for key in hostAgentEnvironmentKeys {
+            sanitized.removeValue(forKey: key)
+        }
+        return sanitized
+    }
+
     struct Result {
         // An early output return can occur before the process has an exit status.
         let status: Int32
@@ -34,17 +47,15 @@ struct Subprocess {
         process.arguments = arguments
         let canonicalDirectory = directory?.standardizedFileURL.resolvingSymlinksInPath()
         process.currentDirectoryURL = canonicalDirectory
+        var resolvedEnv = removingHostAgentEnvironment(from: environment ?? ProcessInfo.processInfo.environment)
         if let canonicalDirectory {
-            var resolvedEnv = environment ?? ProcessInfo.processInfo.environment
             resolvedEnv["PWD"] = canonicalDirectory.path
             for hijacked in ["OLDPWD", "INIT_CWD", "CDPATH", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"] {
                 resolvedEnv.removeValue(forKey: hijacked)
             }
             if let trustedGitIndex { resolvedEnv["GIT_INDEX_FILE"] = trustedGitIndex.path }
-            process.environment = resolvedEnv
-        } else {
-            process.environment = environment
         }
+        process.environment = resolvedEnv
 
         let out = Pipe()
         let err = Pipe()

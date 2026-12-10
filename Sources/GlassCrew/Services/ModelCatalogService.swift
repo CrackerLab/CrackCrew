@@ -1,13 +1,14 @@
 import Foundation
+import Synchronization
 
-struct ModelOption: Identifiable, Equatable, Hashable {
+struct ModelOption: Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var displayName: String
     var group: String?
     var supportedEfforts: [String]? = nil
 }
 
-struct DriverModelCatalog: Equatable {
+struct DriverModelCatalog: Equatable, Sendable {
     var options: [ModelOption] = []
     var defaultModelId: String? = nil
     var defaultReasoningEffort: String? = nil
@@ -18,18 +19,15 @@ struct DriverModelCatalog: Equatable {
 /// Discovers real available models & default configurations from local CLIs
 /// (`agy models`, `~/.codex/models_cache.json` + `~/.codex/config.toml`, `opencode models`)
 /// completely asynchronously off MainActor.
-final class ModelCatalogService: @unchecked Sendable {
+final class ModelCatalogService: Sendable {
     static let shared = ModelCatalogService()
 
-    private let lock = NSLock()
-    private var cache: [DriverType: DriverModelCatalog] = [:]
+    private let cache = Mutex<[DriverType: DriverModelCatalog]>([:])
 
     private init() {}
 
     func cachedCatalog(for driver: DriverType) -> DriverModelCatalog {
-        lock.lock()
-        defer { lock.unlock() }
-        return cache[driver] ?? DriverModelCatalog()
+        cache.withLock { $0[driver] ?? DriverModelCatalog() }
     }
 
     func fetchCatalog(
@@ -72,9 +70,7 @@ final class ModelCatalogService: @unchecked Sendable {
                     result = DriverModelCatalog(options: [], defaultModelId: nil, lastUpdated: Date(), isLoading: false)
                 }
 
-                lock.lock()
-                cache[driver] = result
-                lock.unlock()
+                cache.withLock { $0[driver] = result }
                 continuation.resume(returning: result)
             }
         }
@@ -92,9 +88,7 @@ final class ModelCatalogService: @unchecked Sendable {
                 return match.displayName
             }
         } else {
-            lock.lock()
-            let allCats = Array(cache.values)
-            lock.unlock()
+            let allCats = cache.withLock { Array($0.values) }
             for cat in allCats {
                 if let match = cat.options.first(where: { $0.id == trimmed }) {
                     return match.displayName

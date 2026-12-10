@@ -42,6 +42,8 @@ final class OrchestratorStore: ObservableObject {
     @Published private var runtimeByRoom: [UUID: [String: AgentRuntimeState]] = [:]
     var runtimeStates: [String: AgentRuntimeState] { selectedRoomId.flatMap { runtimeByRoom[$0] } ?? [:] }
     @Published var modelCatalogs: [DriverType: DriverModelCatalog] = [:]
+    private var modelCatalogRequests: [DriverType: UUID] = [:]
+    private var pendingModelCatalogs: [DriverType: (request: UUID, catalog: DriverModelCatalog)] = [:]
     @Published var usageEntries: [UsageLedgerEntry] = []
     struct CheckpointPreview: Equatable {
         let roomID: UUID
@@ -630,29 +632,57 @@ final class OrchestratorStore: ObservableObject {
 
     func refreshModelCatalogsInBackground(forceRefresh: Bool = false) {
         let drivers: [DriverType] = [.codexCLI, .opencodeCLI, .agyCLI, .openAIAPI]
-        for driver in drivers {
+        let overrides = Dictionary(uniqueKeysWithValues: drivers.map { driver in
             let overridePath = agents.first(where: { $0.driver == driver && !$0.binaryPath.isEmpty })?.binaryPath ?? ""
-            refreshModelCatalog(for: driver, binaryOverride: overridePath, forceRefresh: forceRefresh)
-        }
+            return (driver, overridePath)
+        })
+        refreshModelCatalogs(overrides, forceRefresh: forceRefresh)
     }
 
     func refreshModelCatalog(for driver: DriverType, binaryOverride: String = "", forceRefresh: Bool = false) {
-        var current = modelCatalogs[driver] ?? ModelCatalogService.shared.cachedCatalog(for: driver)
-        current.isLoading = true
-        modelCatalogs[driver] = current
+        refreshModelCatalogs([driver: binaryOverride], forceRefresh: forceRefresh)
+    }
 
-        Task {
-            let fetched = await ModelCatalogService.shared.fetchCatalog(
-                for: driver,
-                binaryOverride: binaryOverride,
-                forceRefresh: forceRefresh
-            )
-            await MainActor.run {
-                self.modelCatalogs[driver] = fetched
-                if driver == .opencodeCLI {
-                    self.syncDynamicOpenCodeFreeAgents(from: fetched)
-                }
+    private func refreshModelCatalogs(_ overrides: [DriverType: String], forceRefresh: Bool) {
+        let service = ModelCatalogService.shared
+        let request = UUID()
+        var loading = modelCatalogs
+        for driver in overrides.keys {
+            modelCatalogRequests[driver] = request
+            var catalog = loading[driver] ?? service.cachedCatalog(for: driver)
+            catalog.isLoading = true
+            loading[driver] = catalog
+        }
+        if modelCatalogs != loading { modelCatalogs = loading }
+
+        for (driver, override) in overrides {
+            Task { [weak self] in
+                let catalog = await service.fetchCatalog(for: driver, binaryOverride: override, forceRefresh: forceRefresh)
+                self?.stageModelCatalog(catalog, for: driver, request: request)
             }
+        }
+    }
+
+    private func stageModelCatalog(_ catalog: DriverModelCatalog, for driver: DriverType, request: UUID) {
+        guard modelCatalogRequests[driver] == request else { return }
+        let needsPublication = pendingModelCatalogs.isEmpty
+        pendingModelCatalogs[driver] = (request, catalog)
+        guard needsPublication else { return }
+        // Coalesce quick completions without hiding them while an unrelated CLI is slow.
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            self?.publishModelCatalogs()
+        }
+    }
+
+    private func publishModelCatalogs() {
+        let current = pendingModelCatalogs.filter { modelCatalogRequests[$0.key] == $0.value.request }
+        pendingModelCatalogs.removeAll(keepingCapacity: true)
+        for driver in current.keys { modelCatalogRequests.removeValue(forKey: driver) }
+        let updated = modelCatalogs.merging(current.mapValues(\.catalog)) { _, latest in latest }
+        if modelCatalogs != updated { modelCatalogs = updated }
+        if let openCode = current[.opencodeCLI]?.catalog {
+            syncDynamicOpenCodeFreeAgents(from: openCode)
         }
     }
 
@@ -1209,9 +1239,10 @@ final class OrchestratorStore: ObservableObject {
 
     // MARK: - File Drag & Drop + Async Undo Snapshot
 
-    func attachFiles(_ urls: [URL]) {
-        guard canModifyData else { return }
-        guard let room = currentRoom, !urls.isEmpty else { return }
+    func attachFiles(_ urls: [URL], roomId: UUID? = nil) {
+        guard canModifyData, !urls.isEmpty else { return }
+        let target = roomId ?? currentRoom?.id
+        guard let room = rooms.first(where: { $0.id == target }) else { return }
         let roomId = room.id
         let agentsSnapshot = agents
 
@@ -1315,6 +1346,9 @@ final class OrchestratorStore: ObservableObject {
                             Self.clearCheckpointCompression(in: &updated)
                         }
                         updated.messages.removeAll { $0.id == turn.replyID || $0.id == removeUser }
+                    } else if let turn, let replyIndex = updated.messages.firstIndex(where: { $0.id == turn.replyID }) {
+                        // Retain the conversation, but its reverted files are no longer evidence for the next review.
+                        updated.messages[replyIndex].workspaceChanges = []
                     }
                     if let roundID = undo.preview.roundID { updated.checkpointTurns?.removeValue(forKey: roundID) }
                     updated.messages.append(message)
@@ -1568,7 +1602,8 @@ final class OrchestratorStore: ObservableObject {
         reviewState: ActiveReviewState?,
         chain: RunChain,
         usagePurpose: UsagePurpose = .conversation,
-        todoItemID: UUID? = nil
+        todoItemID: UUID? = nil,
+        reviewSourceReplyID: UUID? = nil
     ) async {
         guard canModifyData, !chain.cancelled, await workspace.flushChatBeforeRunning(),
               canModifyData, !chain.cancelled, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
@@ -1655,6 +1690,16 @@ final class OrchestratorStore: ObservableObject {
             brief: workspaceBrief.flatMap { $0.isEmpty ? nil : $0 },
             todo: roomSnapshot.todos.flatMap { $0.isEmpty ? nil : WorkspaceManager.formatTodoMarkdown($0) }
         )
+        let reviewEvidence = reviewState.map {
+            ReviewEvidence(review: $0, responseID: reviewSourceReplyID, room: roomSnapshot, instruction: instruction)
+        }
+        let reviewPrompt: String?
+        if let reviewState, let reviewEvidence {
+            let changes = await reviewFileChanges(for: reviewEvidence.subject, in: roomSnapshot)
+            reviewPrompt = reviewEvidence.prompt(targetName: reviewState.targetName, changes: changes)
+        } else {
+            reviewPrompt = nil
+        }
         let compiledPrompt = buildLeanPrompt(
             for: agent,
             room: roomSnapshot,
@@ -1667,7 +1712,7 @@ final class OrchestratorStore: ObservableObject {
             hasExistingSession: existingSessionId != nil,
             queuedRequestIndex: queuedRequestIndex,
             includeRequestInHistory: isRelay,
-            reviewState: reviewState
+            reviewPrompt: reviewPrompt
         )
 
         let events = PendingChatEvents()
@@ -1707,11 +1752,13 @@ final class OrchestratorStore: ObservableObject {
 
         var changedCards: [FileCardItem] = []
         var fileChanges: [WorkspaceHistory.Change] = []
+        var recordedWorkspaceChanges: [ReviewFileChange]?
         if let checkpoint {
             do {
                 let finished = try await workspace.finishRound(checkpoint, in: roomSnapshot)
                 changedCards = finished.cards
                 fileChanges = finished.changes
+                recordedWorkspaceChanges = fileChanges.map(ReviewFileChange.init)
             } catch {
                 result.errorKind = .generic
                 result.errorMessage = "本轮文件未完成核对，已保留恢复点：\(error.localizedDescription)"
@@ -1798,6 +1845,7 @@ final class OrchestratorStore: ObservableObject {
         rooms[finalRoomIdx].messages[finalMsgIdx].isStreaming = false
         rooms[finalRoomIdx].messages[finalMsgIdx].durationSeconds = result.durationSeconds
         rooms[finalRoomIdx].messages[finalMsgIdx].fileCards = changedCards
+        rooms[finalRoomIdx].messages[finalMsgIdx].workspaceChanges = recordedWorkspaceChanges
         let finalThinking = result.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !finalThinking.isEmpty {
             rooms[finalRoomIdx].messages[finalMsgIdx].thinkingContent = finalThinking.count > 8000
@@ -1854,6 +1902,9 @@ final class OrchestratorStore: ObservableObject {
         }
         let storedText = cleanText.isEmpty ? (relayRejection ?? "（已完成操作，未输出额外文本）") : cleanText
         rooms[finalRoomIdx].messages[finalMsgIdx].content = storedText
+        if !chain.cancelled, !handle.isCancelled {
+            rooms[finalRoomIdx].messages[finalMsgIdx].reviewReceipt = reviewEvidence?.receipt
+        }
         rooms[finalRoomIdx].messages[finalMsgIdx].relayTarget = acceptedRelay?.target.handle
         if let relayRejection, !cleanText.isEmpty {
             rooms[finalRoomIdx].messages.append(ChatMessage(
@@ -1894,7 +1945,8 @@ final class OrchestratorStore: ObservableObject {
                 forceNewSession: false,
                 reviewState: relayReviewState,
                 chain: chain,
-                todoItemID: relayedTodoItemID
+                todoItemID: relayedTodoItemID,
+                reviewSourceReplyID: relayReviewState == nil ? nil : msgId
             )
         }
     }
@@ -2389,6 +2441,19 @@ final class OrchestratorStore: ObservableObject {
 
     // MARK: - Lean Structured Context Packets (Multi-CLI Best Practice)
 
+    private func reviewFileChanges(for subject: ChatMessage?, in room: TaskRoom) async -> [ReviewFileChange]? {
+        guard let subject else { return nil }
+        if let changes = subject.workspaceChanges { return changes }
+        // Older releases stored file cards, which exclude deletes. Only trust a Git preview tied to this reply.
+        if room.checkpointTurns?.values.contains(where: { $0.replyID == subject.id }) == true,
+           let preview = try? await workspace.previewLastRoundUndoAsync(in: room),
+           checkpointTurn(preview, in: room)?.replyID == subject.id {
+            return preview.changes.map(ReviewFileChange.init)
+        }
+        guard !subject.fileCards.isEmpty else { return nil }
+        return subject.fileCards.map { ReviewFileChange(path: $0.relativePath, kind: .recorded) }
+    }
+
     private func buildLeanPrompt(
         for agent: AgentConfig,
         room: TaskRoom,
@@ -2401,7 +2466,7 @@ final class OrchestratorStore: ObservableObject {
         hasExistingSession: Bool,
         queuedRequestIndex: Int?,
         includeRequestInHistory: Bool,
-        reviewState: ActiveReviewState?
+        reviewPrompt: String?
     ) -> String {
         var recent: [ChatMessage] = []
         for index in room.messages.indices.reversed() {
@@ -2423,6 +2488,8 @@ final class OrchestratorStore: ObservableObject {
         let history = recent.reversed()
             .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: hasExistingSession ? 280 : 320))" }
             .joined(separator: "\n")
+        let shouldVerifyReview = reviewPrompt == nil && recent.contains { $0.reviewReceipt != nil }
+        let reviewHandoff = "前一轮审阅意见是待核验的线索。对照原文件和实际证据再决定取舍；证据不足的意见暂不采纳。"
 
         if hasExistingSession {
             var parts: [String] = []
@@ -2441,9 +2508,8 @@ final class OrchestratorStore: ObservableObject {
             if !history.isEmpty {
                 parts.append("[自你上次发言后的增量消息]\n\(history)")
             }
-            if let review = reviewState {
-                parts.append("[审阅模式] 你正在审查「\(review.targetName)」的工作。请重点检查正确性、边界与实测结果，给出简洁结论；如需落盘评审意见请写入 notes/\(agent.handle)-review.md。")
-            }
+            if let reviewPrompt { parts.append(reviewPrompt) }
+            if shouldVerifyReview { parts.append(reviewHandoff) }
             parts.append("[本轮指令]\n\(instruction)")
             return parts.joined(separator: "\n\n")
         }
@@ -2451,8 +2517,8 @@ final class OrchestratorStore: ObservableObject {
         // Fresh session: structured brief + compact recent context (full AGENTS.md is also in cwd)
         let roster = members(in: room).map { "@\($0.handle)(\($0.name))" }.joined(separator: "、")
         let roleNote: String
-        if let review = reviewState {
-            roleNote = "你是「\(agent.name)」（@\(agent.handle)），正在审查「\(review.targetName)」的工作。直接读取工作区文件核查，单回合给清结论与关键问题；长评审意见写入 notes/\(agent.handle)-review.md。"
+        if reviewPrompt != nil {
+            roleNote = "你是本群的审阅者「\(agent.name)」（@\(agent.handle)）。"
         } else if isOrchestrator {
             roleNote = "你是本群总控「\(agent.name)」（@\(agent.handle)）。单回合直接完成本步读改与落盘，严禁只发“收到/我先看看”；仅需同事接手时末行写 [[NEXT: @handle | 任务与文件]]，若是收尾步直接向用户交付、勿再回传。仅 ≥2 步协作任务在末尾附 [[TODO]]...[done/doing/todo] 步骤 | @handle...[[/TODO]]。"
         } else {
@@ -2479,6 +2545,8 @@ final class OrchestratorStore: ObservableObject {
         if !history.isEmpty {
             sections.append("【近期摘要】\n\(history)")
         }
+        if let reviewPrompt { sections.append(reviewPrompt) }
+        if shouldVerifyReview { sections.append(reviewHandoff) }
         sections.append("【本轮任务】\n\(instruction)")
         return sections.joined(separator: "\n\n")
     }

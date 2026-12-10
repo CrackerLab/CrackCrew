@@ -372,6 +372,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
     var sourceUserMessageID: UUID? = nil
+    var workspaceChanges: [ReviewFileChange]? = nil
+    var reviewReceipt: ReviewReceipt? = nil
 }
 
 // MARK: - Watchdog Configuration & State
@@ -597,6 +599,8 @@ extension ChatMessage {
         resolvedReasoningEffort = try c.decodeIfPresent(String.self, forKey: .resolvedReasoningEffort)
         usage = try c.decodeIfPresent(TokenUsageSnapshot.self, forKey: .usage)
         sourceUserMessageID = try c.decodeIfPresent(UUID.self, forKey: .sourceUserMessageID)
+        workspaceChanges = try c.decodeIfPresent([ReviewFileChange].self, forKey: .workspaceChanges)
+        reviewReceipt = try c.decodeIfPresent(ReviewReceipt.self, forKey: .reviewReceipt)
     }
 }
 
