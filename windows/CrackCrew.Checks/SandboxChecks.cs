@@ -182,7 +182,8 @@ public static class SandboxChecks
         Check.Equal("\"embedded\\\"quote\"", Subprocess.Quote("embedded\"quote"), "quote");
         Check.Equal("back\\slash", Subprocess.Quote("back\\slash"), "an argument without separators needs no quoting");
         var trailing = new string('\\', 2);
-        Check.Equal("\"trailing" + trailing + trailing + "\"", Subprocess.Quote("trailing" + trailing), "backslashes before the closing quote double");
+        Check.Equal("trailing" + trailing, Subprocess.Quote("trailing" + trailing), "backslashes without separators are literal");
+        Check.Equal("\"trailing " + trailing + trailing + "\"", Subprocess.Quote("trailing " + trailing), "backslashes before the closing quote double");
         Check.Equal("\"中文 参数\"", Subprocess.Quote("中文 参数"), "CJK with a space");
         Check.Equal("a&b|c>d<e", Subprocess.Quote("a&b|c>d<e"), "cmd metacharacters need no quoting in argv");
     }
