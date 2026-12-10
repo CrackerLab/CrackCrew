@@ -136,8 +136,8 @@ public sealed class AgentEditorSheet : StoreView
 
         _apiBaseField = new PlaceholderTextBox("API Base URL（如 https://api.deepseek.com/v1）", _draft.ApiBaseURL);
         _apiBaseField.Editor.TextChanged += (_, _) => _draft.ApiBaseURL = _apiBaseField.Editor.Text;
-        _apiKeyField = new PlaceholderTextBox("API Key（sk-...）", _draft.ApiKey);
-        _apiKeyField.Editor.TextChanged += (_, _) => _draft.ApiKey = _apiKeyField.Editor.Text;
+        _apiKeyField = new PlaceholderTextBox("API Key（sk-...）", _draft.ApiKey, secure: true);
+        _apiKeyField.TextChanged += () => _draft.ApiKey = _apiKeyField.Text;
         _customCommandField = new PlaceholderTextBox("命令模板（使用 {{prompt}} 占位）", _draft.CustomCommandTemplate);
         _customCommandField.Editor.TextChanged += (_, _) => _draft.CustomCommandTemplate = _customCommandField.Editor.Text;
         _binaryPathField = new PlaceholderTextBox("自定义 CLI 路径（留空自动探测）", _draft.BinaryPath);
