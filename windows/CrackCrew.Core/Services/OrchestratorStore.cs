@@ -549,14 +549,15 @@ public sealed partial class OrchestratorStore : ObservableObject
             Purpose = purpose,
             UsageReported = usage != null
         };
-        UsageEntries.Add(entry);
+        // Swift `usageEntries.append` publishes the array; the list is replaced so observers see it.
+        UsageEntries = new ValueList<UsageLedgerEntry>([.. UsageEntries, entry]);
         Workspace.AppendUsageAsync(entry);
     }
 
     public void ClearUsageLedger()
     {
         if (!CanModifyData) return;
-        UsageEntries.Clear();
+        UsageEntries = new ValueList<UsageLedgerEntry>();
         Workspace.SaveUsageLedgerAsync([]);
         ShowToast("已清空用量统计记录");
     }
