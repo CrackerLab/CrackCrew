@@ -156,6 +156,8 @@ public static class SandboxChecks
             data => { lock (output) output.Append(data.LenientUtf8()); }, timeout: TimeSpan.FromSeconds(30));
         Check.Equal(7, result.Status, "exit code");
         Check.True(output.ToString().Contains("hello"), "stdout did not contain hello: " + output);
+        Check.False(result.OutputTruncated, "a clean run must not report truncated output");
+        Check.False(result.TimedOut, "a clean run must not report a timeout");
     }
 
     [Check("Subprocess: passes a prompt with quotes, ampersands and newlines through stdin intact")]

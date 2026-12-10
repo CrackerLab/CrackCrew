@@ -511,9 +511,9 @@ public static class Subprocess
     /// The parent's ends of the child's standard streams. Disposing them ends the pumps.
     private sealed class PipeSet : IDisposable
     {
-        private readonly SafeFileHandle _childStdin;
-        private readonly SafeFileHandle _childStdout;
-        private readonly SafeFileHandle _childStderr;
+        private SafeFileHandle? _childStdin;
+        private SafeFileHandle? _childStdout;
+        private SafeFileHandle? _childStderr;
         private FileStream? _stdinWriter;
         private FileStream? _stdoutReader;
         private FileStream? _stderrReader;
@@ -558,10 +558,25 @@ public static class Subprocess
         /// The three handles the child inherits, in stdin / stdout / stderr order.
         public IntPtr[] ChildHandles =>
         [
-            _childStdin.DangerousGetHandle(),
-            _childStdout.DangerousGetHandle(),
-            _childStderr.DangerousGetHandle()
+            _childStdin!.DangerousGetHandle(),
+            _childStdout!.DangerousGetHandle(),
+            _childStderr!.DangerousGetHandle()
         ];
+
+        /// <summary>
+        /// Drops this process's copies of the child's ends once the child holds its own. Until they are
+        /// closed the pipe still has a writer on this side, so the output pumps would never see EOF and
+        /// every run would report its output as truncated.
+        /// </summary>
+        public void CloseChildEnds()
+        {
+            _childStdin?.Dispose();
+            _childStdout?.Dispose();
+            _childStderr?.Dispose();
+            _childStdin = null;
+            _childStdout = null;
+            _childStderr = null;
+        }
 
         public void CloseInput()
         {
@@ -576,9 +591,7 @@ public static class Subprocess
             _stderrReader?.Dispose();
             _stdoutReader = null;
             _stderrReader = null;
-            _childStdin.Dispose();
-            _childStdout.Dispose();
-            _childStderr.Dispose();
+            CloseChildEnds();
         }
 
         private static void Check(bool condition, string message)
@@ -652,6 +665,7 @@ public static class Subprocess
                 var code = Marshal.GetLastWin32Error();
                 throw new SubprocessException(new Win32Exception(code).Message, code);
             }
+            pipes.CloseChildEnds();
 
             // Start suspended so the tree is inside the job before it can spawn anything.
             job = Native.CreateJobObjectW(IntPtr.Zero, null);
