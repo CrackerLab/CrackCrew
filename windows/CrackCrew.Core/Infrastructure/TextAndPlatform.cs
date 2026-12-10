@@ -126,7 +126,37 @@ public static class NlTokenizer
 public static class TextExtensions
 {
     /// `String(decoding: data, as: UTF8.self)` — invalid bytes become U+FFFD.
-    public static string LenientUtf8(this byte[] data) => Encoding.UTF8.GetString(data);
+    ///
+    /// The CLI hosts on Chinese Windows do not all speak UTF-8: PowerShell writes redirected pipes
+    /// in the console OEM codepage (GBK, 936 on zh-CN), which the lenient UTF-8 decode would turn
+    /// into U+FFFD soup. When the UTF-8 pass produced replacement characters, retry with the OEM
+    /// codepage and keep whichever decode lost fewer characters. `CodePagesEncodingProvider` is
+    /// registered at startup for exactly this.
+    public static string LenientUtf8(this byte[] data)
+    {
+        var utf8 = Encoding.UTF8.GetString(data);
+        if (!utf8.Contains('\uFFFD')) return utf8;
+        try
+        {
+            // The machine's OEM code page — the console codepage redirected child output is written
+            // in (936 on zh-CN). The per-culture value can disagree with the machine locale.
+            var oem = Encoding.GetEncoding((int)Native.GetOEMCP()).GetString(data);
+            if (CountReplacements(oem) < CountReplacements(utf8)) return oem;
+        }
+        catch
+        {
+            // No codepage provider in this process (bare console without the registration) — keep
+            // the UTF-8 pass.
+        }
+        return utf8;
+    }
+
+    private static int CountReplacements(string text)
+    {
+        var count = 0;
+        foreach (var ch in text) if (ch == '\uFFFD') count++;
+        return count;
+    }
 
     /// Swift `lowercased()`.
     public static string Lowercased(this string text) => text.ToLowerInvariant();

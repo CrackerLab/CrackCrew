@@ -119,6 +119,9 @@ static class Program
         Environment.SetEnvironmentVariable("CRACKCREW_SKIP_AUTOMATIC_DISCOVERY", "1");
 
         // Tools print GBK on Chinese Windows; keep the console readable without extra packages.
+        // The app host registers the codepage provider for the same reason (App.OnStartup); core
+        // decodes fall back to it, so the check host must carry it too.
+        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
         Console.OutputEncoding = System.Text.Encoding.UTF8;
 
         var live = args.Contains("--live");

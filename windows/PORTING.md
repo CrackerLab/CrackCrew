@@ -11,7 +11,7 @@ windows/
   CrackCrew.Core      the port of Sources/GlassCrewCore — no UI types, testable from a console
   CrackCrew.App       the port of Sources/GlassCrew — WPF windows and controls
   CrackCrew.Checks    the port of Tests/GlassCrewTests — a console runner, same check style
-  scripts/            build.ps1 (app bundle), run-checks.ps1
+  scripts/            build_app.ps1 (app bundle), run-checks.ps1
 ```
 
 Nothing in `windows/` is used by the macOS build and nothing outside `windows/` is modified.
@@ -108,6 +108,12 @@ label; `.git` keeps a Medium label; Safe mode relabels the room Medium. Scope is
 outer sandbox applies to OpenCode and custom CLI members only, exactly as on macOS; `agy` and
 `codex` rely on their own sandbox flags; Turbo has no sandbox.
 
+One label timing note: integrity labels are applied per child launch and cannot be set on a
+`.git` directory that does not exist yet. The checkpoint engine creates the repo between launches,
+so it is labelled from the next launch on; a CLI that runs `git init` itself mid-session is only
+labelled at the next launch. Like the seatbelt profile this is a guardrail, not a security
+boundary.
+
 A write-restricted token was tried first — it maps onto the profile more literally — and rejected
 after measuring that Windows does not enforce it for file writes (a child holding one wrote to every
 location tested). Details are in the comment at the top of `WorkspaceSandbox.cs`.
@@ -140,7 +146,8 @@ Like the seatbelt profile this is a guardrail, not a security boundary: reads an
   tool use, usage reporting and prefix-cache hits all behave as on macOS in Safe and Auto mode.
   `agy`, `codex` and the OpenAI-compatible API driver are translated but were not available to run.
 - The custom-CLI host shell is PowerShell (`-NoProfile -NonInteractive -Command`) instead of
-  `/bin/zsh -c`; single-quote escaping is the same.
+  `/bin/zsh -c`. PowerShell doubles a literal apostrophe (`''`) where zsh uses the `'''` trick —
+  the port escapes per host, so prompts containing `'` survive either shell.
 
 ### Environment (`EnvironmentResolver.swift` → `EnvironmentResolver.cs`)
 

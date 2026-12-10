@@ -192,8 +192,11 @@ public static class Dates
     /// True when `later` is strictly after `earlier` (`later > earlier` on Date).
     public static bool IsAfter(this DateTimeOffset value, DateTimeOffset other) => value > other;
 
-    /// `Date.ISO8601FormatString` / `ISO8601DateFormatter` output.
-    public static string Iso8601(this DateTimeOffset value) => value.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'Z'", CultureInfo.InvariantCulture);
+    /// `Date.ISO8601FormatString` / `ISO8601DateFormatter` output — always UTC: the trailing Z is a
+    /// real zone marker, so convert first (formatting `DateTimeOffset.Now` verbatim would label the
+    /// local wall clock as UTC, shifting every legacy-payload repair by the UTC offset).
+    public static string Iso8601(this DateTimeOffset value)
+        => value.ToUniversalTime().ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'Z'", CultureInfo.InvariantCulture);
 
     public static DateTimeOffset StartOfDay(this DateTimeOffset value) => new(value.Year, value.Month, value.Day, 0, 0, 0, value.Offset);
 }

@@ -108,6 +108,11 @@ public static class WorkspaceSandbox
             SetLabel(plan.Directory, plan.Mode == ExecutionPermissionMode.Auto ? LowLabel : MediumLabel);
 
             var gitDirectory = Path.Combine(plan.Directory, ".git");
+            // Integrity labels are per-launch and cannot be set on a path that does not exist yet
+            // (the macOS seatbelt profile denies `.git` by path regardless). The checkpoint engine
+            // creates the repo between launches, so it is protected from the next launch on; a CLI
+            // that runs `git init` itself mid-session stays Low until then. A guardrail, not a
+            // boundary — same as on macOS.
             if (Directory.Exists(gitDirectory)) SetLabel(gitDirectory, MediumLabel);
 
             if (plan.Driver == DriverType.OpencodeCLI)
@@ -176,7 +181,9 @@ public static class WorkspaceSandbox
         }
         finally
         {
-            Native.FreeSid(sid);
+            // ConvertStringSidToSidW is documented to require LocalFree (FreeSid is for
+            // AllocateAndInitializeSid).
+            Native.LocalFree(sid);
         }
     }
 

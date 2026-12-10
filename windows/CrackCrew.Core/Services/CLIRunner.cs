@@ -452,8 +452,9 @@ public sealed class CLIRunner : AgentTurnRunning
 
             case DriverType.CustomCLI:
             {
-                // WIN: the custom-CLI host shell is PowerShell instead of `/bin/zsh -c`; the
-                // {{prompt}} single-quote escaping is unchanged.
+                // WIN: the custom-CLI host shell is PowerShell instead of `/bin/zsh -c`. PowerShell
+                // escapes a literal apostrophe by doubling it (''), not with the POSIX '\'' trick,
+                // which under PowerShell is a string terminator and parses as a parser error.
                 executablePath = "powershell.exe";
                 var template = agent.CustomCommandTemplate.Trim();
                 if (template.Length == 0)
@@ -464,9 +465,7 @@ public sealed class CLIRunner : AgentTurnRunning
                 {
                     return MissingBinaryResult("自定义 CLI 无法通过命令参数接收包含 NUL 的消息。请改用支持标准输入的成员。", start);
                 }
-                var escaped = prompt.Replace("'", "'\\''");
-                var cmd = template.Replace("{{prompt}}", "'" + escaped + "'");
-                // Use non-login -c so user ~/.zprofile `cd` statements never hijack canonicalWorkingDir
+                var cmd = CustomCliCommand(template, prompt);
                 arguments = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd];
                 break;
             }
@@ -1123,6 +1122,12 @@ public sealed class CLIRunner : AgentTurnRunning
         }
         return roots.ToList();
     }
+
+    /// `{{prompt}}` inside a PowerShell single-quoted literal: a literal apostrophe doubles (''),
+    /// while the POSIX trick of ending and re-opening the quote is a string terminator here.
+    /// Internal for the host-interop check.
+    internal static string CustomCliCommand(string template, string prompt)
+        => template.Replace("{{prompt}}", "'" + prompt.Replace("'", "''") + "'");
 
     private RunnerResult MissingBinaryResult(string message, DateTimeOffset start)
     {

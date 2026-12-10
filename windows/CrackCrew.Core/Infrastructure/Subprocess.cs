@@ -276,7 +276,7 @@ public static class Subprocess
             int count;
             while ((count = await reader.ReadAsync(buffer).ConfigureAwait(false)) > 0)
             {
-                sink(count == buffer.Length ? buffer : buffer[..count]);
+                sink(buffer[..count]); // always a fresh array — sinks may outlive this read (Swift copied too)
             }
         }
         catch (Exception error) when (error is IOException or ObjectDisposedException)
@@ -442,6 +442,13 @@ public static class Subprocess
 
         if (hasDirectory)
         {
+            if (!rooted)
+            {
+                // `toolsgy.exe` — resolve against the current directory first; combining the raw
+                // path with itself (`directory` = `toolsgy.exe`) never exists.
+                var relative = Path.GetFullPath(executable);
+                if (File.Exists(relative)) return Path.GetDirectoryName(relative) ?? "";
+            }
             var directory = rooted ? Path.GetDirectoryName(Path.GetFullPath(executable)) : executable;
             return FirstExisting(directory ?? "");
         }
