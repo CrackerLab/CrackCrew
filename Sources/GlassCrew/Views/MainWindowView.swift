@@ -565,6 +565,7 @@ struct MainWindowView: View {
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundColor(GlassTheme.textPrimary)
                                     .lineLimit(1)
+                                .frame(maxWidth: 140, alignment: .leading)
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.system(size: 8, weight: .semibold))
                                     .foregroundColor(GlassTheme.textTertiary)
@@ -585,6 +586,7 @@ struct MainWindowView: View {
                                 Text("\(roomCrew.count) 位成员")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(GlassTheme.textSecondary)
+                                    .lineLimit(1)
                                 Image(systemName: "plus.circle.fill")
                                     .font(.system(size: 10.5))
                                     .foregroundColor(GlassTheme.textTertiary)
@@ -601,6 +603,7 @@ struct MainWindowView: View {
                     .padding(.vertical, 3)
                     .liquidGlassCapsule(interactive: false)
                 }
+                .fixedSize(horizontal: true, vertical: false)
 
                 windowDragArea
 
