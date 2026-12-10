@@ -150,6 +150,14 @@ public static class QuitGuard
     public static async void SaveThenClose(Window window, CancelEventArgs e, OrchestratorStore store)
     {
         if (window.Tag is "saved") return;
+        // A save is already in flight (the user clicked the close box again): keep cancelling until
+        // it settles, then the deferred close below takes the window down.
+        if (window.Tag is "saving")
+        {
+            e.Cancel = true;
+            return;
+        }
+        window.Tag = "saving";
         e.Cancel = true;
         List<string> errors;
         try
@@ -158,6 +166,7 @@ public static class QuitGuard
         }
         catch (Exception error)
         {
+            window.Tag = null;
             store.CancelQuit();
             MessageBox.Show(window, error.Message, "CrackCrew", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
@@ -165,9 +174,13 @@ public static class QuitGuard
         if (errors.Count == 0 || Prompt(window, errors) == true)
         {
             window.Tag = "saved";
-            window.Close();
+            // Re-close from a fresh dispatcher turn. When PrepareToQuit completes synchronously the
+            // continuation is still inside the Closing callback, and Close() there throws
+            // "cannot call Close while the window is closing".
+            window.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, () => window.Close());
             return;
         }
+        window.Tag = null;
         store.CancelQuit();
     }
 
