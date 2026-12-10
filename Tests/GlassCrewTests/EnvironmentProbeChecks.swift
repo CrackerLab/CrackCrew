@@ -1,8 +1,10 @@
 import Darwin
 import Foundation
+import Testing
+@testable import GlassCrewCore
 
 extension StabilityTests {
-    func testHostAgentEnvironmentIsRemovedFromChildProcesses() throws {
+    @Test func testHostAgentEnvironmentIsRemovedFromChildProcesses() throws {
         let root = try fixture()
         let hostKeys = [
             "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
@@ -43,7 +45,7 @@ extension StabilityTests {
         check(resolved["PATH"]?.split(separator: ":").contains("/crackcrew-fixture-bin") == true)
     }
 
-    func testShellEnvironmentReturnsAfterCompleteOutput() throws {
+    @Test func testShellEnvironmentReturnsAfterCompleteOutput() throws {
         let root = try fixture()
         let dotProfile = root.appendingPathComponent(".zprofile")
         let script = """
@@ -65,7 +67,7 @@ extension StabilityTests {
         check(elapsed < .milliseconds(500))
     }
 
-    func testShellEnvironmentHasTotalDeadline() throws {
+    @Test func testShellEnvironmentHasTotalDeadline() throws {
         let root = try fixture()
         let dotProfile = root.appendingPathComponent(".zprofile")
         let script = """

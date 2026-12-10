@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 
 /// Implicit Dynamic Island for active supervisor review + progressive-disclosure Watchdog HUD.
 /// Renders ZERO height, ZERO chrome, and ZERO timer wakeups when idle.

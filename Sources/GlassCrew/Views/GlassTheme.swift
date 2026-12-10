@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import AppKit
 
 // MARK: - Appearance Mode (System / Light / Dark)

@@ -3,14 +3,14 @@ import SwiftUI
 
 // MARK: - Execution Permission & Sandbox Tier
 
-enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable {
+public enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case safe   // Read-only plan mode + OS sandbox (Default)
     case auto   // Workspace-write OS sandbox + auto-approve inside task dir (Recommended default)
     case turbo  // Unsandboxed full access (Explicit user opt-in)
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var shortTitle: String {
+    public var shortTitle: String {
         switch self {
         case .safe: return "安全"
         case .auto: return "自动"
@@ -18,7 +18,7 @@ enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var badgeSubtitle: String {
+    public var badgeSubtitle: String {
         switch self {
         case .safe: return "Default · 只读沙盒"
         case .auto: return "Auto · 任务目录沙盒"
@@ -26,7 +26,7 @@ enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var description: String {
+    public var description: String {
         switch self {
         case .safe: return "只读分析、出方案与审稿，不修改文件、不执行破坏性命令。"
         case .auto: return "锁死在当前任务子目录沙盒内自动放行读写，适合日常协作与夜间挂机。"
@@ -34,7 +34,7 @@ enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var iconName: String {
+    public var iconName: String {
         switch self {
         case .safe: return "lock.shield"
         case .auto: return "checkmark.shield"
@@ -45,16 +45,16 @@ enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable {
 
 // MARK: - Driver & Agent Configuration
 
-enum DriverType: String, Codable, CaseIterable, Identifiable {
+public enum DriverType: String, Codable, CaseIterable, Identifiable, Sendable {
     case agyCLI = "agy_cli"
     case codexCLI = "codex_cli"
     case opencodeCLI = "opencode_cli"
     case customCLI = "custom_cli"
     case openAIAPI = "openai_api"
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .agyCLI: return "Antigravity CLI (agy)"
         case .codexCLI: return "Codex CLI (codex)"
@@ -64,7 +64,7 @@ enum DriverType: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var shortBadge: String {
+    public var shortBadge: String {
         switch self {
         case .agyCLI: return "agy"
         case .codexCLI: return "codex"
@@ -74,7 +74,7 @@ enum DriverType: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var isMonitoredByQuotaView: Bool {
+    public var isMonitoredByQuotaView: Bool {
         switch self {
         case .agyCLI, .codexCLI, .opencodeCLI: return true
         case .customCLI, .openAIAPI: return false
@@ -83,7 +83,7 @@ enum DriverType: String, Codable, CaseIterable, Identifiable {
 }
 
 /// Authentic macOS Dark Mode Apple HIG system accents (preserving legacy raw values for state.json compatibility).
-enum AgentAccent: String, Codable, CaseIterable, Identifiable {
+public enum AgentAccent: String, Codable, CaseIterable, Identifiable, Sendable {
     case cyan
     case emerald
     case indigo
@@ -91,9 +91,9 @@ enum AgentAccent: String, Codable, CaseIterable, Identifiable {
     case rose
     case purple
 
-    var id: String { rawValue }
+    public var id: String { rawValue }
 
-    var color: Color {
+    public var color: Color {
         switch self {
         case .cyan:    return Color(red: 0.039, green: 0.518, blue: 1.000) // Apple System Blue (#0A84FF)
         case .emerald: return Color(red: 0.188, green: 0.820, blue: 0.345) // Apple System Green (#30D158)
@@ -104,7 +104,7 @@ enum AgentAccent: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .cyan: return "海蓝"
         case .emerald: return "森绿"
@@ -116,31 +116,52 @@ enum AgentAccent: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-struct AgentConfig: Identifiable, Codable, Equatable {
-    var id: String
-    var name: String              // Display name, e.g. "Neon", "GPT 6.2", "DeepSeek"
-    var handle: String            // @handle without @, e.g. "neon", "gpt", "deepseek"
-    var roleSummary: String       // Short capability label for orchestrator routing
-    var driver: DriverType
-    var binaryPath: String        // Optional override; empty = auto-resolve
-    var modelId: String           // e.g. "gemini-4-neon-high", "", "deepseek/deepseek-chat"
-    var reasoningEffort: String? = nil // Optional override: "low", "medium", "high", "xhigh", "max", "ultra"
-    var apiBaseURL: String        // Only for openAIAPI
-    var apiKey: String            // Only for openAIAPI
-    var customCommandTemplate: String // Only for customCLI, supports {{prompt}}
-    var accent: AgentAccent
-    var canBeOrchestrator: Bool
-    var isEnabled: Bool
-    var isFreeBuiltin: Bool? = nil
+public struct AgentConfig: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String              // Display name, e.g. "Neon", "GPT 6.2", "DeepSeek"
+    public var handle: String            // @handle without @, e.g. "neon", "gpt", "deepseek"
+    public var roleSummary: String       // Short capability label for orchestrator routing
+    public var driver: DriverType
+    public var binaryPath: String        // Optional override; empty = auto-resolve
+    public var modelId: String           // e.g. "gemini-4-neon-high", "", "deepseek/deepseek-chat"
+    public var reasoningEffort: String? = nil // Optional override: "low", "medium", "high", "xhigh", "max", "ultra"
+    public var apiBaseURL: String        // Only for openAIAPI
+    public var apiKey: String            // Only for openAIAPI
+    public var customCommandTemplate: String // Only for customCLI, supports {{prompt}}
+    public var accent: AgentAccent
+    public var canBeOrchestrator: Bool
+    public var isEnabled: Bool
+    public var isFreeBuiltin: Bool? = nil
+
+    public init(id: String, name: String, handle: String, roleSummary: String, driver: DriverType,
+                binaryPath: String, modelId: String, reasoningEffort: String? = nil, apiBaseURL: String,
+                apiKey: String, customCommandTemplate: String, accent: AgentAccent,
+                canBeOrchestrator: Bool, isEnabled: Bool, isFreeBuiltin: Bool? = nil) {
+        self.id = id
+        self.name = name
+        self.handle = handle
+        self.roleSummary = roleSummary
+        self.driver = driver
+        self.binaryPath = binaryPath
+        self.modelId = modelId
+        self.reasoningEffort = reasoningEffort
+        self.apiBaseURL = apiBaseURL
+        self.apiKey = apiKey
+        self.customCommandTemplate = customCommandTemplate
+        self.accent = accent
+        self.canBeOrchestrator = canBeOrchestrator
+        self.isEnabled = isEnabled
+        self.isFreeBuiltin = isFreeBuiltin
+    }
 
     /// Identifies built-in zero-cost OpenCode free-tier members so UI selectors can fold them neatly by default.
-    var isFreePoolAgent: Bool {
+    public var isFreePoolAgent: Bool {
         if isFreeBuiltin == true { return true }
         if id.hasPrefix("free-") { return true }
         return driver == .opencodeCLI && modelId.lowercased().hasPrefix("opencode/")
     }
 
-    static func defaultRoster() -> [AgentConfig] {
+    public static func defaultRoster() -> [AgentConfig] {
         [
             AgentConfig(
                 id: "neon",
@@ -191,7 +212,7 @@ struct AgentConfig: Identifiable, Codable, Equatable {
     }
 
     /// All 12 verified zero-cost built-in OpenCode Zen free models (zero extra login or API key needed).
-    static func builtInFreeRoster() -> [AgentConfig] {
+    public static func builtInFreeRoster() -> [AgentConfig] {
         let specs: [(id: String, name: String, handle: String, modelId: String, role: String, accent: AgentAccent)] = [
             ("free-ds-41", "DeepSeek 4.1 Free", "dsfree", "opencode/deepseek-v4.1-flash-free", "免费极速 · 综合问答与初稿", .indigo),
             ("free-mimo-26", "MiMo 2.6 Free", "mimo", "opencode/mimo-v2.6-flash-free", "免费极速 · 轻量推理与文案", .cyan),
@@ -231,37 +252,37 @@ struct AgentConfig: Identifiable, Codable, Equatable {
 
 // MARK: - Runtime Agent Status & Implicit Active Review
 
-enum AgentRuntimeState: Equatable {
+public enum AgentRuntimeState: Equatable, Sendable {
     case idle
     case thinking(startedAt: Date, latestActivity: String)
     case rateLimited(retryAt: Date?, detail: String)
     case error(String)
 
-    var isBusy: Bool {
+    public var isBusy: Bool {
         if case .thinking = self { return true }
         return false
     }
 }
 
-enum ReviewKind: String, Codable, Equatable {
+public enum ReviewKind: String, Codable, Equatable, Sendable {
     case explicitReview   // Explicit peer review / audit request in chat (e.g. "@gpt 审查 @neon")
     case watchdogCheckup  // Periodic Watchdog health inspection
 }
 
 /// Implicit Dynamic Island review state — non-nil ONLY while a supervisor is actively reviewing or auditing.
-struct ActiveReviewState: Identifiable, Equatable {
-    var id: UUID = UUID()
-    var roomId: UUID
-    var kind: ReviewKind
-    var supervisorAgentId: String
-    var supervisorName: String
-    var targetAgentId: String?
-    var targetName: String
-    var accent: AgentAccent
-    var stageLabel: String
-    var startedAt: Date = Date()
+public struct ActiveReviewState: Identifiable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var roomId: UUID
+    public var kind: ReviewKind
+    public var supervisorAgentId: String
+    public var supervisorName: String
+    public var targetAgentId: String?
+    public var targetName: String
+    public var accent: AgentAccent
+    public var stageLabel: String
+    public var startedAt: Date = Date()
 
-    var headline: String {
+    public var headline: String {
         switch kind {
         case .explicitReview:
             return "\(supervisorName) 正在审查 \(targetName)"
@@ -273,24 +294,24 @@ struct ActiveReviewState: Identifiable, Equatable {
 
 // MARK: - Chat Messages & Artifacts
 
-enum MessageSenderType: String, Codable {
+public enum MessageSenderType: String, Codable, Sendable {
     case user
     case agent
     case system
     case watchdog
 }
 
-struct ToolActivity: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var label: String
-    var timestamp: Date = Date()
+public struct ToolActivity: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var label: String
+    public var timestamp: Date = Date()
 }
 
-struct FileCardItem: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var fileName: String
-    var relativePath: String
-    var sizeBytes: Int64
+public struct FileCardItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var fileName: String
+    public var relativePath: String
+    public var sizeBytes: Int64
 }
 
 struct RelayDirective: Codable, Equatable {
@@ -298,122 +319,122 @@ struct RelayDirective: Codable, Equatable {
     var instruction: String
 }
 
-struct TokenUsageSnapshot: Codable, Equatable {
+public struct TokenUsageSnapshot: Codable, Equatable, Sendable {
     /// Total prompt input tokens (normalized to ALWAYS include `cacheReadTokens`).
-    var inputTokens: Int = 0
+    public var inputTokens: Int = 0
     /// Completion output tokens.
-    var outputTokens: Int = 0
+    public var outputTokens: Int = 0
     /// Reasoning / thinking tokens (subset or extra reported by CLI).
-    var thinkingTokens: Int = 0
+    public var thinkingTokens: Int = 0
     /// Prompt tokens served from provider prefix cache.
-    var cacheReadTokens: Int = 0
+    public var cacheReadTokens: Int = 0
     /// Prompt tokens written into cache (when reported separately, e.g. OpenCode/Anthropic).
-    var cacheWriteTokens: Int = 0
+    public var cacheWriteTokens: Int = 0
     /// Total billed/counted tokens.
-    var totalTokens: Int = 0
+    public var totalTokens: Int = 0
     /// Optional provider-reported USD cost.
-    var costUSD: Double? = nil
+    public var costUSD: Double? = nil
 
-    var uncachedInputTokens: Int {
+    public var uncachedInputTokens: Int {
         max(0, inputTokens - cacheReadTokens)
     }
 
     /// Fraction in 0...1 representing prompt cache hit ratio (`cacheRead / input`).
-    var cacheHitRate: Double {
+    public var cacheHitRate: Double {
         guard inputTokens > 0 else { return 0 }
         return min(1.0, max(0.0, Double(cacheReadTokens) / Double(inputTokens)))
     }
 
-    var effectiveTotalTokens: Int {
+    public var effectiveTotalTokens: Int {
         if totalTokens > 0 { return totalTokens }
         return inputTokens + outputTokens
     }
 
-    var hasData: Bool {
+    public var hasData: Bool {
         effectiveTotalTokens > 0 || inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0
     }
 }
 
-enum UsagePurpose: String, Codable {
+public enum UsagePurpose: String, Codable, Sendable {
     case conversation, title, compression, watchdog, watchdogRestart
 }
 
-struct UsageLedgerEntry: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var timestamp: Date = Date()
-    var roomId: UUID
-    var roomTitle: String
-    var agentId: String
-    var agentName: String
-    var driver: DriverType
-    var modelId: String
-    var usage: TokenUsageSnapshot
-    var durationSeconds: Double
-    var isFreePool: Bool = false
-    var purpose: UsagePurpose? = nil
-    var usageReported: Bool? = nil
+public struct UsageLedgerEntry: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var timestamp: Date = Date()
+    public var roomId: UUID
+    public var roomTitle: String
+    public var agentId: String
+    public var agentName: String
+    public var driver: DriverType
+    public var modelId: String
+    public var usage: TokenUsageSnapshot
+    public var durationSeconds: Double
+    public var isFreePool: Bool = false
+    public var purpose: UsagePurpose? = nil
+    public var usageReported: Bool? = nil
 }
 
-struct ChatMessage: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var senderType: MessageSenderType
-    var agentId: String?
-    var senderName: String
-    var content: String
-    var thinkingContent: String? = nil
-    var activities: [ToolActivity] = []
-    var fileCards: [FileCardItem] = []
-    var relayTarget: String?
-    var isStreaming: Bool = false
-    var isError: Bool = false
-    var timestamp: Date = Date()
-    var durationSeconds: Double?
-    var resolvedModel: String? = nil
-    var resolvedReasoningEffort: String? = nil
-    var usage: TokenUsageSnapshot? = nil
-    var sourceUserMessageID: UUID? = nil
+public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var senderType: MessageSenderType
+    public var agentId: String?
+    public var senderName: String
+    public var content: String
+    public var thinkingContent: String? = nil
+    public var activities: [ToolActivity] = []
+    public var fileCards: [FileCardItem] = []
+    public var relayTarget: String?
+    public var isStreaming: Bool = false
+    public var isError: Bool = false
+    public var timestamp: Date = Date()
+    public var durationSeconds: Double?
+    public var resolvedModel: String? = nil
+    public var resolvedReasoningEffort: String? = nil
+    public var usage: TokenUsageSnapshot? = nil
+    public var sourceUserMessageID: UUID? = nil
     var workspaceChanges: [ReviewFileChange]? = nil
     var reviewReceipt: ReviewReceipt? = nil
 }
 
 // MARK: - Watchdog Configuration & State
 
-struct WatchdogConfig: Codable, Equatable {
-    var isEnabled: Bool = false
-    var targetAgentId: String
-    var supervisorAgentId: String
-    var intervalMinutes: Int = 60
-    var maxRestarts: Int = 3
-    var restartsUsed: Int = 0
-    var originalGoal: String = ""
-    var lastCheckAt: Date?
-    var nextCheckAt: Date?
-    var lastVerdict: String?
-    var localFirst: Bool? = nil
+public struct WatchdogConfig: Codable, Equatable, Sendable {
+    public var isEnabled: Bool = false
+    public var targetAgentId: String
+    public var supervisorAgentId: String
+    public var intervalMinutes: Int = 60
+    public var maxRestarts: Int = 3
+    public var restartsUsed: Int = 0
+    public var originalGoal: String = ""
+    public var lastCheckAt: Date?
+    public var nextCheckAt: Date?
+    public var lastVerdict: String?
+    public var localFirst: Bool? = nil
 }
 
-struct PendingWatchdogProposal: Identifiable, Equatable {
-    var id: UUID = UUID()
-    let roomId: UUID
-    var targetAgentId: String
-    var targetName: String
-    var supervisorAgentId: String
-    var supervisorName: String
-    var intervalMinutes: Int
-    var maxRestarts: Int = 3
-    var goal: String
+public struct PendingWatchdogProposal: Identifiable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public let roomId: UUID
+    public var targetAgentId: String
+    public var targetName: String
+    public var supervisorAgentId: String
+    public var supervisorName: String
+    public var intervalMinutes: Int
+    public var maxRestarts: Int = 3
+    public var goal: String
 }
 
-struct RoomContextMetrics: Equatable {
-    var estimatedTokens: Int
-    var activeMessageCount: Int
+public struct RoomContextMetrics: Equatable, Sendable {
+    public var estimatedTokens: Int
+    public var activeMessageCount: Int
 
     /// Implicit display threshold: stays 100% hidden on short chats; surfaces subtly once context gets heavy.
-    var shouldSurfaceHint: Bool {
+    public var shouldSurfaceHint: Bool {
         estimatedTokens >= 12_000 || activeMessageCount >= 16
     }
 
-    var formattedTokens: String {
+    public var formattedTokens: String {
         if estimatedTokens < 1000 {
             return "\(estimatedTokens)"
         }
@@ -423,19 +444,19 @@ struct RoomContextMetrics: Equatable {
 
 // MARK: - Task Plan / Floating Todo List (Implicit Multi-Step Progress Board)
 
-enum TodoItemStatus: String, Codable, Equatable {
+public enum TodoItemStatus: String, Codable, Equatable, Sendable {
     case pending
     case inProgress
     case done
 }
 
-struct TaskTodoItem: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var title: String
-    var status: TodoItemStatus = .pending
-    var assigneeHandle: String? = nil
+public struct TaskTodoItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var title: String
+    public var status: TodoItemStatus = .pending
+    public var assigneeHandle: String? = nil
 
-    static func merging(_ incoming: [Self], into existing: [Self], replacingPlan: Bool) -> [Self] {
+    public static func merging(_ incoming: [Self], into existing: [Self], replacingPlan: Bool) -> [Self] {
         var plan = replacingPlan ? [] : existing
         var matched = Set<UUID>()
         for var step in incoming {
@@ -468,22 +489,22 @@ struct CheckpointChatTurn: Codable, Equatable {
     let todosAfter: [TaskTodoItem]?
 }
 
-struct TaskRoom: Identifiable, Codable, Equatable {
-    var id: UUID = UUID()
-    var title: String
-    var folderName: String
-    var createdAt: Date = Date()
-    var updatedAt: Date = Date()
-    var messages: [ChatMessage] = []
-    var agentSessions: [String: String] = [:] // agentId -> CLI session/conversation ID
-    var watchdog: WatchdogConfig?
-    var snapshotCount: Int = 0
-    var compressedUpToCount: Int? = nil
-    var verifiedCompressionThrough: Int? = nil
-    var verifiedCompressionBrief: String? = nil
-    var memberIds: [String]? = nil // Per-room group roster (nil = all enabled agents for backwards compatibility)
-    var hasAutoTitled: Bool? = nil // True once background auto-title summarization has run
-    var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)
+public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID = UUID()
+    public var title: String
+    public var folderName: String
+    public var createdAt: Date = Date()
+    public var updatedAt: Date = Date()
+    public var messages: [ChatMessage] = []
+    public var agentSessions: [String: String] = [:] // agentId -> CLI session/conversation ID
+    public var watchdog: WatchdogConfig?
+    public var snapshotCount: Int = 0
+    public var compressedUpToCount: Int? = nil
+    public var verifiedCompressionThrough: Int? = nil
+    public var verifiedCompressionBrief: String? = nil
+    public var memberIds: [String]? = nil // Per-room group roster (nil = all enabled agents for backwards compatibility)
+    public var hasAutoTitled: Bool? = nil // True once background auto-title summarization has run
+    public var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)
     var checkpointTurns: [UUID: CheckpointChatTurn]? = nil
     var lastAppliedUndo: String? = nil
 }
@@ -527,7 +548,7 @@ struct RunnerResult {
 // MARK: - Resilient Forward/Backward-Compatible Decoders (Never Fail Old Databases on Schema Evolution)
 
 extension AgentConfig {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? id
@@ -548,7 +569,7 @@ extension AgentConfig {
 }
 
 extension TokenUsageSnapshot {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0
         outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0
@@ -561,7 +582,7 @@ extension TokenUsageSnapshot {
 }
 
 extension UsageLedgerEntry {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
@@ -580,7 +601,7 @@ extension UsageLedgerEntry {
 }
 
 extension ChatMessage {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         senderType = try c.decodeIfPresent(MessageSenderType.self, forKey: .senderType) ?? .system
@@ -605,7 +626,7 @@ extension ChatMessage {
 }
 
 extension WatchdogConfig {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
         targetAgentId = try c.decodeIfPresent(String.self, forKey: .targetAgentId) ?? ""
@@ -622,7 +643,7 @@ extension WatchdogConfig {
 }
 
 extension TaskRoom {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新任务"

@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - name: Run local regression checks
+      - name: Run Swift Testing regressions
         run: bash scripts/run-regression-checks.sh
       - name: Build app
         run: swift build -c release

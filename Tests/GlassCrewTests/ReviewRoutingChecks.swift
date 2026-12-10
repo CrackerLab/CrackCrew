@@ -1,7 +1,9 @@
 import Foundation
+import Testing
+@testable import GlassCrewCore
 
 extension StabilityTests {
-    @MainActor func testReviewDoesNotInterceptWorkspaceActions() {
+    @Test func testReviewDoesNotInterceptWorkspaceActions() {
         var reviewer = AgentConfig.defaultRoster()[0]
         reviewer.id = "checkpoint-author"
         reviewer.handle = "checkpoint-author"
@@ -25,8 +27,10 @@ extension StabilityTests {
     }
 
     @MainActor
-    func testReviewEvidenceUsesActualChangedPaths() async throws {
-        let store = OrchestratorStore()
+    @Test func testReviewEvidenceUsesActualChangedPaths() async throws {
+        let workspace = WorkspaceManager(rootOverride: try fixture())
+        let store = OrchestratorStore(workspace: workspace, galaxy: GalaxyRAGEngine(workspace: workspace),
+                                      runner: CLIRunner(), skipAutomaticDiscovery: true)
         try await waitForReviewFixture { !store.isLoadingData }
         var writer = AgentConfig.defaultRoster()[0]
         writer.id = "evidence-writer"
@@ -49,7 +53,7 @@ extension StabilityTests {
         store.selectPermissionMode(.auto)
         let room = store.createNewRoom(title: "Review evidence fixture", customMemberIds: [writer.id, reviewer.id])
         store.rooms[0].hasAutoTitled = true
-        let directory = await WorkspaceManager.shared.ensureRoomReady(for: room, agents: [writer, reviewer])
+        let directory = await workspace.ensureRoomReady(for: room, agents: [writer, reviewer])
         try Data("old".utf8).write(to: directory.appendingPathComponent("updated.md"))
         try Data("old".utf8).write(to: directory.appendingPathComponent("obsolete.md"))
         try Data("reference".utf8).write(to: directory.appendingPathComponent("unrelated.md"))

@@ -38,15 +38,15 @@ final class PendingChatEvents: Sendable {
 }
 
 @MainActor
-final class LiveChatMessage: ObservableObject {
+public final class LiveChatMessage: ObservableObject {
     let roomId: UUID
-    let startedAt: Date
-    @Published private(set) var message: ChatMessage
-    @Published private(set) var lastEventAt: Date
-    @Published private(set) var firstStreamAt: Date?
-    @Published private(set) var streamedChars: Int = 0
-    @Published private(set) var liveThinkingTokens: Int = 0
-    @Published private(set) var liveOutputTokens: Int = 0
+    public let startedAt: Date
+    @Published public private(set) var message: ChatMessage
+    @Published public private(set) var lastEventAt: Date
+    @Published public private(set) var firstStreamAt: Date?
+    @Published public private(set) var streamedChars: Int = 0
+    @Published public private(set) var liveThinkingTokens: Int = 0
+    @Published public private(set) var liveOutputTokens: Int = 0
 
     init(_ message: ChatMessage, roomId: UUID, startedAt: Date = Date()) {
         self.message = message
@@ -94,7 +94,7 @@ final class LiveChatMessage: ObservableObject {
     }
 
     /// Estimated real-time token/sec throughput once thinking or answer streaming has started.
-    func estimatedTokensPerSecond(at now: Date) -> Double? {
+    public func estimatedTokensPerSecond(at now: Date) -> Double? {
         guard let first = firstStreamAt else { return nil }
         let span = max(0.6, now.timeIntervalSince(first))
         let reportedTokens = liveOutputTokens + liveThinkingTokens

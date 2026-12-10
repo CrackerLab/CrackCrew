@@ -164,7 +164,7 @@ final class WatchdogService {
         // Never hijack a multi-step collaboration / creation / editing workflow into a read-only single-turn review!
         guard mentionedAgents.count <= 2 else { return nil }
         let knownHandles = Set(allAgents.filter(\.isEnabled).map { $0.handle.lowercased() })
-        if WorkspaceManager.extractNaturalNumberedPlan(from: text, knownHandles: knownHandles).count >= 2 {
+        if ControlProtocolParser.extractNaturalNumberedPlan(from: text, knownHandles: knownHandles).count >= 2 {
             return nil
         }
         let writeOrCreateKeywords = [

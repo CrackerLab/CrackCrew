@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 
 struct LiveMessageBubble: View {
     @ObservedObject var live: LiveChatMessage

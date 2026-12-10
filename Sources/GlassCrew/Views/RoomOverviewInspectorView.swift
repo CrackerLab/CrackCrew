@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import AppKit
 
 /// Codex / Antigravity-inspired slide-out Task Overview Inspector (⌘I).

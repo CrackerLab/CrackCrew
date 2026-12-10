@@ -5,8 +5,8 @@
 <h1 align="center">CrackCrew</h1>
 
 <p align="center">
-  <strong>把你电脑上的多个 AI CLI 装进一个像 iMessage 一样顺手的原生 macOS 协作群聊。</strong><br/>
-  <sub>A lightweight native macOS SwiftUI multi-model CLI group-chat workspace — orchestrate <code>agy</code>, <code>codex</code>, <code>opencode</code> & compatible APIs around one shared folder.</sub>
+  <strong>多模型 AI 群聊与本地多 Agent 协作桌面应用——把 Claude、GPT、Gemini、DeepSeek 拉进像 iMessage / 飞书 / 微信一样的协作群，共用一个文件夹接力干活。</strong><br/>
+  <sub>Multi-agent group chat desktop app for Claude, GPT, Gemini, DeepSeek & local coding agents — an iMessage / Slack / Feishu-style AI team chat sharing one local folder, memory, and skills (local-first, native macOS).</sub>
 </p>
 
 <p align="center">
@@ -28,15 +28,25 @@
 
 ## 为什么做 CrackCrew？
 
-你可能同时在用 **Antigravity (`agy`)**、**Codex (`codex`)**、**OpenCode (`opencode`)** 或各种 API 模型：
-- 有的擅长联网调研与方案审美，有的擅长严谨审计与代码排错，有的便宜极速适合起草初稿；
-- 但在终端里来回切窗口、复制粘贴上下文、互相同步文件非常割裂。
+如果你正在找一款**多模型群聊 / 多 Agent 协作桌面应用**，希望像在微信、飞书、Slack 或 iMessage 里拉工作群一样，让 **Claude、GPT、Gemini、DeepSeek** 等多个 AI 同时为你干活：
+- 有的模型擅长联网调研与方案审美，有的擅长严谨代码审计与排错，有的免费极速适合起草初稿；
+- 但平时在多个网页窗口和终端 CLI（**Codex (`codex`)**、**Antigravity (`agy`)**、**OpenCode (`opencode`)** 等）之间来回切换、手动复制粘贴上下文、同步本地文件非常割裂。
 
-**CrackCrew** 是一个 **100% 本地运行、零第三方后端、原生 SwiftUI 编译** 的 macOS 轻量桌面工作台：
-它把你的多个本机 AI CLI 拉进同一个「任务群」，共用一个隔离任务文件夹、共享记忆库与 Skill 库，像跟几位各有所长的真实同事拉群干活一样——**你只管提需求，总控拆步、同事接力、产出直接落盘成可点击的文件卡片。**
+**CrackCrew** 是一个 **100% 本地运行、零第三方后端** 的多模型 AI 群聊工作台（原生 macOS SwiftUI 编译）：
+它把你本机已登录的多个 AI Agent 和兼容 API 拉进同一个「任务群」，共用一个隔离任务文件夹、共享长期记忆（`MEMORY.md`）与共享 Skill 库，像跟几位各有所长的真实同事拉群协作一样——**你只管像平时聊天一样提需求或 `@` 某位成员，总控拆步、同事接力、互相审阅，产出直接落盘成可点击的文件卡片。**
 
 > **核心理念：线性星型总控（Star Orchestration）**  
-> 与其让多个 Agent 无序并行改崩同一份文件，不如由一位随时可切换的「总控」拆解步骤，各家模型围绕同一工作区按序接力、互相审阅，稳、省额度、且每一步都可追溯撤回。
+> 与其让多个 Agent 无序并行改崩同一份文件，不如由一位随时可切换的「总控」拆解步骤，各家模型围绕同一工作区按序接力、互相审阅，稳、省额度、且每一步都可预览并撤回。
+
+---
+
+## Overview (English)
+
+**CrackCrew** is an open-source, **local-first multi-agent group chat app** (native macOS). Instead of juggling separate tabs or terminals for **Claude, GPT (Codex), Gemini (Antigravity), DeepSeek, OpenCode, or OpenAI-compatible APIs**, CrackCrew puts your AI models into one **iMessage / Slack / Feishu-style group chat** backed by a shared local task folder:
+
+- **One room, one shared workspace**: `@mention` models to collaborate, delegate, or cross-review files, docs, and code with a switchable lead orchestrator and structured handoffs (`[[NEXT]]`, implicit Todo board).
+- **Safe & reversible by default**: OS-level sandboxing (`Safe` / `Auto` / `Full`), silent local Git checkpoints with one-click file/turn rollback preview, and zero cloud backend or telemetry.
+- **Built-in observability & local memory**: collapsible thinking chains, real billing-grade token/cache-hit analytics (`⌘U`), shared `MEMORY.md` & Agent Skills, and an offline hybrid SQLite FTS5 + vector + PageRank knowledge graph (`⌘G`).
 
 ---
 
@@ -116,6 +126,10 @@ bash scripts/build_app.sh
 open CrackCrew.app
 ```
 
+使用 `swift test` 运行隔离回归。也可以通过 `bash scripts/run-regression-checks.sh --filter <测试名称>` 单独运行测试。
+
+如果使用 Command Line Tools 时提示找不到 `Testing`，可用 `bash scripts/run-regression-checks.sh` 补齐该工具链的框架搜索路径。
+
 > 可选：如果想让所有模型（包括 OpenCode 免费模型）都能直接读写并生成规范中文排版的 PDF / Word / Excel / PPT，可将 [`starter-skills/`](starter-skills/) 复制到 `~/CrackCrew/Skills/` 并安装轻量隔离文档依赖：
 > ```bash
 > cp -R starter-skills/* ~/CrackCrew/Skills/
@@ -139,6 +153,7 @@ open CrackCrew.app
 9. **v0.6.4 任务摘要视图、检查点回退与架构根治**：新增零额外 Token 右侧任务摘要面板（`⌘I`）、带文件预览的双模式检查点回退（`↩`）与星图强刷、1:1 iMessage 混合居中群头与宽屏贴边气泡、全模型持久化容错解码器、OpenCode `--pure` 极速纯净启动与复核判定收紧。
 10. **v0.6.5 回退与协作稳定性**：检查点隔离 Git 暂存区，回退前核对文件与权限。接力保持各自的请求上下文，新增本地数据写入保护和文件清单缓存。
 11. **v0.6.6 窗口交互与审阅改进**：窗口拖拽限于顶栏留白，关键控件支持激活首击。更新审阅证据契约，启用 Swift 6 并发检查。
+12. **v0.7.0 紧凑顶栏与核心架构拆分**：恢复顶栏布局，将应用界面与 `GlassCrewCore` 分离。使用 `swift test` 运行隔离回归，加入 CLI 登录提示和接力冷却。
 
 ---
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -37,6 +38,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureMainWindow() {
         DispatchQueue.main.async {
             let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
+            window?.titleVisibility = .hidden
+            window?.titlebarAppearsTransparent = true
+            window?.minSize = NSSize(width: 820, height: 560)
             window?.isMovableByWindowBackground = false
             NSApp.activate()
             window?.makeKeyAndOrderFront(nil)

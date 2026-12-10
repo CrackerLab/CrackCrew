@@ -1,13 +1,18 @@
 import Foundation
+import Testing
+@testable import GlassCrewCore
 
-enum HandoffRegressionChecks {
+@Suite(.serialized)
+@MainActor
+struct HandoffRegressionChecks {
     enum Failure: Error {
         case failed(String)
     }
 
-    @MainActor
-    static func run() async throws {
-        let store = OrchestratorStore()
+    private func makeStore(in root: URL) async throws -> (OrchestratorStore, WorkspaceManager, AgentConfig, AgentConfig) {
+        let workspace = WorkspaceManager(rootOverride: root)
+        let store = OrchestratorStore(workspace: workspace, galaxy: GalaxyRAGEngine(workspace: workspace),
+                                      runner: CLIRunner(), skipAutomaticDiscovery: true)
         try await wait { !store.isLoadingData }
         var one = AgentConfig.defaultRoster()[0]
         one.id = "handoff-one"
@@ -28,6 +33,13 @@ enum HandoffRegressionChecks {
         store.agents = [one, two]
         store.activeOrchestratorId = one.id
         store.selectPermissionMode(.safe)
+        return (store, workspace, one, two)
+    }
+
+    @Test func queuedHandoffsRetainCausalContext() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, _, one, _) = try await makeStore(in: root)
         _ = store.createNewRoom(title: "Handoff ordering", customMemberIds: [one.id])
         store.rooms[0].hasAutoTitled = true
         store.sendUserMessage("@one FIRST_MARKER 编写天气提醒")
@@ -35,8 +47,13 @@ enum HandoffRegressionChecks {
         try await wait { !store.anyAgentBusyInCurrentRoom }
         let replies = store.currentRoom?.messages.filter { $0.agentId == one.id }.map(\.content)
         guard replies == ["first-once", "second-saw-prior"] else { throw Failure.failed("Queued prompts lost ordering or duplicated the request: \(String(describing: replies))") }
-        print("PASS queued handoffs retain causal context without repeating the current request")
+        await store.prepareToQuit()
+    }
 
+    @Test func relaysRespectMarkdownAndRoomMembership() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, _, one, two) = try await makeStore(in: root)
         _ = store.createNewRoom(title: "Handoff quoting", customMemberIds: [one.id, two.id])
         store.rooms[0].hasAutoTitled = true
         store.agents[0].customCommandTemplate = "printf '%s\\n' '仅解释协议' '~~~text' '[[NEXT: @two | 这是普通示例]]' '~~~'"
@@ -66,8 +83,13 @@ enum HandoffRegressionChecks {
               store.currentRoom?.messages.last?.content.contains("@two") == true else {
             throw Failure.failed("Relay crossed the room's roster")
         }
-        print("PASS relay directives respect Markdown, room membership and accepted Todo transitions")
+        await store.prepareToQuit()
+    }
 
+    @Test func fallbackLeaderRoutesAndPlans() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, _, one, two) = try await makeStore(in: root)
         store.activeOrchestratorId = "agent-outside-the-room"
         _ = store.createNewRoom(title: "Fallback leader", customMemberIds: [one.id, two.id])
         store.rooms[0].hasAutoTitled = true
@@ -77,11 +99,16 @@ enum HandoffRegressionChecks {
         guard store.activeOrchestrator?.id == one.id, store.currentRoom?.todos?.count == 2 else {
             throw Failure.failed("Fallback room leader cannot create a plan")
         }
-        print("PASS fallback room leader routes and plans")
+        await store.prepareToQuit()
+    }
 
+    @Test func contextDeltaIsAcknowledgedOnlyOnSuccess() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, workspace, one, _) = try await makeStore(in: root)
         let resume = store.createNewRoom(title: "Resume context", customMemberIds: [one.id])
         store.rooms[0].hasAutoTitled = true
-        let directory = await WorkspaceManager.shared.ensureRoomReady(for: resume, agents: [one])
+        let directory = await workspace.ensureRoomReady(for: resume, agents: [one])
         let briefFile = directory.appendingPathComponent("notes/BRIEF.md")
         try "FIRST_BRIEF".write(to: briefFile, atomically: true, encoding: .utf8)
         store.agents[0].customCommandTemplate = #"printf '%s\n' '{"type":"message","session_id":"working-session","text":"ready"}'"#
@@ -116,11 +143,9 @@ enum HandoffRegressionChecks {
             throw Failure.failed("Resumed native session missed the cleared brief")
         }
         await store.prepareToQuit()
-        print("PASS context deltas are acknowledged only on success and report deletions")
     }
 
-    @MainActor
-    private static func wait(_ predicate: () -> Bool) async throws {
+    private func wait(_ predicate: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !predicate(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))

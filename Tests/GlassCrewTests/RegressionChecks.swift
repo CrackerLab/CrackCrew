@@ -1,73 +1,18 @@
 import Foundation
+import Testing
+@testable import GlassCrewCore
 import SQLite3
 
-@main
+@Suite(.serialized)
 @MainActor
 final class StabilityTests {
     private var roots: [URL] = []
 
-    static func main() async throws {
-        let tests = StabilityTests()
-        defer { tests.roots.forEach { try? FileManager.default.removeItem(at: $0) } }
-        try tests.run("subprocess output and input", tests.testSubprocessDrainsOutputAndInputBeforeReturning)
-        try tests.run("subprocess timeout", tests.testSubprocessTimeout)
-        try tests.run("environment probe returns at the closing marker without stopping a background job",
-                      tests.testShellEnvironmentReturnsAfterCompleteOutput)
-        try tests.run("environment probe deadline includes termination and pipe cleanup",
-                      tests.testShellEnvironmentHasTotalDeadline)
-        try tests.run("host agent environment stays out of child processes",
-                      tests.testHostAgentEnvironmentIsRemovedFromChildProcesses)
-        try tests.run("round undo and preserving drafts", tests.testUndoDeletionAndPreserveUserDraft)
-        try tests.run("overlapping edit conflict", tests.testUndoRefusesOverlappingEdit)
-        try tests.run("manual Git history and one-time legacy undo import", tests.testUndoHistoryOwnership)
-        try tests.run("checkpoint preserves Git stage and recovers stale and interrupted operations", tests.testCheckpointGitIsolationAndRecovery)
-        try tests.run("checkpoint restores file types and preflights write permissions", tests.testCheckpointPathTypeAndPartialRecovery)
-        try tests.run("checkpoint preserves case-only path renames", tests.testCheckpointPreservesCaseOnlyRenames)
-        try tests.run("local skills and instructions", tests.testInfrastructureKeepsLocalSkillAndCustomInstructions)
-        try tests.run("legacy import and incremental writes", tests.testRepositoryImportsLegacyAndPersistsIncrementalUpdates)
-        try await tests.testGalaxyIncrementalDeleteAndRollback()
-        print("PASS galaxy incremental delete and SQLite rollback")
-        try await tests.testIncrementalEdgesMatchRebuild()
-        print("PASS incremental graph matches full rebuild across token frequency change")
-        try await tests.testGalaxyIndexesAndSearchesLongText()
-        print("PASS galaxy startup rebuild, incremental update, and lexical search with long text")
-        try await tests.testSameTimestampGalaxyEdit()
-        print("PASS Galaxy reads changed files with unchanged timestamps")
-        try await tests.testWorkspaceInventoryAndGalaxyLinks()
-        print("PASS cached inventory tracks nested path changes and Galaxy resolves related rooms")
-        tests.testWatchdogProgressGuard()
-        print("PASS new progress supersedes an earlier Watchdog verdict")
-        tests.testReviewDoesNotInterceptWorkspaceActions()
-        print("PASS mixed review and workspace actions use the normal execution route")
-        try await tests.testReviewEvidenceUsesActualChangedPaths()
-        print("PASS review evidence uses exact change paths and scopes follow-up to the same subject")
-        tests.testGalaxyEdgeIndexKeepsVisibleOrder()
-        print("PASS galaxy edge selection order")
-        tests.testGalaxyQuadtreeBuildsCoincidentStars()
-        print("PASS immutable galaxy quadtree handles coincident and boundary stars")
-        try await tests.testPartialCLIFailure()
-        print("PASS CLI preserves partial output and reports failure")
-        try await tests.testDriverEventContracts()
-        print("PASS synthesized agy, Codex and OpenCode event contracts")
-        try await tests.testFastCatalogIsPublishedWhileAnotherDriverIsBusy()
-        print("PASS batch model discovery publishes ready catalogs before a slow driver")
-        try tests.testWorkspacePermissions()
-        print("PASS workspace sandbox read-only and automatic")
-        try tests.testUsageAppendAndMigration()
-        print("PASS usage imports old rows and retains more than 10,000 entries")
-        try await tests.testRoomWorkflow()
-        try await tests.testCheckpointCorrectConversation()
-        print("PASS checkpoint rewinds the exact deletion-only conversation and preserves later messages")
-        try await HandoffRegressionChecks.run()
-        try await StorageDriverChecks.run()
+    deinit {
+        for root in roots { try? FileManager.default.removeItem(at: root) }
     }
 
-    private func run(_ name: String, _ block: () throws -> Void) rethrows {
-        try block()
-        print("PASS \(name)")
-    }
-
-    func testUndoHistoryOwnership() throws {
+    @Test func testUndoHistoryOwnership() throws {
         for legacy in [false, true] {
             let root = try fixture()
             func git(_ arguments: [String]) throws {
@@ -104,7 +49,7 @@ final class StabilityTests {
         }
     }
 
-    func testUsageAppendAndMigration() throws {
+    @Test func testUsageAppendAndMigration() throws {
         let root = try fixture()
         let roomId = UUID()
         let old = (0..<10_000).map { index in
@@ -133,7 +78,7 @@ final class StabilityTests {
         checkEqual(try Data(contentsOf: legacyFile), json)
     }
 
-    func testSameTimestampGalaxyEdit() async throws {
+    @Test func testSameTimestampGalaxyEdit() async throws {
         let workspace = WorkspaceManager(rootOverride: try fixture())
         let room = TaskRoom(title: "draft", folderName: "draft")
         let directory = workspace.roomDirectory(for: room)
@@ -149,7 +94,7 @@ final class StabilityTests {
         }
     }
 
-    func testFastCatalogIsPublishedWhileAnotherDriverIsBusy() async throws {
+    @Test func testFastCatalogIsPublishedWhileAnotherDriverIsBusy() async throws {
         let root = try fixture()
         let marker = root.appendingPathComponent("continue")
         let driver = root.appendingPathComponent("slow-agy")
@@ -166,7 +111,9 @@ final class StabilityTests {
         }
         defer { try? Data().write(to: marker) }
 
-        let store = OrchestratorStore()
+        let workspace = WorkspaceManager(rootOverride: try fixture())
+        let store = OrchestratorStore(workspace: workspace, galaxy: GalaxyRAGEngine(workspace: workspace),
+                                      runner: CLIRunner(), skipAutomaticDiscovery: true)
         try await waitUntil { !store.isLoadingData }
         var slow = AgentConfig.defaultRoster()[0]
         slow.driver = .agyCLI
@@ -183,9 +130,10 @@ final class StabilityTests {
         try await waitUntil { store.modelCatalogs[.agyCLI]?.options.first?.id == "agy-catalog-fixture" }
     }
 
-    @MainActor func testRoomWorkflow() async throws {
-        check(ProcessInfo.processInfo.environment["CRACKCREW_SKIP_AUTOMATIC_DISCOVERY"] == "1")
-        let store = OrchestratorStore()
+    @Test func testRoomWorkflow() async throws {
+        let workspace = WorkspaceManager(rootOverride: try fixture())
+        let store = OrchestratorStore(workspace: workspace, galaxy: GalaxyRAGEngine(workspace: workspace),
+                                      runner: CLIRunner(), skipAutomaticDiscovery: true)
         try await waitUntil { !store.isLoadingData }
         var one = AgentConfig.defaultRoster()[0]
         one.id = "one"
@@ -236,7 +184,7 @@ final class StabilityTests {
         checkEqual(store.currentRoom?.todos?.map(\.status), [.inProgress, .done])
         store.dismissRoomTodos(in: c.id)
         try await Task.sleep(for: .milliseconds(150))
-        let clearedDiskTodo = await WorkspaceManager.shared.readWorkspaceTodoAsync(in: try require(store.currentRoom))
+        let clearedDiskTodo = await workspace.readWorkspaceTodoAsync(in: try require(store.currentRoom))
         check(clearedDiskTodo == nil)
         store.deleteRoom(c)
         store.selectRoom(b.id)
@@ -263,7 +211,7 @@ final class StabilityTests {
         store.agents[0].customCommandTemplate = "case {{prompt}} in *EARLIEST_CONSTRAINT*) printf EARLIEST_CONSTRAINT;; *) printf missing;; esac"
         store.compressCurrentRoomContext()
         try await waitUntil { !store.anyAgentBusyInCurrentRoom }
-        let brief = await WorkspaceManager.shared.readWorkspaceBriefAsync(in: try require(store.currentRoom))
+        let brief = await workspace.readWorkspaceBriefAsync(in: try require(store.currentRoom))
         checkEqual(brief, "EARLIEST_CONSTRAINT")
         checkEqual(store.currentRoom?.verifiedCompressionThrough, 24)
         check(store.currentRoom?.agentSessions.isEmpty == true)
@@ -278,19 +226,19 @@ final class StabilityTests {
         check(predicate())
     }
 
-    func testPartialCLIFailure() async throws {
+    @Test func testPartialCLIFailure() async throws {
         let root = try fixture()
         var agent = AgentConfig.defaultRoster()[0]
         agent.driver = .customCLI
         agent.customCommandTemplate = "printf '%s\\n' partial; exit 42"
-        let result = await CLIRunner.shared.run(agent: agent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+        let result = await CLIRunner().run(agent: agent, prompt: "fixture", workingDirectory: root, sessionId: nil,
                                                permissionMode: .turbo, handle: ActiveRunHandle(agentId: agent.id, roomId: UUID()),
                                                onStreamDelta: { _ in }, onActivity: { _ in })
         checkEqual(result.finalText, "partial")
         check(result.errorKind != .none)
     }
 
-    func testDriverEventContracts() async throws {
+    @Test func testDriverEventContracts() async throws {
         let fixtures: [(DriverType, String)] = [
             (.agyCLI, """
                 {"event":"step_update","step_update":{"conversation_id":"fixture-session","step_type":"agent_response","text_delta":"hello"}}
@@ -319,7 +267,7 @@ final class StabilityTests {
             var agent = AgentConfig.defaultRoster()[0]
             agent.driver = driver
             agent.binaryPath = executable.path
-            let result = await CLIRunner.shared.run(agent: agent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+            let result = await CLIRunner().run(agent: agent, prompt: "fixture", workingDirectory: root, sessionId: nil,
                                                    permissionMode: .safe, handle: ActiveRunHandle(agentId: agent.id, roomId: UUID()),
                                                    onStreamDelta: { _ in }, onActivity: { _ in })
             if result.errorKind != .none {
@@ -363,7 +311,7 @@ final class StabilityTests {
         var thinkAgent = AgentConfig.defaultRoster()[0]
         thinkAgent.driver = .opencodeCLI
         thinkAgent.binaryPath = thinkExec.path
-        let thinkRes = await CLIRunner.shared.run(agent: thinkAgent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+        let thinkRes = await CLIRunner().run(agent: thinkAgent, prompt: "fixture", workingDirectory: root, sessionId: nil,
                                                   permissionMode: .turbo, handle: ActiveRunHandle(agentId: thinkAgent.id, roomId: UUID()),
                                                   onStreamDelta: { _ in }, onActivity: { _ in })
         checkEqual(thinkRes.finalText, "all clear")
@@ -382,7 +330,7 @@ final class StabilityTests {
         var deniedAgent = AgentConfig.defaultRoster()[0]
         deniedAgent.driver = .opencodeCLI
         deniedAgent.binaryPath = deniedExec.path
-        let deniedRes = await CLIRunner.shared.run(agent: deniedAgent, prompt: "fixture", workingDirectory: root, sessionId: nil,
+        let deniedRes = await CLIRunner().run(agent: deniedAgent, prompt: "fixture", workingDirectory: root, sessionId: nil,
                                                    permissionMode: .turbo, handle: ActiveRunHandle(agentId: deniedAgent.id, roomId: UUID()),
                                                    onStreamDelta: { _ in }, onActivity: { _ in })
         check(deniedRes.errorKind != .none)
@@ -426,7 +374,7 @@ final class StabilityTests {
         checkEqual(pureReview?.target?.id, neon.id)
     }
 
-    func testWorkspacePermissions() throws {
+    @Test func testWorkspacePermissions() throws {
         let root = try fixture()
         let room = root.appendingPathComponent("room")
         try FileManager.default.createDirectory(at: room, withIntermediateDirectories: true)
@@ -438,7 +386,7 @@ final class StabilityTests {
             checkEqual(result.status == 0, mode == .auto)
         }
     }
-    func testSubprocessDrainsOutputAndInputBeforeReturning() throws {
+    @Test func testSubprocessDrainsOutputAndInputBeforeReturning() throws {
         let input = Data(repeating: 65, count: 700_000)
         var stdout = Data()
         var stderr = Data()
@@ -455,14 +403,14 @@ final class StabilityTests {
         checkEqual(stderr.count, 600_000)
     }
 
-    func testSubprocessTimeout() throws {
+    @Test func testSubprocessTimeout() throws {
         let result = try Subprocess.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["20"],
                                         timeout: .milliseconds(100), stdout: { _ in })
         check(result.timedOut)
         check(result.status != 0)
     }
 
-    func testUndoDeletionAndPreserveUserDraft() throws {
+    @Test func testUndoDeletionAndPreserveUserDraft() throws {
         let root = try fixture()
         let tracked = root.appendingPathComponent("previous.txt")
         try Data("previous round".utf8).write(to: tracked)
@@ -488,7 +436,7 @@ final class StabilityTests {
         checkFalse(history.hasUndo())
     }
 
-    func testUndoRefusesOverlappingEdit() throws {
+    @Test func testUndoRefusesOverlappingEdit() throws {
         let root = try fixture()
         let file = root.appendingPathComponent("work.txt")
         try Data("before".utf8).write(to: file)
@@ -499,14 +447,14 @@ final class StabilityTests {
         try Data("user".utf8).write(to: file)
         do {
             try history.undo()
-            fatalError("overlapping edit was restored")
+            Issue.record("Overlapping edit was restored")
         } catch WorkspaceHistory.Failure.conflicts {
             // The user's later edit takes precedence.
         }
         checkEqual(try String(contentsOf: file, encoding: .utf8), "user")
     }
 
-    func testInfrastructureKeepsLocalSkillAndCustomInstructions() throws {
+    @Test func testInfrastructureKeepsLocalSkillAndCustomInstructions() throws {
         let workspace = WorkspaceManager(rootOverride: try fixture())
         let room = TaskRoom(title: "本地技能", folderName: "room")
         let dir = workspace.roomDirectory(for: room)
@@ -521,7 +469,7 @@ final class StabilityTests {
         checkEqual(try String(contentsOf: agents, encoding: .utf8), "custom instructions")
     }
 
-    func testRepositoryImportsLegacyAndPersistsIncrementalUpdates() throws {
+    @Test func testRepositoryImportsLegacyAndPersistsIncrementalUpdates() throws {
         let root = try fixture()
         var room = TaskRoom(title: "旧任务", folderName: "legacy-room")
         room.messages = [.init(senderType: .user, senderName: "我", content: "第一轮")]
@@ -550,7 +498,7 @@ final class StabilityTests {
         check(try reopened.loadState()?.rooms.isEmpty == true)
     }
 
-    func testGalaxyIncrementalDeleteAndRollback() async throws {
+    @Test func testGalaxyIncrementalDeleteAndRollback() async throws {
         let root = try fixture()
         let workspace = WorkspaceManager(rootOverride: root)
         let a = TaskRoom(title: "Room Alpha", folderName: "alpha")
@@ -579,7 +527,7 @@ final class StabilityTests {
         check(next.nodes.contains { $0.title == b.title })
     }
 
-    func testGalaxyEdgeIndexKeepsVisibleOrder() {
+    @Test func testGalaxyEdgeIndexKeepsVisibleOrder() {
         let edges = [GalaxyEdge(sourceId: "b", targetId: "a", weight: 1, relation: "a"),
                      GalaxyEdge(sourceId: "b", targetId: "c", weight: 1, relation: "b"),
                      GalaxyEdge(sourceId: "a", targetId: "b", weight: 1, relation: "c")]
@@ -588,7 +536,7 @@ final class StabilityTests {
         checkEqual(index.incident(to: "a"), [edges[0], edges[2]])
     }
 
-    func testGalaxyQuadtreeBuildsCoincidentStars() {
+    @Test func testGalaxyQuadtreeBuildsCoincidentStars() {
         let bounds = GalaxyQuadtree.Rect(minX: -20, minY: -20, maxX: 20, maxY: 20)
         func node(_ id: String, x: Double, y: Double, importance: Double) -> GalaxyNode {
             GalaxyNode(id: id, kind: .doc, title: id, summary: "", roomId: nil, filePath: nil,
@@ -605,7 +553,7 @@ final class StabilityTests {
         check(tree.query(in: bounds, limit: 0).isEmpty)
     }
 
-    func testGalaxyIndexesAndSearchesLongText() async throws {
+    @Test func testGalaxyIndexesAndSearchesLongText() async throws {
         let workspace = WorkspaceManager(rootOverride: try fixture())
         let room = TaskRoom(title: "历史项目", folderName: "history")
         let directory = workspace.roomDirectory(for: room)
@@ -641,7 +589,7 @@ final class StabilityTests {
         checkFalse(lexical.contains { $0.node.title == "after-limit.md" })
     }
 
-    func testIncrementalEdgesMatchRebuild() async throws {
+    @Test func testIncrementalEdgesMatchRebuild() async throws {
         let workspace = WorkspaceManager(rootOverride: try fixture())
         let room = TaskRoom(title: "Operations", folderName: "operations")
         let directory = workspace.roomDirectory(for: room)
@@ -675,33 +623,31 @@ final class StabilityTests {
     }
 
     func fixture() throws -> URL {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("crackcrew-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let root = try testDirectory()
         roots.append(root)
         return root
     }
 }
 
 
-func check(_ condition: Bool, line: UInt = #line) {
-    guard condition else {
-        FileHandle.standardError.write(Data("Check failed at line \(line)\n".utf8))
-        exit(1)
-    }
+func testDirectory() throws -> URL {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("crackcrew-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    return root
 }
 
-func checkFalse(_ condition: Bool, line: UInt = #line) {
-    check(!condition, line: line)
+func check(_ condition: Bool, sourceLocation: SourceLocation = #_sourceLocation) {
+    #expect(condition, sourceLocation: sourceLocation)
 }
 
-func checkEqual<T: Equatable>(_ actual: T, _ expected: T, line: UInt = #line) {
-    guard actual == expected else {
-        FileHandle.standardError.write(Data("Expected \(expected), got \(actual) at line \(line)\n".utf8))
-        exit(1)
-    }
+func checkFalse(_ condition: Bool, sourceLocation: SourceLocation = #_sourceLocation) {
+    #expect(!condition, sourceLocation: sourceLocation)
 }
 
-func require<T>(_ value: T?, line: UInt = #line) throws -> T {
-    guard let value else { throw LocalSQLite.Failure(message: "Missing value at line \(line)") }
-    return value
+func checkEqual<T: Equatable>(_ actual: T, _ expected: T, sourceLocation: SourceLocation = #_sourceLocation) {
+    #expect(actual == expected, sourceLocation: sourceLocation)
+}
+
+func require<T>(_ value: T?, sourceLocation: SourceLocation = #_sourceLocation) throws -> T {
+    try #require(value, sourceLocation: sourceLocation)
 }

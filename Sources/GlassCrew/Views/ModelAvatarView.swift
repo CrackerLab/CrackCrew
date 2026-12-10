@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import AppKit
 
 // MARK: - Official Bundled AI Brand Icon Loader

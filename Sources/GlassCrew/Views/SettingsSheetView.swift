@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import AppKit
 
 enum SettingsTab: String, CaseIterable, Identifiable {

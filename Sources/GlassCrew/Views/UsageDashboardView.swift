@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import Charts
 
 enum UsageDashboardTab: String, CaseIterable, Identifiable {

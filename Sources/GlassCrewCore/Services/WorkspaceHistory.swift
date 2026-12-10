@@ -1,30 +1,30 @@
 import Foundation
 import Darwin
 
-struct WorkspaceHistory: Sendable {
+public struct WorkspaceHistory: Sendable {
     struct Round: Sendable {
         let id: UUID
         let before: String
         let previous: String?
     }
 
-    struct Change: Equatable, Sendable {
-        enum Kind: Equatable, Sendable {
+    public struct Change: Equatable, Sendable {
+        public enum Kind: Equatable, Sendable {
             case added
             case modified
             case deleted
         }
 
-        let path: String
-        let kind: Kind
+        public let path: String
+        public let kind: Kind
 
-        var isDeletion: Bool { kind == .deleted }
+        public var isDeletion: Bool { kind == .deleted }
     }
 
-    struct UndoPreview: Equatable, Sendable {
-        let after: String
+    public struct UndoPreview: Equatable, Sendable {
+        public let after: String
         let roundID: UUID?
-        let changes: [Change]
+        public let changes: [Change]
     }
 
     struct PendingUndo: Sendable {

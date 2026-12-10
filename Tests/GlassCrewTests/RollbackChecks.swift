@@ -1,8 +1,10 @@
 import Darwin
 import Foundation
+import Testing
+@testable import GlassCrewCore
 
 extension StabilityTests {
-    func testCheckpointGitIsolationAndRecovery() throws {
+    @Test func testCheckpointGitIsolationAndRecovery() throws {
         let root = try fixture()
         let history = WorkspaceHistory(directory: root)
         let manuscript = root.appendingPathComponent("manuscript.md")
@@ -64,7 +66,7 @@ extension StabilityTests {
         checkEqual(try Data(contentsOf: index), originalIndex)
     }
 
-    func testCheckpointPathTypeAndPartialRecovery() throws {
+    @Test func testCheckpointPathTypeAndPartialRecovery() throws {
         let root = try fixture()
         let history = WorkspaceHistory(directory: root)
         let fm = FileManager.default
@@ -140,7 +142,7 @@ extension StabilityTests {
         checkEqual(try String(contentsOf: second, encoding: .utf8), "old B")
     }
 
-    func testCheckpointPreservesCaseOnlyRenames() throws {
+    @Test func testCheckpointPreservesCaseOnlyRenames() throws {
         let root = try fixture()
         let fm = FileManager.default
         let history = WorkspaceHistory(directory: root)
@@ -163,8 +165,10 @@ extension StabilityTests {
         checkEqual(try String(contentsOf: original.appendingPathComponent("Example.md"), encoding: .utf8), "draft")
     }
 
-    @MainActor func testCheckpointCorrectConversation() async throws {
-        let store = OrchestratorStore()
+    @Test func testCheckpointCorrectConversation() async throws {
+        let workspace = WorkspaceManager(rootOverride: try fixture())
+        let store = OrchestratorStore(workspace: workspace, galaxy: GalaxyRAGEngine(workspace: workspace),
+                                      runner: CLIRunner(), skipAutomaticDiscovery: true)
         try await waitForCheckpoint("opening the profile", store: store) { !store.isLoadingData }
         var author = AgentConfig.defaultRoster()[0]
         author.id = "checkpoint-author"
@@ -184,7 +188,7 @@ extension StabilityTests {
         store.selectPermissionMode(.auto)
         let room = store.createNewRoom(title: "Checkpoint ownership fixture", customMemberIds: [author.id, reviewer.id])
         store.rooms[0].hasAutoTitled = true
-        let directory = await WorkspaceManager.shared.ensureRoomReady(for: room, agents: [author, reviewer])
+        let directory = await workspace.ensureRoomReady(for: room, agents: [author, reviewer])
         let file = directory.appendingPathComponent("report.md")
         try Data("original report".utf8).write(to: file)
         store.sendUserMessage("@checkpoint-author Delete this report")
@@ -207,7 +211,7 @@ extension StabilityTests {
         check(messages.contains { $0.agentId == reviewer.id && $0.content == "Independent read-only reply" })
         check(messages.contains { $0.content == "@checkpoint-reviewer Independent question" })
 
-        let saved = await WorkspaceManager.shared.loadStartupData().state
+        let saved = await workspace.loadStartupData().state
         let savedRoom = try require(saved?.rooms.first(where: { $0.id == room.id }))
         checkEqual(savedRoom.lastAppliedUndo, preview.files.after)
         check(savedRoom.messages.contains { $0.agentId == reviewer.id })

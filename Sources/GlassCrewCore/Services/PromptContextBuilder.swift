@@ -1,0 +1,141 @@
+import Foundation
+
+enum PromptContextBuilder {
+    struct Context {
+        let files: String
+        let brief: String?
+        let todo: String?
+
+        init(files paths: [String], brief: String?, todos: [TaskTodoItem]?) {
+            files = paths.isEmpty ? "（暂无文件）" : paths.prefix(25).joined(separator: ", ")
+                + (paths.count > 25 ? " ...共 \(paths.count) 个" : "")
+            self.brief = brief.flatMap { $0.isEmpty ? nil : $0 }
+            todo = todos.flatMap { $0.isEmpty ? nil : ControlProtocolParser.formatTodoMarkdown($0) }
+        }
+    }
+
+    struct Delivery {
+        let sessionID: String
+        let responseID: UUID
+        let values: Context
+    }
+
+    static func build(
+        for agent: AgentConfig,
+        room: TaskRoom,
+        roster: [AgentConfig],
+        instruction: String,
+        context: Context,
+        previousContext: Delivery?,
+        globalMemory: String,
+        recalledHistory: String?,
+        isOrchestrator: Bool,
+        hasExistingSession: Bool,
+        queuedRequestIndex: Int?,
+        includeRequestInHistory: Bool,
+        reviewPrompt: String?
+    ) -> String {
+        var recent: [ChatMessage] = []
+        for index in room.messages.indices.reversed() {
+            let message = room.messages[index]
+            guard message.senderType != .system, !message.isStreaming else { continue }
+            if hasExistingSession {
+                if let previousContext {
+                    if message.id == previousContext.responseID { break }
+                } else if message.senderType == .agent, message.agentId == agent.id, !message.isError {
+                    break
+                }
+            }
+            if message.senderType == .user, let queuedRequestIndex {
+                guard index < queuedRequestIndex || (includeRequestInHistory && index == queuedRequestIndex) else { continue }
+            }
+            recent.append(message)
+            if recent.count == 4 { break }
+        }
+        let history = recent.reversed()
+            .map { "[\($0.senderName)]: \(compactSnippet($0.content, maxLen: hasExistingSession ? 280 : 320))" }
+            .joined(separator: "\n")
+        let shouldVerifyReview = reviewPrompt == nil && recent.contains { $0.reviewReceipt != nil }
+        let reviewHandoff = "前一轮审阅意见是待核验的线索。对照原文件和实际证据再决定取舍；证据不足的意见暂不采纳。"
+
+        if hasExistingSession {
+            var parts: [String] = []
+            if previousContext?.values.files != context.files {
+                parts.append("[工作区文件更新] \(context.files)")
+            }
+            if previousContext == nil || previousContext?.values.brief != context.brief {
+                parts.append("[任务简报更新 notes/BRIEF.md]\n\(context.brief ?? "（当前没有任务简报）")")
+            }
+            if previousContext == nil || previousContext?.values.todo != context.todo {
+                parts.append("[当前任务进度板 notes/TODO.md]\n\(context.todo ?? "（当前没有任务进度板）")")
+            }
+            if let recalled = recalledHistory, !recalled.isEmpty {
+                parts.append("[银河记忆库自动召回的相关历史线索]\n\(recalled)")
+            }
+            if !history.isEmpty {
+                parts.append("[自你上次发言后的增量消息]\n\(history)")
+            }
+            if let reviewPrompt { parts.append(reviewPrompt) }
+            if shouldVerifyReview { parts.append(reviewHandoff) }
+            parts.append("[本轮指令]\n\(instruction)")
+            return parts.joined(separator: "\n\n")
+        }
+
+        // Fresh session: structured brief + compact recent context (full AGENTS.md is also in cwd)
+        let rosterNames = roster.map { "@\($0.handle)(\($0.name))" }.joined(separator: "、")
+        let roleNote: String
+        if reviewPrompt != nil {
+            roleNote = "你是本群的审阅者「\(agent.name)」（@\(agent.handle)）。"
+        } else if isOrchestrator {
+            roleNote = "你是本群总控「\(agent.name)」（@\(agent.handle)）。单回合直接完成本步读改与落盘，严禁只发“收到/我先看看”；仅需同事接手时末行写 [[NEXT: @handle | 任务与文件]]，若是收尾步直接向用户交付、勿再回传。仅 ≥2 步协作任务在末尾附 [[TODO]]...[done/doing/todo] 步骤 | @handle...[[/TODO]]。"
+        } else {
+            roleNote = "你是成员「\(agent.name)」（@\(agent.handle)），专长：\(agent.roleSummary)。单回合直接完成读文件、落盘修改与核对，严禁空口预告；群聊简报结论与文件名；仅需下一位接手时末行写 [[NEXT: @handle | 说明]]，收尾完成直接向用户汇报、严禁再回传总控。"
+        }
+
+        var sections: [String] = [
+            roleNote,
+            "成员：\(rosterNames) ｜ 共享文件：\(context.files)"
+        ]
+        if let brief = context.brief {
+            sections.append("【任务简报 notes/BRIEF.md】\n\(brief)")
+        }
+        if let todo = context.todo {
+            sections.append("【当前任务进度板 notes/TODO.md】\n\(todo)")
+        }
+        let trimmedMem = globalMemory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedMem.isEmpty {
+            sections.append("【全局记忆】\n\(String(trimmedMem.prefix(800)))")
+        }
+        if let recalled = recalledHistory, !recalled.isEmpty {
+            sections.append("【银河记忆库召回的历史线索】\n\(recalled)")
+        }
+        if !history.isEmpty {
+            sections.append("【近期摘要】\n\(history)")
+        }
+        if let reviewPrompt { sections.append(reviewPrompt) }
+        if shouldVerifyReview { sections.append(reviewHandoff) }
+        sections.append("【本轮任务】\n\(instruction)")
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func compactSnippet(_ text: String, maxLen: Int) -> String {
+        var snippet = ""
+        var count = 0
+        var needsSpace = false
+        for character in text {
+            if character.isWhitespace {
+                needsSpace = count > 0
+                continue
+            }
+            if needsSpace, count < maxLen {
+                snippet.append(" ")
+                count += 1
+            }
+            if count == maxLen { return snippet + "…" }
+            snippet.append(character)
+            count += 1
+            needsSpace = false
+        }
+        return snippet
+    }
+}

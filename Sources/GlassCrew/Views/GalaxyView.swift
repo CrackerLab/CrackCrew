@@ -1,4 +1,5 @@
 import SwiftUI
+import GlassCrewCore
 import AppKit
 
 /// Apple-style 3-Level Semantic Zoom (LOD) Galaxy Memory & Workspace RAG View.

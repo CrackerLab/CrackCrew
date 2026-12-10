@@ -1,38 +1,31 @@
 import Foundation
+import Testing
+@testable import GlassCrewCore
 
-enum StorageDriverChecks {
-    static func run() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("crackcrew-storage-checks-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try await checkProfileLockAndRetries(root: root)
-        try checkRevisionAndRecovery(root: root)
-        try await checkDriverBoundaries(root: root)
-        print("PASS workspace writer exclusion and verified storage retry")
-        print("PASS stale writes and per-row recovery preserve existing chat data")
-        print("PASS CLI completion checks and long-prompt stdin transport")
-    }
-
-    private static func initialState() -> PersistedAppState {
+@Suite
+struct StorageDriverChecks {
+    private func initialState() -> PersistedAppState {
         var room = TaskRoom(title: "Fixture", folderName: "fixture")
         room.messages = [ChatMessage(senderType: .user, senderName: "User", content: "Initial message")]
         return PersistedAppState(agents: [], activeOrchestratorId: "neon", maxAutoHops: 3, rooms: [room], selectedRoomId: room.id)
     }
 
-    private static func checkProfileLockAndRetries(root: URL) async throws {
+    @Test func checkProfileLockAndRetries() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
         let profile = root.appendingPathComponent("locked", isDirectory: true)
         let first = WorkspaceManager(rootOverride: profile)
         let initial = await first.loadStartupData()
-        precondition(initial.readOnlyReason == nil)
+        #expect(initial.readOnlyReason == nil)
         var state = initialState()
         first.saveStateAsync(state)
         let initialErrors = await first.flushPersistence()
-        precondition(initialErrors.isEmpty)
+        #expect(initialErrors.isEmpty)
 
         let other = WorkspaceManager(rootOverride: profile)
         let readOnly = await other.loadStartupData()
-        precondition(readOnly.readOnlyReason != nil)
-        precondition(readOnly.state?.rooms.first?.messages.map(\.content) == ["Initial message"])
+        #expect(readOnly.readOnlyReason != nil)
+        #expect(readOnly.state?.rooms.first?.messages.map(\.content) == ["Initial message"])
 
         let fixture = try LocalSQLite(url: profile.appendingPathComponent("crew.sqlite3"))
         try fixture.run("""
@@ -42,15 +35,17 @@ enum StorageDriverChecks {
         state.rooms[0].messages.append(ChatMessage(senderType: .user, senderName: "User", content: "Pending"))
         first.saveStateAsync(state)
         let writeFailed = await first.flushPersistence()
-        precondition(!writeFailed.isEmpty)
+        #expect(!writeFailed.isEmpty)
         try fixture.run("DROP TRIGGER test_write_failure")
         let retry = await first.flushPersistence()
-        precondition(retry.isEmpty)
+        #expect(retry.isEmpty)
         let persisted = try CrewRepository(root: profile, readOnly: true).loadState()
-        precondition(persisted?.rooms.first?.messages.map(\.content) == ["Initial message", "Pending"])
+        #expect(persisted?.rooms.first?.messages.map(\.content) == ["Initial message", "Pending"])
     }
 
-    private static func checkRevisionAndRecovery(root: URL) throws {
+    @Test func checkRevisionAndRecovery() throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
         let profile = root.appendingPathComponent("recovery")
         try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
         let first = try CrewRepository(root: profile)
@@ -62,28 +57,30 @@ enum StorageDriverChecks {
         state.rooms[0].messages.append(ChatMessage(senderType: .agent, senderName: "Agent", content: "Latest reply"))
         try first.saveState(state)
         do {
-            try stale.saveState(previous!)
-            fatalError("Stale conversation replaced committed chat data")
+            try stale.saveState(try #require(previous))
+            Issue.record("Stale conversation replaced committed chat data")
         } catch is LocalSQLite.Failure {}
 
         let fixture = try LocalSQLite(url: profile.appendingPathComponent("crew.sqlite3"))
         try fixture.run("UPDATE rooms SET payload = ?", [.blob(Data(#"{"title":"Fixture","folderName":"fixture"}"#.utf8))])
         let restored = try CrewRepository(root: profile).loadState()
-        precondition(restored?.rooms.first?.id == state.rooms[0].id)
-        precondition(restored?.rooms.first?.messages.count == 2)
+        #expect(restored?.rooms.first?.id == state.rooms[0].id)
+        #expect(restored?.rooms.first?.messages.count == 2)
         try fixture.run("UPDATE messages SET payload = ? WHERE position = 1",
                         [.blob(Data(#"{"senderType":"future-sender","content":"Fixture","senderName":"Fixture"}"#.utf8))])
         let repository = try CrewRepository(root: profile)
         let partial = try repository.loadState()
-        precondition(partial?.rooms.first?.messages.map(\.content) == ["Initial message"])
-        precondition(repository.stateRecoveryMessage != nil)
+        #expect(partial?.rooms.first?.messages.map(\.content) == ["Initial message"])
+        #expect(repository.stateRecoveryMessage != nil)
         do {
             try repository.saveState(initialState())
-            fatalError("Unreadable rows were replaced")
+            Issue.record("Unreadable rows were replaced")
         } catch is LocalSQLite.Failure {}
     }
 
-    private static func checkDriverBoundaries(root: URL) async throws {
+    @Test func checkDriverBoundaries() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
         let driver = root.appendingPathComponent("mock-driver")
         let failure = #"{"event":"result","result":{"status":"FAILED","response":"partial text","error":"Fixture cannot complete"}}"#
         let agyOK = #"{"event":"result","result":{"status":"SUCCESS","response":"accepted"}}"#
@@ -106,12 +103,12 @@ enum StorageDriverChecks {
             var agent = AgentConfig.defaultRoster()[0]
             agent.driver = kind
             agent.binaryPath = driver.path
-            let result = await CLIRunner.shared.run(agent: agent, prompt: prompt, workingDirectory: root,
+            let result = await CLIRunner().run(agent: agent, prompt: prompt, workingDirectory: root,
                                                    sessionId: nil, permissionMode: .safe,
                                                    handle: ActiveRunHandle(agentId: agent.id, roomId: UUID()),
                                                    onStreamDelta: { _ in }, onActivity: { _ in })
-            precondition((result.errorKind == .none) == expectSuccess, result.errorMessage ?? "Unconfirmed result")
-            precondition(result.finalText == (expectSuccess ? "accepted" : "partial text"))
+            #expect((result.errorKind == .none) == expectSuccess, "\(result.errorMessage ?? "Unconfirmed result")")
+            #expect(result.finalText == (expectSuccess ? "accepted" : "partial text"))
         }
     }
 }

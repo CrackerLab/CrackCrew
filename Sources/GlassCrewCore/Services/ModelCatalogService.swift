@@ -1,11 +1,11 @@
 import Foundation
 import Synchronization
 
-struct ModelOption: Identifiable, Equatable, Hashable, Sendable {
-    var id: String
-    var displayName: String
-    var group: String?
-    var supportedEfforts: [String]? = nil
+public struct ModelOption: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String
+    public var displayName: String
+    public var group: String?
+    public var supportedEfforts: [String]? = nil
 }
 
 struct DriverModelCatalog: Equatable, Sendable {
@@ -19,8 +19,8 @@ struct DriverModelCatalog: Equatable, Sendable {
 /// Discovers real available models & default configurations from local CLIs
 /// (`agy models`, `~/.codex/models_cache.json` + `~/.codex/config.toml`, `opencode models`)
 /// completely asynchronously off MainActor.
-final class ModelCatalogService: Sendable {
-    static let shared = ModelCatalogService()
+public final class ModelCatalogService: Sendable {
+    public static let shared = ModelCatalogService()
 
     private let cache = Mutex<[DriverType: DriverModelCatalog]>([:])
 
@@ -78,7 +78,7 @@ final class ModelCatalogService: Sendable {
     }
 
     /// Formats a raw model ID into a concise, readable label for menus & badges.
-    func friendlyLabel(for rawId: String, driver: DriverType? = nil) -> String {
+    public func friendlyLabel(for rawId: String, driver: DriverType? = nil) -> String {
         let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "CLI 默认" }
 
@@ -252,7 +252,7 @@ final class ModelCatalogService: Sendable {
         }
     }
 
-    static func effortDisplayName(_ level: String) -> String {
+    public static func effortDisplayName(_ level: String) -> String {
         switch level.lowercased() {
         case "low": return "低 · Low"
         case "medium": return "中 · Medium"
@@ -264,7 +264,7 @@ final class ModelCatalogService: Sendable {
         }
     }
 
-    static func effortShortBadge(_ level: String) -> String {
+    public static func effortShortBadge(_ level: String) -> String {
         switch level.lowercased() {
         case "low": return "Low"
         case "medium": return "Med"

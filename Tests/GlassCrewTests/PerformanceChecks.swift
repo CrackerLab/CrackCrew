@@ -1,7 +1,9 @@
 import Foundation
+import Testing
+@testable import GlassCrewCore
 
 extension StabilityTests {
-    func testWorkspaceInventoryAndGalaxyLinks() async throws {
+    @Test func testWorkspaceInventoryAndGalaxyLinks() async throws {
         let workspace = WorkspaceManager(rootOverride: try fixture())
         let a = TaskRoom(title: "年度采购投标预算", folderName: "room-a")
         let b = TaskRoom(title: "年度采购投标预算", folderName: "room-b")
@@ -37,7 +39,7 @@ extension StabilityTests {
         checkEqual(related.map(\.0), [b.id])
     }
 
-    func testWatchdogProgressGuard() {
+    @Test func testWatchdogProgressGuard() {
         let handle = ActiveRunHandle(agentId: "fixture", roomId: UUID())
         let old = handle.progressVersion
         handle.recordProgress()
