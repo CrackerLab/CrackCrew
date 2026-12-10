@@ -113,9 +113,19 @@ public static class ViewKit
     /// <summary>`VStack(spacing:)`.</summary>
     public static SpacedPanel Column(double spacing = 0) => new(Orientation.Vertical, spacing);
 
-    /// <summary>`Spacer()` — stretches, pushing the siblings apart. `SpacedPanel` honours it.</summary>
+    /// <summary>`Spacer()` — stretches, pushing the siblings apart. `SpacedPanel` honours it.
+    /// Layout rounding is off: at fractional DPI scaling it would inflate the 1×1 probe size and the
+    /// panel would no longer recognise the element as a spacer.</summary>
     public static FrameworkElement Spacer()
-        => new Border { Width = 1, Height = 1, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch };
+        => new Border
+        {
+            Width = 1,
+            Height = 1,
+            UseLayoutRounding = false,
+            SnapsToDevicePixels = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
 
     /// <summary>
     /// Fades `element` in (`.transition(.opacity)`); a fade-out collapses it when it ends. Views call
@@ -212,6 +222,7 @@ public sealed class SpacedPanel(Orientation orientation, double spacing) : Panel
     private double SizeOf(Size size) => Orientation == Orientation.Horizontal ? size.Width : size.Height;
 
     private static bool IsSpacer(UIElement child)
+        // Tolerance for layout rounding at fractional DPI scales.
         => child is Border { Width: 1, Height: 1, HorizontalAlignment: HorizontalAlignment.Stretch, VerticalAlignment: VerticalAlignment.Stretch, Background: null }
-           && child.DesiredSize.Width <= 1 && child.DesiredSize.Height <= 1;
+           && child.DesiredSize.Width <= 1.5 && child.DesiredSize.Height <= 1.5;
 }

@@ -65,7 +65,29 @@ public static class Icons
         ["arrow.right"] = "\uE72A",
         ["lock.shield"] = "\uE72E",
         ["checkmark.shield"] = "\uE73E",
-        ["bolt.shield"] = "\uE945"
+        ["bolt.shield"] = "\uE945",
+        // Added with the views; each is the nearest Segoe Fluent glyph, picked from a rendered sheet.
+        ["person.2"] = "\uE716",
+        ["person.2.fill"] = "\uE716",
+        ["sparkles.rectangle.stack"] = "\uE81E",
+        ["internaldrive"] = "\uE912",
+        ["ladybug"] = "\uE90F",
+        ["doc.on.doc"] = "\uE8C8",
+        ["doc.on.doc.fill"] = "\uE8C8",
+        ["doc.richtext"] = "\uE8A5",
+        ["doc"] = "\uE8A5",
+        ["photo"] = "\uE91B",
+        ["tablecells"] = "\uE80A",
+        ["chevron.left.forwardslash.chevron.right"] = "\uE943",
+        ["arrow.down"] = "\uE896",
+        ["checklist"] = "\uE9D5",
+        ["message.fill"] = "\uE90A",
+        ["exclamationmark.triangle"] = "\uE7BA",
+        ["link"] = "\uE71B",
+        ["chart.bar.fill"] = "\uE9D9",
+        ["bolt.circle.fill"] = "\uE945",
+        ["dollarsign.circle.fill"] = "\uE81D",
+        ["arrow.triangle.2.circlepath"] = "\uE895"
     };
 
     /// The glyph for an SF Symbol name; falls back to a bullet when the name is unmapped.

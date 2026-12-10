@@ -298,6 +298,12 @@ public partial class MainWindowView : Window
         var center = room is not null && room.Messages.Count == 0
             ? EmptyCanvas(room)
             : new ChatTimelineView(_store, _followsLatest, _savedChatAnchors, _visibleChatAnchor, _historyLimits);
+        if (center is ChatTimelineView timeline)
+        {
+            // `detailWidth = max(480, proxy.size.width)` — the bubble canvas width, read on resize.
+            timeline.DetailWidth = Math.Max(480, canvas.ActualWidth);
+            canvas.SizeChanged += (_, args) => timeline.DetailWidth = Math.Max(480, args.NewSize.Width);
+        }
         Grid.SetRow(center, 1);
         canvas.Children.Add(center);
 
