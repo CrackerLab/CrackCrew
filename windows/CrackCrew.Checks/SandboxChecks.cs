@@ -205,6 +205,34 @@ public static class SandboxChecks
         Check.Null(Subprocess.SearchPath("definitely-not-a-real-program-xyz.exe"), "unknown program");
     }
 
+    [Check("LocalSQLite: opens and queries a database under a non-ASCII path")]
+    public static void SqliteNonAsciiPath()
+    {
+        // Profile paths live under the user profile; user names are often Chinese on Windows.
+        var directory = Paths.Append(Path.GetTempPath(), " CrackCrew 中文目录 😀 " + Guid.NewGuid().ToString("N")[..6]);
+        Directory.CreateDirectory(directory);
+        var path = Paths.Append(directory, "galaxy.db");
+        try
+        {
+            using var database = new LocalSQLite(path);
+            // The engine pre-tokenizes CJK into the `tokens` column (GalaxySearchText); unicode61 alone
+            // treats an unspaced CJK run as one token, so the FTS probe uses space-separated terms.
+            database.Run("CREATE VIRTUAL TABLE notes USING fts5(body, tokenize='unicode61')");
+            database.Run("INSERT INTO notes(body) VALUES(@body)", SqlValue.Text("任务 目录 与 检查点"));
+            var found = new List<string>();
+            database.Rows("SELECT body FROM notes WHERE notes MATCH @query", row => found.Add(LocalSQLite.Text(row, 0)),
+                SqlValue.Text("检查点"));
+            Check.Equal(1, found.Count, "FTS5 match on a pre-tokenized term (got " + found.Count + ")");
+            Check.Equal("任务 目录 与 检查点", found.FirstOrDefault(""), "text round-trips as UTF-8");
+
+            var readBack = new List<string>();
+            database.Rows("SELECT body FROM notes", row => readBack.Add(LocalSQLite.OptionalText(row, 0) ?? ""));
+            Check.Equal("任务 目录 与 检查点", readBack.SingleOrDefault(""), "plain read");
+            Check.True(File.Exists(path), "database file was created at the non-ASCII path");
+        }
+        finally { TryDelete(directory); }
+    }
+
     private static void TryDelete(string room)
     {
         try { Directory.Delete(room, true); } catch { }
