@@ -14,6 +14,12 @@ public abstract class AsyncActor
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     /// Runs `body` with exclusive access to this actor's state, like an isolated actor method.
+    ///
+    /// Unlike a Swift actor this gate is NOT reentrant across suspension: an `Exclusive` body that
+    /// awaits another `Exclusive` method of the same actor (directly, or via a callback that lands
+    /// back on this actor) deadlocks. Route internal call chains to non-gated private methods, the
+    /// way the ported actors do. Swift frees the actor at each suspension, so a straightforward
+    /// transliteration of reentrant Swift code will hang here.
     protected async Task<T> Exclusive<T>(Func<Task<T>> body)
     {
         await _gate.WaitAsync().ConfigureAwait(false);
@@ -104,13 +110,28 @@ public abstract class ObservableObject : INotifyPropertyChanged
     {
         if (EqualityComparer<T>.Default.Equals(storage, value)) return false;
         storage = value;
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        PostPropertyChanged(name);
         return true;
     }
 
-    protected void RaiseChanged([CallerMemberName] string? name = null)
+    protected void RaiseChanged([CallerMemberName] string? name = null) => PostPropertyChanged(name);
+
+    /// <summary>
+    /// The notifications must reach subscribers on the main actor: live properties are also mutated
+    /// from background jobs (the 33 ms stream poller, the galaxy index refresh), and every view
+    /// touches visuals in its handler. On the Swift side the store is @MainActor-confined, so the
+    /// raise always happened on the main actor; here the hop happens here, at the raise.
+    /// </summary>
+    private void PostPropertyChanged(string? name)
     {
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        try
+        {
+            MainActor.Post(() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name)));
+        }
+        catch
+        {
+            // The dispatcher is gone (app quitting mid-stream) — nothing left to notify.
+        }
     }
 }
 

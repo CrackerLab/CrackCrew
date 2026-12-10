@@ -118,10 +118,6 @@ public sealed partial class OrchestratorStore
     private async Task PerformWatchdogInspection(Guid roomId, bool forceModelReview = false)
     {
         if (!CanModifyData) return;
-        lock (_gate)
-        {
-            if (WatchdogChecks.ContainsKey(roomId)) return;
-        }
         var idx = LockedRoomIndex(roomId);
         var agentsSnapshot = Locked(() => Agents.ToList());
         var room = idx is { } roomIndex ? Rooms[roomIndex] : null;
@@ -131,7 +127,14 @@ public sealed partial class OrchestratorStore
         if (target is null || supervisor is null) return;
 
         var checkHandle = new ActiveRunHandle(supervisor.Id, roomId);
-        WatchdogChecks[roomId] = checkHandle;
+        lock (_gate)
+        {
+            // Guard and register in one critical section: two timer ticks (or a manual run racing a
+            // tick) must not both pass the check before either registers — the read above is
+            // idempotent, so racing calls only ever differ in which one wins the registration.
+            if (WatchdogChecks.ContainsKey(roomId)) return;
+            WatchdogChecks[roomId] = checkHandle;
+        }
         UpdateOccupiedRooms();
         TaskRoom roomSnapshot;
         try

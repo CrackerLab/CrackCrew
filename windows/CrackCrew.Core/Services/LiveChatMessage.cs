@@ -45,9 +45,15 @@ public sealed class PendingChatEvents
     }
 }
 
-/// Main-actor confined (`@MainActor`); every member runs on the WPF dispatcher thread.
+/// Main-actor confined (`@MainActor`); every member runs on the WPF dispatcher thread. One caller
+/// is exempt and hop-free: the 33 ms stream poller folds its batches in from the thread pool, so
+/// `Append` serializes its read-modify-write with a lock — otherwise the final drain on the main
+/// thread and the last poller batch could each overwrite the other's text (Swift serialized both
+/// sides on the main actor).
 public sealed class LiveChatMessage : ObservableObject
 {
+    private readonly object _gate = new();
+
     public Guid RoomId { get; }
     public DateTimeOffset StartedAt { get; }
 
@@ -82,6 +88,14 @@ public sealed class LiveChatMessage : ObservableObject
         var hasDelta = batch.Text.Length > 0 || batch.Thinking.Length > 0 || batch.Activities.Count > 0 || batch.LiveUsage is not null;
         if (!hasDelta) return;
 
+        lock (_gate)
+        {
+            AppendLocked(batch);
+        }
+    }
+
+    private void AppendLocked(PendingChatEvents.Batch batch)
+    {
         var now = Dates.Now;
         SetProperty(ref _lastEventAt, now);
         // The Swift copy-on-write struct copy deep-copies the activity array; copy it explicitly here

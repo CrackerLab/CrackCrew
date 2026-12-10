@@ -9,6 +9,9 @@ namespace CrackCrew.Core;
 /// <summary>Win32 declarations used by Subprocess and WorkspaceSandbox.</summary>
 internal static class Native
 {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern uint GetOEMCP();
+
     // ---- handles & pipes
 
     [StructLayout(LayoutKind.Sequential)]

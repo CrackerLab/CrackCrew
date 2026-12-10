@@ -30,7 +30,10 @@ public partial class App : Application
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
         // The orchestrator store is main-actor confined in Swift; on Windows that is the dispatcher.
-        MainActor.Configure(new DispatcherSynchronizationContext());
+        // Capture the context WPF has already installed on this (UI) thread: a freshly constructed
+        // DispatcherSynchronizationContext instance never compares equal to the installed one, so
+        // `MainActor.IsCurrent` would stay false and every UI-thread Post would defer a frame.
+        MainActor.Configure(SynchronizationContext.Current ?? new DispatcherSynchronizationContext());
 
         LoadAppearance().Apply();
 

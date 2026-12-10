@@ -476,7 +476,10 @@ public sealed partial class OrchestratorStore : ObservableObject
 
     internal PersistedAppState MakePersistedSnapshot()
     {
-        var persistedRooms = Locked(() => Rooms.ToList());
+        // Copy the rooms (rooms are reference types and `ValueList` mutates in place — Swift's `var
+        // persistedRooms = rooms` was a value copy) so the live-message splice below can never read
+        // or write the live room's list while a main-thread mutation is in flight.
+        var persistedRooms = Locked(() => Rooms.Select(CopyRoom).ToList());
         List<KeyValuePair<Guid, LiveChatMessage>> liveSnapshot;
         lock (_gate)
         {
@@ -495,7 +498,7 @@ public sealed partial class OrchestratorStore : ObservableObject
             Agents = Agents,
             ActiveOrchestratorId = ActiveOrchestratorId,
             MaxAutoHops = MaxAutoHops,
-            Rooms = new ValueList<TaskRoom>(persistedRooms.Select(CopyRoom)),
+            Rooms = new ValueList<TaskRoom>(persistedRooms),
             SelectedRoomId = SelectedRoomId,
             DefaultCrewIds = DefaultCrewIds,
             PermissionMode = PermissionMode
@@ -700,14 +703,20 @@ public sealed partial class OrchestratorStore : ObservableObject
                     _pendingGalaxyPaths.Clear();
                     _pendingGalaxyFullRefresh = false;
                     _pendingGalaxyForcedRead = false;
-                    if (!fullRefresh && changes.Count == 0) break;
+                    if (!fullRefresh && changes.Count == 0)
+                    {
+                        // The flag reset shares the drain lock. Resetting it in a separate lock after
+                        // the loop lost any request that merged in between: the caller saw the flag
+                        // up and returned, and no run was left to consume it.
+                        _isGalaxyRefreshing = false;
+                        break;
+                    }
                 }
                 var snapshot = await engine.RebuildIndexAsync(Locked(() => Rooms.ToList()),
                     changedRoomIDs: fullRefresh ? null : changes,
                     invalidatedPaths: paths, forceFileRefresh: forceFileRead);
                 ApplyGalaxySnapshot(snapshot);
             }
-            lock (_gate) _isGalaxyRefreshing = false;
             RaiseChanged(nameof(IsGalaxyRefreshing));
         });
     }
@@ -901,6 +910,12 @@ public sealed partial class OrchestratorStore : ObservableObject
             foreach (var key in _automaticRelayFailures.Keys.Where(key => key.RoomID == room.Id).ToList())
             {
                 _automaticRelayFailures.Remove(key);
+            }
+            // Swift's deleteRoom also calls clearWorkspaceDedupCache(forRoomId:) — without it the
+            // (roomId, agentId) keys of deleted rooms accumulate forever.
+            foreach (var key in _deliveredContext.Keys.Where(key => key.RoomID == room.Id).ToList())
+            {
+                _deliveredContext.Remove(key);
             }
             _rooms.RemoveAll(candidate => candidate.Id == room.Id);
         }

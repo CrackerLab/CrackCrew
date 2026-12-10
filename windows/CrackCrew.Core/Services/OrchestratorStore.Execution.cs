@@ -326,13 +326,22 @@ public sealed partial class OrchestratorStore
                         await Task.Delay(33, streamCancellation.Token);
                         var batch = events.Drain();
                         dirty = dirty || batch.Text.Length > 0 || batch.Thinking.Length > 0 || batch.Activities.Count > 0;
-                        live.Append(batch);
-                        if (dirty && DateTimeOffset.UtcNow >= saveAt)
+                        var persistNow = dirty && DateTimeOffset.UtcNow >= saveAt;
+                        // Swift's polling Task is created inside a @MainActor method, so folding the
+                        // batch and the mid-turn persist run on the main actor there. Confining them
+                        // here keeps `live` and the persisted snapshot single-threaded (the snapshot
+                        // can splice live rooms against main-thread mutations) and keeps the persist
+                        // submissions ordered against the turn-end save.
+                        MainActor.Post(() =>
                         {
-                            PersistImmediatelyAsync();
-                            dirty = false;
-                            saveAt = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
-                        }
+                            live.Append(batch);
+                            if (persistNow)
+                            {
+                                dirty = false;
+                                saveAt = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(2);
+                                PersistImmediatelyAsync();
+                            }
+                        });
                     }
                 }
                 catch (OperationCanceledException)
