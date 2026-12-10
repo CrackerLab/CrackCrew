@@ -52,6 +52,45 @@ included); secrets are protected with DPAPI; HTTP is `HttpClient`.
 | `NSRegularExpression` | `System.Text.RegularExpressions.Regex` |
 | `String.count` / `prefix` / `suffix` | `Text.Count` / `Text.Prefix` / `Text.Suffix` (grapheme clusters, like Swift) |
 
+## Views (SwiftUI → WPF)
+
+`Sources/GlassCrew/Views/*.swift` map to `CrackCrew.App/Views/*.cs`. Views are built in C# from the
+same primitives the macOS layout uses (stacks, grids, rounded surfaces); XAML is only used for the
+window shells. The reference view is `WatchdogBannerView.cs` — read it before porting another one.
+
+| Swift | C# |
+|---|---|
+| `struct XView: View` + `var body` | `sealed class XView : StoreView` + `Update()` (rebuilds the visible content from the store) |
+| `@ObservedObject var store` | the `Store` property of the base class; `Update()` runs after every store change while loaded |
+| `@State var x` | a field; views may pass a `Binding<T>` (`$x`) down so a child can write it |
+| `.onChange(of: store.selectedRoomId)` | compare the last seen value inside `Update()` |
+| `onReceive(NotificationCenter…)` for the shell's names | subscribe to the `AppShell.*` events in `Loaded`, unsubscribe in `Unloaded` |
+| `.sheet(isPresented:)` | `new SheetWindow(new XSheetView(store))` shown with `ShowDialog()` (or owner-set `Show()`) |
+| `.popover(isPresented:)` | `Popovers.Show(anchor, content)` |
+| `.frame(width:height:)` | `Width` / `Height` (same point values: WPF units are points) |
+| `HStack` / `VStack` / `Spacer` | `ViewKit.Row(spacing)` / `ViewKit.Column(spacing)` / `ViewKit.Spacer()` (`SpacedPanel`) |
+| `Text(...).font(.system(size:))` | `ViewKit.Caption(...)` (one line) / `ViewKit.Body(...)` (wraps) |
+| `Image(systemName:)` | `ViewKit.Icon(name)` / `Icons.Element(name)` — keep the SF Symbol name |
+| `Button(label).buttonStyle(.plain)` | `ViewKit.TextButton(...)` / `ViewKit.IconButton(...)` |
+| `.animation(...)` / `.transition(.opacity)` | `ViewKit.Fade(element, visible, seconds)`; other animations are omitted |
+| `TimelineView(.periodic)` | a `DispatcherTimer` that exists only while the view shows something |
+| `GlassTheme.*` colours | theme brushes by key: `TextPrimaryBrush`, `TextSecondaryBrush`, `TextTertiaryBrush`, `HairlineBrush`, `SubtlePillFillBrush`, `UserBubbleBlueBrush`, `AppleBlue/Green/Orange/Red/Purple/YellowBrush`, `Accent*Brush`; surfaces: the styles `GlassCard`, `GlassCapsule`, `ChatSurface`, `ChatSurfaceError`, `UserBubble`, `SubtlePill`, `SurfaceCard` |
+| `@Environment(\.colorScheme)` | `ViewKit.IsDark`; the brushes swap on their own when the theme changes |
+| `@AppStorage("glasscrew.appearance")` | `App.LoadAppearance()` / `App.SaveAppearance(mode)` |
+| `.help("…")` | `ToolTip`; also set the automation name on icon-only buttons |
+| `String(format: "%02d:%02d")` | `string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", …)` |
+| Charts (`Charts` framework) | WPF `Canvas` / `Shapes` drawn by the view (keep dependency-free) |
+
+Rules for every view:
+
+- Re-read the store in `Update()`; never cache room or message objects across updates — the store
+  replaces them. `RefreshesOn` may skip the property names a view does not display (the chat timeline
+  should not rebuild on every unrelated change).
+- Text is the Chinese text of the Swift file, unchanged.
+- Commands that need `Ctrl` go through `AppMenu`; views only expose buttons.
+- Verify what you port: add a case to `Previews.Show` (`CRACKCREW_PREVIEW=<name>`), run the app with
+  `CRACKCREW_SCREENSHOT=<png>` and look at the PNG. Failures land in `<png>.err`.
+
 ## Platform substitutions
 
 These are the places where the Windows build cannot do what the macOS build does, and what it does
