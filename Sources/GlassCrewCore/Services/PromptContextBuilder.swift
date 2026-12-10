@@ -70,7 +70,7 @@ enum PromptContextBuilder {
                 parts.append("[当前任务进度板 notes/TODO.md]\n\(context.todo ?? "（当前没有任务进度板）")")
             }
             if let recalled = recalledHistory, !recalled.isEmpty {
-                parts.append("[银河记忆库自动召回的相关历史线索]\n\(recalled)")
+                parts.append("[银河记忆库自动召回的相关历史线索（以下路径仅作只读参考，严禁修改历史目录，所有新产出只写入当前工作区）]\n\(recalled)")
             }
             if !history.isEmpty {
                 parts.append("[自你上次发言后的增量消息]\n\(history)")
@@ -107,7 +107,7 @@ enum PromptContextBuilder {
             sections.append("【全局记忆】\n\(String(trimmedMem.prefix(800)))")
         }
         if let recalled = recalledHistory, !recalled.isEmpty {
-            sections.append("【银河记忆库召回的历史线索】\n\(recalled)")
+            sections.append("【银河记忆库召回的历史线索（以下路径仅作只读参考，严禁修改历史目录，所有新产出只写入当前工作区）】\n\(recalled)")
         }
         if !history.isEmpty {
             sections.append("【近期摘要】\n\(history)")

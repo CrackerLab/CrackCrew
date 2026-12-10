@@ -345,12 +345,20 @@ final class CLIRunner: Sendable {
                     defer {
                         if let codexLastMsgURL { try? FileManager.default.removeItem(at: codexLastMsgURL) }
                     }
-                    let environment = EnvironmentResolver.shared.resolvedEnvironment()
+                    var environment = EnvironmentResolver.shared.resolvedEnvironment()
                     var launchURL = URL(fileURLWithPath: executablePath)
                     var launchArguments = arguments
-                    if agent.driver == .opencodeCLI,
-                       effectiveMode == .safe || environment["CRACKCREW_OPENCODE_PLUGINS"] != "1" {
-                        launchArguments.insert("--pure", at: 1)
+                    if agent.driver == .opencodeCLI {
+                        if effectiveMode == .safe || environment["CRACKCREW_OPENCODE_PLUGINS"] != "1" {
+                            launchArguments.insert("--pure", at: 1)
+                        }
+                        if let permissionJSON = Self.openCodePermissionEnvironmentValue(
+                            mode: effectiveMode,
+                            workingDirectory: workingDirectory,
+                            existingValue: environment["OPENCODE_PERMISSION"]
+                        ) {
+                            environment["OPENCODE_PERMISSION"] = permissionJSON
+                        }
                     }
                     if effectiveMode != .turbo && (agent.driver == .opencodeCLI || agent.driver == .customCLI) {
                         guard let profile = WorkspaceSandbox.profile(mode: effectiveMode, directory: canonicalWorkingDir,
@@ -707,6 +715,79 @@ final class CLIRunner: Sendable {
         if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(E2BIG) { return true }
         guard let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error else { return false }
         return isArgumentTooLong(underlying)
+    }
+
+    static func openCodePermissionEnvironmentValue(
+        mode: ExecutionPermissionMode,
+        workingDirectory: URL,
+        existingValue: String? = nil
+    ) -> String? {
+        let roots = openCodeReferenceRoots(for: workingDirectory)
+        var config: [String: Any] = [:]
+        if let existingValue,
+           let data = existingValue.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            config = parsed
+        }
+
+        if mode == .turbo {
+            if config["external_directory"] == nil {
+                config["external_directory"] = "allow"
+            } else if let action = config["external_directory"] as? String, action.lowercased() == "ask" {
+                config["external_directory"] = "allow"
+            } else if var rules = config["external_directory"] as? [String: Any] {
+                if rules["*"] == nil {
+                    rules["*"] = "allow"
+                }
+                config["external_directory"] = rules
+            }
+        } else {
+            guard !roots.isEmpty else { return existingValue }
+            let patterns = roots.flatMap { root -> [String] in
+                let trimmed = root == "/" ? "" : root.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+                return ["\(trimmed)/*", "\(trimmed)/**"]
+            }
+            if config["external_directory"] == nil {
+                var rules: [String: String] = [:]
+                for pattern in patterns { rules[pattern] = "allow" }
+                config["external_directory"] = rules
+            } else if let action = config["external_directory"] as? String, action.lowercased() == "ask" {
+                var rules: [String: String] = ["*": "ask"]
+                for pattern in patterns { rules[pattern] = "allow" }
+                config["external_directory"] = rules
+            } else if var rules = config["external_directory"] as? [String: Any] {
+                for pattern in patterns where rules[pattern] == nil {
+                    rules[pattern] = "allow"
+                }
+                config["external_directory"] = rules
+            } else {
+                return existingValue
+            }
+        }
+
+        guard let encoded = try? JSONSerialization.data(
+            withJSONObject: config,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ) else {
+            return existingValue
+        }
+        return String(data: encoded, encoding: .utf8)
+    }
+
+    private static func openCodeReferenceRoots(for workingDirectory: URL) -> [String] {
+        let standardized = workingDirectory.standardizedFileURL
+        let canonical = standardized.resolvingSymlinksInPath()
+        var roots: Set<String> = []
+        for dir in [canonical, standardized] {
+            let parent = dir.deletingLastPathComponent()
+            if parent.lastPathComponent == "Tasks" {
+                let root = parent.deletingLastPathComponent().path
+                if !root.isEmpty && root != "/" {
+                    roots.insert(root)
+                }
+            }
+        }
+        return roots.sorted()
     }
 
     private func missingBinaryResult(_ message: String, start: Date) -> RunnerResult {

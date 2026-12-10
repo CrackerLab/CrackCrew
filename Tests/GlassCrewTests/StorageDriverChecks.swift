@@ -111,4 +111,84 @@ struct StorageDriverChecks {
             #expect(result.finalText == (expectSuccess ? "accepted" : "partial text"))
         }
     }
+
+    @Test func checkOpenCodeExternalDirectoryPermissionAndSandbox() async throws {
+        let root = try testDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let currentRoom = root.appendingPathComponent("Tasks/current-room", isDirectory: true)
+        let historyNotes = root.appendingPathComponent("Tasks/history-room/notes", isDirectory: true)
+        try fm.createDirectory(at: currentRoom, withIntermediateDirectories: true)
+        try fm.createDirectory(at: historyNotes, withIntermediateDirectories: true)
+        let historyBrief = historyNotes.appendingPathComponent("BRIEF.md")
+        try Data("historical-lemonade-brief".utf8).write(to: historyBrief)
+
+        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath().path
+        let autoJSON = try #require(CLIRunner.openCodePermissionEnvironmentValue(mode: .auto, workingDirectory: currentRoom))
+        let autoParsed = try #require(try JSONSerialization.jsonObject(with: Data(autoJSON.utf8)) as? [String: Any])
+        let autoExt = try #require(autoParsed["external_directory"] as? [String: String])
+        #expect(autoExt["\(canonicalRoot)/*"] == "allow")
+        #expect(autoExt["\(canonicalRoot)/**"] == "allow")
+
+        let mergedJSON = try #require(CLIRunner.openCodePermissionEnvironmentValue(
+            mode: .safe,
+            workingDirectory: currentRoom,
+            existingValue: #"{"read":{"*.secret":"deny"},"external_directory":{"/tmp/custom/*":"allow"}}"#
+        ))
+        let mergedParsed = try #require(try JSONSerialization.jsonObject(with: Data(mergedJSON.utf8)) as? [String: Any])
+        let mergedRead = try #require(mergedParsed["read"] as? [String: String])
+        let mergedExt = try #require(mergedParsed["external_directory"] as? [String: String])
+        #expect(mergedRead["*.secret"] == "deny")
+        #expect(mergedExt["/tmp/custom/*"] == "allow")
+        #expect(mergedExt["\(canonicalRoot)/**"] == "allow")
+
+        #expect(CLIRunner.openCodePermissionEnvironmentValue(mode: .auto, workingDirectory: root) == nil)
+        let turboJSON = try #require(CLIRunner.openCodePermissionEnvironmentValue(mode: .turbo, workingDirectory: root))
+        let turboParsed = try #require(try JSONSerialization.jsonObject(with: Data(turboJSON.utf8)) as? [String: Any])
+        #expect(turboParsed["external_directory"] as? String == "allow")
+
+        let fixtureProfile = try #require(WorkspaceSandbox.profile(
+            mode: .auto,
+            directory: URL(fileURLWithPath: "/opt/crackcrew-fixture/Tasks/current-room"),
+            driver: .opencodeCLI,
+            environment: [:]
+        ))
+        #expect(fixtureProfile.contains("(deny file-write*)"))
+        #expect(fixtureProfile.contains("(allow file-write* (subpath \"/opt/crackcrew-fixture/Tasks/current-room\"))"))
+        #expect(!fixtureProfile.contains("(allow file-write* (subpath \"/opt/crackcrew-fixture\"))"))
+        #expect(!fixtureProfile.contains("(allow file-write* (subpath \"/opt/crackcrew-fixture/Tasks/history-room\"))"))
+
+        let driver = root.appendingPathComponent("mock-opencode")
+        let gitDir = currentRoom.appendingPathComponent(".git", isDirectory: true)
+        try fm.createDirectory(at: gitDir, withIntermediateDirectories: true)
+        let escapedBrief = historyBrief.path.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedGitWrite = gitDir.appendingPathComponent("mutated.txt").path.replacingOccurrences(of: "'", with: "'\\''")
+        let escapedCurrentWrite = currentRoom.appendingPathComponent("output.txt").path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+            #!/bin/sh
+            test -n "$OPENCODE_PERMISSION" || exit 41
+            printf '%s' "$OPENCODE_PERMISSION" | /usr/bin/grep -Fq '\(canonicalRoot)/**' || exit 42
+            test "$(/bin/cat '\(escapedBrief)')" = "historical-lemonade-brief" || exit 43
+            if /usr/bin/touch '\(escapedGitWrite)' 2>/dev/null; then exit 44; fi
+            /usr/bin/touch '\(escapedCurrentWrite)' || exit 45
+            printf '%s\\n' '{"type":"text","part":{"type":"text","text":"verified-cross-room-read"}}'
+            printf '%s\\n' '{"type":"step_finish","part":{"reason":"stop"}}'
+            """
+        try Data(script.utf8).write(to: driver, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: driver.path)
+
+        var agent = AgentConfig.defaultRoster().first { $0.driver == .opencodeCLI } ?? AgentConfig.defaultRoster()[0]
+        agent.driver = .opencodeCLI
+        agent.binaryPath = driver.path
+        let result = await CLIRunner().run(
+            agent: agent, prompt: "read history brief", workingDirectory: currentRoom,
+            sessionId: nil, permissionMode: .auto,
+            handle: ActiveRunHandle(agentId: agent.id, roomId: UUID()),
+            onStreamDelta: { _ in }, onActivity: { _ in }
+        )
+        #expect(result.errorKind == .none, "\(result.errorMessage ?? "Unexpected OpenCode error")")
+        #expect(result.finalText == "verified-cross-room-read")
+        #expect(fm.fileExists(atPath: currentRoom.appendingPathComponent("output.txt").path))
+        #expect(!fm.fileExists(atPath: gitDir.appendingPathComponent("mutated.txt").path))
+    }
 }
