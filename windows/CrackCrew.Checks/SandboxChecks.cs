@@ -200,6 +200,37 @@ public static class SandboxChecks
         Check.True(clock.Elapsed < TimeSpan.FromSeconds(15), "the run took " + clock.Elapsed);
     }
 
+    [Check("Subprocess: drains output and input before returning")]
+    public static async Task DrainsOutputAndInput()
+    {
+        // RegressionChecks.testSubprocessDrainsOutputAndInputBeforeReturning. Large volumes on all
+        // three streams at once: a runner that reads one stream at a time deadlocks on a full pipe,
+        // and one that holds the child's write ends reports truncated output for a clean run.
+        var node = Subprocess.SearchPath("node.exe");
+        Check.NotNull(node, "node.exe on PATH");
+        var script = Path.Combine(Path.GetTempPath(), "cc-drain-" + Guid.NewGuid().ToString("N")[..6] + ".js");
+        await File.WriteAllTextAsync(script,
+            "const done = (stream, n) => new Promise(resolve => stream.end(Buffer.alloc(n), resolve));\n" +
+            "(async () => { await done(process.stdout, 850000); await done(process.stderr, 600000); process.stdin.pipe(process.stdout); })();\n");
+        var input = Enumerable.Repeat((byte)'A', 700_000).ToArray();
+        var stdout = new List<byte>();
+        var stderr = new List<byte>();
+        try
+        {
+            var result = await Subprocess.Run(node, [script],
+                data => { lock (stdout) stdout.AddRange(data); },
+                stderr: data => { lock (stderr) stderr.AddRange(data); },
+                input: input, timeout: TimeSpan.FromSeconds(8));
+            Check.Equal(0, result.Status, "exit code");
+            Check.False(result.TimedOut, "TimedOut flag");
+            Check.False(result.OutputTruncated, "OutputTruncated flag");
+            Check.Equal(1_550_000, stdout.Count, "stdout bytes");
+            Check.True(stdout.Skip(stdout.Count - input.Length).SequenceEqual(input), "the echoed input should follow the 850000 bytes");
+            Check.Equal(600_000, stderr.Count, "stderr bytes");
+        }
+        finally { File.Delete(script); }
+    }
+
     [Check("Subprocess: SearchPath resolves cmd.exe and rejects an unknown name")]
     public static void SearchPath()
     {

@@ -744,14 +744,8 @@ public sealed class WorkspaceHistory
         {
             throw new WorkspaceHistoryException(WorkspaceHistoryException.FailureKind.Git, "Git 操作超时。");
         }
-        // WIN: Subprocess.Run always reports OutputTruncated=true — the parent keeps its copies of
-        // the child's pipe write ends open until the run returns, so the output pumps never reach
-        // EOF and the drain window always claims truncation. The flag therefore carries no
-        // information here and is ignored; the 60 second timeout bounds the run instead. Once the
-        // Subprocess pipe set closes its write ends after launch, the two checks the Swift code
-        // makes (`missingIsEmpty` and the failure branch) can be restored verbatim.
-        if (missingIsEmpty && result.Status == 1) return [];
-        if (result.Status != 0)
+        if (missingIsEmpty && result.Status == 1 && !result.OutputTruncated) return [];
+        if (result.Status != 0 || result.OutputTruncated)
         {
             byte[] errorBytes;
             lock (errors) errorBytes = [.. errors];
