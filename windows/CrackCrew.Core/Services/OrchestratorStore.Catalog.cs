@@ -189,6 +189,16 @@ public sealed partial class OrchestratorStore
         }
     }
 
+    /// Whether a driver's live catalog discovery is still running
+    /// (Swift `modelCatalogs[driver]?.isLoading`) — the loading badge the views render.
+    public bool IsCatalogLoading(DriverType driver)
+    {
+        lock (_gate)
+        {
+            return _modelCatalogs.TryGetValue(driver, out var catalog) && catalog.IsLoading;
+        }
+    }
+
     /// Swift `modelOptions(for driver:)`.
     public List<ModelOption> ModelOptions(DriverType driver)
     {

@@ -80,12 +80,8 @@ public sealed class RawEnumConverterFactory : JsonConverterFactory
     /// Raw names come from `RawValue()` extension methods generated for every persisted enum.
     internal static EnumName[] Names<TEnum>() where TEnum : struct, Enum => Cache.GetOrAdd(typeof(TEnum), static type =>
     {
-        // `Enum.GetValues(Type)` returns the enum's own array type; casting it to Enum[] throws
-        // InvalidCastException for value-type enums.
         var values = Enum.GetValues(type).Cast<Enum>().ToArray();
-        var method = type.GetMethods(BindingFlags.Public | BindingFlags.Static)
-            .FirstOrDefault(candidate => candidate.Name == "RawValue" && candidate.GetParameters().Length == 1
-                && candidate.GetParameters()[0].ParameterType == type);
+        var method = RawEnumMethods.RawValueMethod(type);
         return values.Select(value =>
         {
             var raw = method?.Invoke(null, new object[] { value }) as string;
@@ -95,6 +91,34 @@ public sealed class RawEnumConverterFactory : JsonConverterFactory
 
     internal static string RawValue<TEnum>(TEnum value) where TEnum : struct, Enum
         => Names<TEnum>().First(name => EqualityComparer<TEnum>.Default.Equals((TEnum)(object)name.Value, value)).Raw;
+}
+
+/// <summary>
+/// Locates the `RawValue(this T)` extension method of an enum type. The method lives on a static
+/// extensions class, and `Type.GetMethods` on an enum returns none of them — so the extensions
+/// classes of the assembly are scanned once.
+/// </summary>
+internal static class RawEnumMethods
+{
+    private static readonly Dictionary<Type, MethodInfo> Methods = Build();
+
+    private static Dictionary<Type, MethodInfo> Build()
+    {
+        var map = new Dictionary<Type, MethodInfo>();
+        foreach (var type in typeof(RawEnumMethods).Assembly.GetTypes())
+        {
+            if (!type.IsClass || !type.IsAbstract || !type.IsSealed) continue;
+            foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Static))
+            {
+                if (method.Name != "RawValue" || !method.IsDefined(typeof(System.Runtime.CompilerServices.ExtensionAttribute), false)) continue;
+                var parameter = method.GetParameters()[0];
+                if (parameter.ParameterType.IsEnum) map.TryAdd(parameter.ParameterType, method);
+            }
+        }
+        return map;
+    }
+
+    public static MethodInfo? RawValueMethod(Type enumType) => Methods.GetValueOrDefault(enumType);
 }
 
 /// ValueMap needs a parameterless constructor *and* structural copies out of JSON.

@@ -1315,6 +1315,9 @@ public sealed partial class OrchestratorStore : ObservableObject
         RaiseChanged(nameof(RuntimeStates));
     }
 
+    /// Swift `rooms[idx].field = value` writeback for callers outside the store (views, checks).
+    public void UpdateRoom(Guid roomId, Action<TaskRoom> mutate) => MutateRoom(roomId, mutate);
+
     /// Read-modify-write of one stored room (Swift `rooms[idx].field = value` writeback).
     internal void MutateRoom(Guid roomId, Action<TaskRoom> mutate)
     {

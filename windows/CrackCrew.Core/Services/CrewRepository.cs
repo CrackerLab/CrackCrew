@@ -506,16 +506,12 @@ public sealed class StrictEnumConverterFactory : JsonConverterFactory
 
 public sealed class StrictEnumConverter<T> : JsonConverter<T> where T : struct, Enum
 {
-    // WIN: RawEnumConverterFactory.Names<T> casts `Enum.GetValues(Type)` to Enum[], which throws
-    // InvalidCastException for value-type enums on .NET 8 (array covariance does not cover value
-    // types) — the same raw-name resolution runs here on the generic GetValues<T>() instead.
+    // Same raw-name resolution as CrewJson's RawEnumConverter, strict on unknown values.
     private static readonly (string Raw, T Value)[] Names = BuildNames();
 
     private static (string Raw, T Value)[] BuildNames()
     {
-        var method = typeof(T).GetMethods(BindingFlags.Public | BindingFlags.Static)
-            .FirstOrDefault(candidate => candidate.Name == "RawValue" && candidate.GetParameters().Length == 1
-                && candidate.GetParameters()[0].ParameterType == typeof(T));
+        var method = RawEnumMethods.RawValueMethod(typeof(T));
         return Enum.GetValues<T>().Select(value =>
         {
             var raw = method?.Invoke(null, new object[] { value }) as string;
@@ -639,8 +635,10 @@ public sealed class ResilientModelConverterFactory : JsonConverterFactory
 
     public override JsonConverter? CreateConverter(Type typeToConvert, JsonSerializerOptions options)
     {
-        // The patched object deserializes through the sibling converters of the same options, minus
-        // this factory (a plain copy would recurse into itself through JsonNode.Deserialize).
+        // The patched text deserializes through a copy of the same options minus this factory: its
+        // root would match the factory again and patch itself without end. The nested rooms,
+        // messages and entries are covered by Patch, which walks the model's own property types.
+        // Write hands the value back to its options, so it needs the factory-less copy as well.
         var inner = new JsonSerializerOptions(options);
         inner.Converters.Remove(this);
         return (JsonConverter?)Activator.CreateInstance(
@@ -648,7 +646,8 @@ public sealed class ResilientModelConverterFactory : JsonConverterFactory
             inner, inner.Converters.OfType<MillisecondsSince1970Converter>().Any());
     }
 
-    private sealed class Converter<T>(JsonSerializerOptions inner, bool millisecondsDates) : JsonConverter<T> where T : class
+    private sealed class Converter<T>(JsonSerializerOptions inner, bool millisecondsDates)
+        : JsonConverter<T> where T : class
     {
         public override T? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
@@ -672,16 +671,16 @@ internal static class ResilientModelDefaults
         [typeof(AgentConfig)] = (json, _) =>
         {
             var id = RequiredText(json, "id");
-            Absent(json, "name", () => id!);
-            Absent(json, "handle", () => id!);
-            Absent(json, "roleSummary", () => "");
-            Absent(json, "driver", () => "custom_cli");
-            Absent(json, "binaryPath", () => "");
-            Absent(json, "modelId", () => "");
-            Absent(json, "apiBaseURL", () => "");
-            Absent(json, "apiKey", () => "");
-            Absent(json, "customCommandTemplate", () => "");
-            Absent(json, "accent", () => "cyan");
+            AbsentText(json, "name", () => id!);
+            AbsentText(json, "handle", () => id!);
+            AbsentText(json, "roleSummary", () => "");
+            AbsentText(json, "driver", () => "custom_cli");
+            AbsentText(json, "binaryPath", () => "");
+            AbsentText(json, "modelId", () => "");
+            AbsentText(json, "apiBaseURL", () => "");
+            AbsentText(json, "apiKey", () => "");
+            AbsentText(json, "customCommandTemplate", () => "");
+            AbsentText(json, "accent", () => "cyan");
             Absent(json, "canBeOrchestrator", () => "false");
             Absent(json, "isEnabled", () => "true");
         },
@@ -701,11 +700,11 @@ internal static class ResilientModelDefaults
             Absent(json, "id", GuidText);
             Absent(json, "timestamp", () => DateText(DateTimeOffset.Now, millisecondsDates));
             Absent(json, "roomId", GuidText);
-            Absent(json, "roomTitle", () => "未命名任务");
-            Absent(json, "agentId", () => "");
-            Absent(json, "agentName", () => "");
-            Absent(json, "driver", () => "custom_cli");
-            Absent(json, "modelId", () => "");
+            AbsentText(json, "roomTitle", () => "未命名任务");
+            AbsentText(json, "agentId", () => "");
+            AbsentText(json, "agentName", () => "");
+            AbsentText(json, "driver", () => "custom_cli");
+            AbsentText(json, "modelId", () => "");
             Absent(json, "durationSeconds", () => "0");
             Absent(json, "isFreePool", () => "false");
         },
@@ -713,9 +712,9 @@ internal static class ResilientModelDefaults
         [typeof(ChatMessage)] = (json, millisecondsDates) =>
         {
             Absent(json, "id", GuidText);
-            Absent(json, "senderType", () => "system");
-            Absent(json, "senderName", () => "");
-            Absent(json, "content", () => "");
+            AbsentText(json, "senderType", () => "system");
+            AbsentText(json, "senderName", () => "");
+            AbsentText(json, "content", () => "");
             Absent(json, "activities", () => "[]");
             Absent(json, "fileCards", () => "[]");
             Absent(json, "isStreaming", () => "false");
@@ -726,12 +725,12 @@ internal static class ResilientModelDefaults
         [typeof(WatchdogConfig)] = (json, _) =>
         {
             Absent(json, "isEnabled", () => "false");
-            Absent(json, "targetAgentId", () => "");
-            Absent(json, "supervisorAgentId", () => "");
+            AbsentText(json, "targetAgentId", () => "");
+            AbsentText(json, "supervisorAgentId", () => "");
             Absent(json, "intervalMinutes", () => "60");
             Absent(json, "maxRestarts", () => "3");
             Absent(json, "restartsUsed", () => "0");
-            Absent(json, "originalGoal", () => "");
+            AbsentText(json, "originalGoal", () => "");
         },
 
         // TaskRoom.init(from decoder:) — `folderName` falls back to the (possibly generated) id and
@@ -739,7 +738,8 @@ internal static class ResilientModelDefaults
         [typeof(TaskRoom)] = (json, millisecondsDates) =>
         {
             if (!json.ContainsKey("id")) json["id"] = CrewRepository.UUIDText(Guid.NewGuid());
-            Absent(json, "folderName", () => RequiredText(json, "id")!);
+            AbsentText(json, "title", () => "新任务");
+            AbsentText(json, "folderName", () => RequiredText(json, "id")!);
             Absent(json, "createdAt", () => DateText(DateTimeOffset.Now, millisecondsDates));
             Absent(json, "updatedAt", () => json.TryGetPropertyValue("createdAt", out var created) && created is not null
                 ? created.ToJsonString()
@@ -752,7 +752,7 @@ internal static class ResilientModelDefaults
         [typeof(PersistedAppState)] = (json, millisecondsDates) =>
         {
             Absent(json, "agents", () => JsonSerializer.Serialize(AgentConfig.DefaultRoster(), CrewRepository.PayloadOptions));
-            Absent(json, "activeOrchestratorId", () => "neon");
+            AbsentText(json, "activeOrchestratorId", () => "neon");
             Absent(json, "maxAutoHops", () => "3");
             Absent(json, "rooms", () => "[]");
         },
@@ -763,18 +763,70 @@ internal static class ResilientModelDefaults
     /// Returns the patched JSON text, or null when the value is not an object to patch.
     public static string? Patch(JsonElement root, Type type, bool millisecondsDates)
     {
-        if (root.ValueKind != JsonValueKind.Object) return null;
-        if (!Patches.TryGetValue(type, out var patch)) return null;
         var node = JsonSerializer.Deserialize<JsonObject>(root.GetRawText());
-        if (node is null) return null;
-        patch(node, millisecondsDates);
+        if (node is null || !PatchNode(node, type, millisecondsDates)) return null;
         return node.ToJsonString();
+    }
+
+    /// <summary>
+    /// Applies this object's own defaults, then those of the resilient models nested in its
+    /// properties — directly (<c>TaskRoom.Watchdog</c>) and through lists and maps (<c>Rooms</c>,
+    /// <c>Messages</c>, <c>CheckpointTurns</c>). The patched root is deserialized without the
+    /// resilient factory, so the nested objects cannot rely on a converter pass of their own.
+    /// </summary>
+    private static bool PatchNode(JsonNode? node, Type type, bool millisecondsDates)
+    {
+        if (node is not JsonObject json || !Patches.TryGetValue(type, out var patch)) return false;
+        patch(json, millisecondsDates);
+        foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+        {
+            var name = property.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name
+                ?? SwiftCamelCaseNamingPolicy.Instance.ConvertName(property.Name);
+            if (!json.TryGetPropertyValue(name, out var value) || value is null) continue;
+            var itemType = ItemTypeOf(property.PropertyType);
+            if (itemType is null || !Patches.ContainsKey(itemType)) continue;
+            if (value is JsonArray items)
+            {
+                foreach (var item in items) PatchNode(item, itemType, millisecondsDates);
+            }
+            else if (value is JsonObject container)
+            {
+                // A nested model, or a map of them (keyed by name or UUID).
+                foreach (var child in IsMap(property.PropertyType)
+                         ? container.Select(entry => entry.Value)
+                         : new JsonNode?[] { container })
+                {
+                    PatchNode(child, itemType, millisecondsDates);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool IsMap(Type type)
+        => type.IsGenericType
+            && (type.GetGenericTypeDefinition() == typeof(ValueMap<,>)
+                || type.GetGenericTypeDefinition() == typeof(Dictionary<,>));
+
+    /// The model type held by a list or map property (the value type for maps); null for others.
+    private static Type? ItemTypeOf(Type type)
+    {
+        if (!type.IsGenericType) return null;
+        var arguments = type.GetGenericArguments();
+        if (IsMap(type)) return arguments[1];
+        return typeof(System.Collections.IEnumerable).IsAssignableFrom(type) ? arguments[0] : null;
     }
 
     /// Inserts `produce()` when `key` is absent — one Swift `decodeIfPresent ?? fallback` line each.
     private static void Absent(JsonObject json, string key, Func<string> produce)
     {
         if (!json.ContainsKey(key)) json[key] = JsonNode.Parse(produce());
+    }
+
+    /// Same, for a plain-text fallback: the string becomes the JSON string node itself.
+    private static void AbsentText(JsonObject json, string key, Func<string> produce)
+    {
+        if (!json.ContainsKey(key)) json[key] = produce();
     }
 
     private static string? RequiredText(JsonObject json, string key)
