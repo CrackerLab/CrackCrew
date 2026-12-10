@@ -24,6 +24,9 @@ public sealed class WatchdogBannerView : StoreView
             Padding = new Thickness(20, 2, 20, 6),
             Child = _stack
         };
+        // The one-second tick rebuilds the whole stack; once detached, stop instead of paying one
+        // last pointless rebuild on the next tick.
+        Unloaded += (_, _) => _clock.Stop();
     }
 
     private ActiveReviewState? ActiveReview => Store.CurrentRoomActiveReview;

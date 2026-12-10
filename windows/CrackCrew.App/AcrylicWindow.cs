@@ -31,6 +31,8 @@ public static class AcrylicWindow
     /// True once the composition call has succeeded for a window on this machine.
     public static bool IsSupported { get; private set; }
 
+    private static readonly HashSet<nint> _hooked = [];
+
     private static void OnEnabledChanged(DependencyObject target, DependencyPropertyChangedEventArgs args)
     {
         if (target is not Window window) return;
@@ -73,7 +75,13 @@ public static class AcrylicWindow
             if (SetWindowCompositionAttribute(handle, dataPointer))
             {
                 if (state != 0) IsSupported = true;
-                HwndSource.FromHwnd(handle)?.AddHook(WindowProc);
+                // Apply runs again on every WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE (the hook re-applies the
+                // plain blur and then the acrylic), so the hook must be registered once per window.
+                if (!_hooked.Contains(handle))
+                {
+                    HwndSource.FromHwnd(handle)?.AddHook(WindowProc);
+                    _hooked.Add(handle);
+                }
             }
         }
         finally

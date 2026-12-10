@@ -173,7 +173,14 @@ public sealed class MessageComposerView : StoreView
 
         _inputText.Changed += OnInputChanged;
         _showPermissionPopover.Changed += OnShowPermissionPopoverChanged;
-        Unloaded += (_, _) => ClosePermissionPopup();
+        // The window-lifetime bindings outlive this composer across rebuilds — without this, every
+        // rebuild stacks another handler (ghost popovers, stale text writes, N live composers).
+        Unloaded += (_, _) =>
+        {
+            _inputText.Changed -= OnInputChanged;
+            _showPermissionPopover.Changed -= OnShowPermissionPopoverChanged;
+            ClosePermissionPopup();
+        };
     }
 
     private string TrimmedInput => _inputText.Value.Trim();

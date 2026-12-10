@@ -63,8 +63,18 @@ public static class AppMenu
             checkpoint.Visibility = store.CanUndoCurrentRoom ? Visibility.Visible : Visibility.Collapsed;
             foreach (var option in appearanceItems) option.IsChecked = Equals(option.Tag, App.LoadAppearance());
         }
-        store.PropertyChanged += (_, _) => OnUI(Refresh);
-        AppAppearanceChanged += _ => OnUI(Refresh);
+        // The store is a process-lifetime object and the menu is not: without the Unloaded detach,
+        // a closed window keeps the menu alive through these handlers (and a second window would
+        // stack a second permanent Refresh on top).
+        store.PropertyChanged += StoreChanged;
+        AppAppearanceChanged += AppearanceChanged;
+        menu.Unloaded += (_, _) =>
+        {
+            store.PropertyChanged -= StoreChanged;
+            AppAppearanceChanged -= AppearanceChanged;
+        };
+        void StoreChanged(object? sender, PropertyChangedEventArgs e) => OnUI(Refresh);
+        void AppearanceChanged(AppAppearanceMode mode) => OnUI(Refresh);
         Refresh();
         return menu;
     }

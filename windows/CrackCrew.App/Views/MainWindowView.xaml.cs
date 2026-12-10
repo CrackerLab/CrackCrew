@@ -50,8 +50,10 @@ public partial class MainWindowView : Window
     private Grid _contentHost = null!;
     private Border _toastHost = null!;
     private Grid _dropOverlay = null!;
+    private Border _dropScrim = null!;
     private Grid _loadingOverlay = null!;
     private Grid _rootHost = null!;
+    private Border? _todoOverlayHost;
 
     public MainWindowView(OrchestratorStore store)
     {
@@ -80,7 +82,6 @@ public partial class MainWindowView : Window
         _dropOverlay.Visibility = Visibility.Collapsed;
         Grid.SetRowSpan(_dropOverlay, 3);
         _rootHost.Children.Add(_dropOverlay);
-
         _toastHost = new Border { VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false };
         Grid.SetRowSpan(_toastHost, 3);
         _rootHost.Children.Add(_toastHost);
@@ -119,6 +120,7 @@ public partial class MainWindowView : Window
         AppShell.ToggleGalaxyView += OnToggleGalaxyView;
         AppShell.ToggleUsageView += OnToggleUsageView;
         AppShell.ToggleOverviewInspector += OnToggleOverviewInspector;
+        AppMenu.AppAppearanceChanged += OnAppearanceChanged;
         Update();
     }
 
@@ -132,7 +134,12 @@ public partial class MainWindowView : Window
         AppShell.ToggleGalaxyView -= OnToggleGalaxyView;
         AppShell.ToggleUsageView -= OnToggleUsageView;
         AppShell.ToggleOverviewInspector -= OnToggleOverviewInspector;
+        AppMenu.AppAppearanceChanged -= OnAppearanceChanged;
     }
+
+    /// The theme brushes swap through DynamicResource, but every view captured its brushes at build
+    /// time (`ViewKit.Brush`), so the shell rebuilds itself with the new scheme.
+    private void OnAppearanceChanged(AppAppearanceMode mode) => Update();
 
     private void OnStorePropertyChanged(object? sender, PropertyChangedEventArgs e) => AppMenu.OnUI(Update);
 
@@ -158,7 +165,7 @@ public partial class MainWindowView : Window
         var key = string.Create(CultureInfo.InvariantCulture,
             $"{_sidebarVisible.Value}|{_showUsageView.Value}|{_showGalaxyView.Value}|{_showOverviewInspector.Value}" +
             $"|{room?.Id.ToString() ?? "-"}|{room?.Messages.Count == 0}|{room?.Title}|{ActiveOrchestratorName}" +
-            $"|{(room?.Todos is { Count: > 0 })}");
+            $"|{(room?.Todos is { Count: > 0 })}|dark={ViewKit.IsDark}");
         if (key != _layoutKey)
         {
             _layoutKey = key;
@@ -316,32 +323,36 @@ public partial class MainWindowView : Window
             Child = composer
         });
 
-        // `.overlay(alignment: .topTrailing)` — the floating todo card.
+        // `.overlay(alignment: .topTrailing)` — the floating todo card. It wraps the canvas in an
+        // outer single-cell grid instead of joining the canvas itself: a Grid child participates in
+        // Auto-row sizing, so the card sitting in the header row would stretch the header by its own
+        // margin and re-fire SizeChanged — a monotonic layout storm.
+        var canvasHost = new Grid();
+        canvasHost.Children.Add(canvas);
         if (room is { } currentRoom && currentRoom.Todos is { Count: > 0 } todos)
         {
-            var overlayHost = new Border
+            _todoOverlayHost = new Border
             {
                 VerticalAlignment = VerticalAlignment.Top,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Child = new FloatingTodoOverlayView(currentRoom.Id, todos, _store, _isTodoCardExpanded)
             };
-            RefreshTodoOverlayMargin(overlayHost);
-            canvas.Children.Add(overlayHost);
+            RefreshTodoOverlayMargin(_todoOverlayHost);
+            canvasHost.Children.Add(_todoOverlayHost);
+        }
+        else
+        {
+            _todoOverlayHost = null;
         }
 
-        return canvas;
+        return canvasHost;
     }
 
     private void RefreshTodoOverlayMargin(Border? overlayHost = null)
     {
-        var host = overlayHost;
-        if (host is null)
-        {
-            foreach (var child in _contentHost.Children)
-            {
-                if (child is Border { Child: FloatingTodoOverlayView }) host = child as Border;
-            }
-        }
+        // The host lives in the detail canvas (rebuilt by RebuildContent), not in `_contentHost`,
+        // so the parameterless scan below could never find it — keep the reference instead.
+        var host = overlayHost ?? _todoOverlayHost;
         if (host is null) return;
         var topInset = Math.Max(54, _topChromeHeight + 6);
         host.Margin = new Thickness(0, topInset, 18, 0);
@@ -488,7 +499,7 @@ public partial class MainWindowView : Window
 
     private Grid BuildDropOverlay()
     {
-        var scrim = new Border
+        _dropScrim = new Border
         {
             Background = ViewKit.IsDark
                 ? new SolidColorBrush(Color.FromArgb(89, 0, 0, 0))
@@ -514,7 +525,7 @@ public partial class MainWindowView : Window
             Child = stack
         };
         var overlay = new Grid();
-        overlay.Children.Add(scrim);
+        overlay.Children.Add(_dropScrim);
         overlay.Children.Add(card);
         return overlay;
     }
@@ -522,7 +533,14 @@ public partial class MainWindowView : Window
     private void ApplyDropTargetState()
     {
         var targeted = _isDropTargeted.Value;
-        if (targeted && _dropOverlay.Visibility != Visibility.Visible) ViewKit.Fade(_dropOverlay, true, 0.18);
+        if (targeted && _dropOverlay.Visibility != Visibility.Visible)
+        {
+            // re-tint at show time — the overlay outlives theme switches
+            _dropScrim.Background = ViewKit.IsDark
+                ? new SolidColorBrush(Color.FromArgb(89, 0, 0, 0))
+                : new SolidColorBrush(Color.FromArgb(89, 255, 255, 255));
+            ViewKit.Fade(_dropOverlay, true, 0.18);
+        }
         else if (!targeted && _dropOverlay.Visibility == Visibility.Visible) ViewKit.Fade(_dropOverlay, false, 0.18);
     }
 
