@@ -63,8 +63,7 @@ public partial class App : Application
         Store = new OrchestratorStore();
         CrewNotifications.StorageFailure += notice => Store.UpdateStorageStatus(notice);
 
-        // TEMPORARY shell until the real MainWindowView is ported.
-        var window = new Views.MainWindowView();
+        var window = new Views.MainWindowView(Store);
         window.Show();
     }
 
