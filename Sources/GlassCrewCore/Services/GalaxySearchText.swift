@@ -1,4 +1,3 @@
-import Accelerate
 import Foundation
 import NaturalLanguage
 
@@ -52,13 +51,23 @@ enum GalaxySearchText {
             }
         }
 
-        // 2. L2 normalize using Accelerate vDSP
-        var sumSq: Float = 0
-        vDSP_svesq(vec, 1, &sumSq, vDSP_Length(vectorDim))
+        // 2. L2 normalize with fixed-order SIMD4 accumulation (alignment-independent on Intel & Apple Silicon)
+        var sumSqAcc = SIMD4<Float>.zero
+        for i in stride(from: 0, to: vectorDim, by: 4) {
+            let v = SIMD4<Float>(vec[i], vec[i + 1], vec[i + 2], vec[i + 3])
+            sumSqAcc += v * v
+        }
+        let sumSq = (sumSqAcc[0] + sumSqAcc[1]) + (sumSqAcc[2] + sumSqAcc[3])
         let norm = sqrt(sumSq)
         if norm > 1e-6 {
-            var invNorm = 1.0 / norm
-            vDSP_vsmul(vec, 1, &invNorm, &vec, 1, vDSP_Length(vectorDim))
+            let invNorm = 1.0 / norm
+            for i in stride(from: 0, to: vectorDim, by: 4) {
+                let scaled = SIMD4<Float>(vec[i], vec[i + 1], vec[i + 2], vec[i + 3]) * invNorm
+                vec[i] = scaled[0]
+                vec[i + 1] = scaled[1]
+                vec[i + 2] = scaled[2]
+                vec[i + 3] = scaled[3]
+            }
         }
         return vec
     }
@@ -81,8 +90,12 @@ enum GalaxySearchText {
 
     static func dotProductSIMD(_ a: [Float], _ b: [Float]) -> Float {
         guard a.count == vectorDim, b.count == vectorDim else { return 0 }
-        var result: Float = 0
-        vDSP_dotpr(a, 1, b, 1, &result, vDSP_Length(vectorDim))
-        return result
+        var acc = SIMD4<Float>.zero
+        for i in stride(from: 0, to: vectorDim, by: 4) {
+            let va = SIMD4<Float>(a[i], a[i + 1], a[i + 2], a[i + 3])
+            let vb = SIMD4<Float>(b[i], b[i + 1], b[i + 2], b[i + 3])
+            acc += va * vb
+        }
+        return (acc[0] + acc[1]) + (acc[2] + acc[3])
     }
 }

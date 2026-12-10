@@ -330,7 +330,7 @@ actor GalaxyIndexStore {
                 vecScores.append((id, sim))
             }
         }
-        vecScores.sort { $0.1 > $1.1 }
+        vecScores.sort { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
         var vecRanks: [String: Int] = [:]
         for (idx, item) in vecScores.prefix(30).enumerated() {
             vecRanks[item.0] = idx + 1

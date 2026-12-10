@@ -178,6 +178,7 @@ actor GalaxyPreparer {
             ))
 
             // Index files inside room folder
+            var docDrafts: [PreparedGraph.Draft] = []
             if let enumerator = fm.enumerator(
                 at: dir,
                 includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
@@ -193,7 +194,7 @@ actor GalaxyPreparer {
                     let date = vals.contentModificationDate ?? room.updatedAt
                     if !forceFileRefresh, !isInvalidated("Tasks/\(room.folderName)/\(rel)", by: changedPaths),
                        let cached = previousDocs[id], date == cached.updatedAt, former.first?.title == room.title {
-                        roomDrafts.append(cached)
+                        docDrafts.append(cached)
                         continue
                     }
 
@@ -205,7 +206,7 @@ actor GalaxyPreparer {
                     let summary = contentText.isEmpty ? "任务「\(room.title)」附件文件" : cleanOneLine(contentText, limit: 160)
                     let docFull = "\(name) \(room.title)\n\(String(contentText.prefix(2000)))"
                     let docToks = GalaxySearchText.extractTokens(docFull)
-                    roomDrafts.append(PreparedGraph.Draft(
+                    docDrafts.append(PreparedGraph.Draft(
                         id: id,
                         kind: .doc,
                         title: name,
@@ -220,6 +221,8 @@ actor GalaxyPreparer {
                     ))
                 }
             }
+            docDrafts.sort { $0.id < $1.id }
+            roomDrafts.append(contentsOf: docDrafts)
             indexedRooms[room.id] = roomDrafts
             drafts.append(contentsOf: roomDrafts)
         }
