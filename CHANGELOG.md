@@ -13,6 +13,7 @@ CrackCrew 是通过持续人机共创（Vibe Coding）从零打磨而成的原�
 - CLI 登录失效时显示对应的重新登录方法。自动接力跳过仍在冷却的成员，用户手动 `@` 派单仍可重试。
 - Codex CLI 增加 ChatGPT 桌面版内置路径作为兜底，显式路径和已安装的本机 CLI 保持优先。
 - OpenCode 无头执行自动注入 `OPENCODE_PERMISSION`，允许在 `sandbox-exec` 写隔离保护下只读访问银河 RAG 召回的同工作区历史目录与共享技能，修复跨房间参考读取被 `external_directory` 自动拦截的问题。
+- 末尾控制指令解析改为按任意顺序剥离 `[[NEXT: ...]]` 与 `[[TODO-DONE: <uuid>]]`，修复成员同时输出接力与步骤完成标记时后续接力被跳过并残留在气泡中的问题。
 - 银河索引改用对齐无关的 `SIMD4<Float>` 向量计算与稳定排序，消除 Intel 与 Apple Silicon 间的增量构边顺序漂移。
 
 ---

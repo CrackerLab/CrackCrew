@@ -256,7 +256,7 @@ extension OrchestratorStore {
             : nil
 
         let taskInstruction = todoItemID.map { id in
-            "\(instruction)\n只有实际完成该步骤后，才在回复末尾单独写 [[TODO-DONE: \(id.uuidString)]]。只汇报进度或需要补资料时不要写该标记。"
+            "\(instruction)\n只有实际完成该步骤后，才在回复末尾单独写 [[TODO-DONE: \(id.uuidString)]]（如需接力给下一位同事，另起一行写 [[NEXT: @handle | 任务与文件]]）。只汇报进度或需要补资料时不要写该标记。"
         } ?? instruction
         let contextKey = ConversationKey(roomID: roomId, agentID: agent.id)
         let previousContext = deliveredContext[contextKey].flatMap { $0.sessionID == existingSessionId ? $0 : nil }
@@ -339,14 +339,10 @@ extension OrchestratorStore {
         if activeHandles[handleKey] === handle { activeHandles.removeValue(forKey: handleKey) }
 
         let (textWithoutTodo, parsedTodos) = ControlProtocolParser.parseTodoBlock(from: result.finalText)
-        let (reply, relayDirective) = ControlProtocolParser.parseRelayDirective(from: textWithoutTodo)
-        let completionMarker = todoItemID.map { "[[TODO-DONE: \($0.uuidString)]]" }
-        let completedLine = completionMarker.flatMap { marker in
-            ControlProtocolParser.trailingControlLine(in: reply).flatMap { $0.text == marker ? $0 : nil }
-        }
-        let explicitlyCompleted = completedLine != nil
-        let cleanText = (completedLine.map { reply[..<$0.start] } ?? reply[...])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trailingControls = ControlProtocolParser.parseTrailingControls(from: textWithoutTodo, todoItemID: todoItemID)
+        let relayDirective = trailingControls.relayDirective
+        let explicitlyCompleted = trailingControls.explicitlyCompleted
+        let cleanText = trailingControls.cleanedText
         var diskTodos: [TaskTodoItem]?
         let todoFileChanged = fileChanges.contains { $0.path == "notes/TODO.md" }
         if parsedTodos == nil, result.errorKind == .none,

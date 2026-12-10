@@ -50,19 +50,106 @@ enum ControlProtocolParser {
         return (stripped, parsed.isEmpty ? nil : parsed)
     }
 
+    struct TrailingControls: Sendable {
+        let cleanedText: String
+        let relayDirective: RelayDirective?
+        let explicitlyCompleted: Bool
+    }
+
     static func parseRelayDirective(from text: String) -> (String, RelayDirective?) {
-        let pattern = #"^\[\[NEXT\s*[:：]\s*@?([A-Za-z0-9_\-\u4e00-\u9fa5]+)\s*[|｜]\s*(.+?)\]\]$"#
-        guard let control = trailingControlLine(in: text), let regex = try? NSRegularExpression(pattern: pattern) else {
+        guard let control = trailingControlLine(in: text),
+              let directive = matchRelayDirective(in: control.text) else {
             return (text, nil)
         }
-        let line = control.text as NSString
-        guard let marker = regex.firstMatch(in: control.text, range: NSRange(location: 0, length: line.length)) else {
-            return (text, nil)
+        return (String(text[..<control.start]), directive)
+    }
+
+    /// Peels trailing `[[NEXT: ...]]` and `[[TODO-DONE: <uuid>]]` control directives in any order
+    /// (separate lines, separated by blank lines, or adjacent on the final control line),
+    /// while refusing quoted or fenced Markdown examples via `trailingControlLine`.
+    static func parseTrailingControls(from text: String, todoItemID: UUID?) -> TrailingControls {
+        var remaining = text
+        var relayDirective: RelayDirective?
+        var explicitlyCompleted = false
+
+        while let control = trailingControlLine(in: remaining) {
+            let lineText = control.text
+            if let todoItemID, !explicitlyCompleted, matchesTodoCompletion(lineText, expectedID: todoItemID) {
+                explicitlyCompleted = true
+                remaining = String(remaining[..<control.start])
+                continue
+            }
+            if relayDirective == nil, let directive = matchRelayDirective(in: lineText) {
+                relayDirective = directive
+                remaining = String(remaining[..<control.start])
+                continue
+            }
+            if let todoItemID, !explicitlyCompleted, relayDirective == nil,
+               let combined = matchCombinedTrailingControls(in: lineText, expectedID: todoItemID) {
+                relayDirective = combined
+                explicitlyCompleted = true
+                remaining = String(remaining[..<control.start])
+                continue
+            }
+            break
         }
-        let handle = line.substring(with: marker.range(at: 1))
-        let instruction = line.substring(with: marker.range(at: 2)).trimmingCharacters(in: .whitespaces)
-        guard !instruction.isEmpty else { return (text, nil) }
-        return (String(text[..<control.start]), RelayDirective(targetHandle: handle, instruction: instruction))
+
+        return TrailingControls(
+            cleanedText: remaining.trimmingCharacters(in: .whitespacesAndNewlines),
+            relayDirective: relayDirective,
+            explicitlyCompleted: explicitlyCompleted
+        )
+    }
+
+    private static func matchRelayDirective(in line: String) -> RelayDirective? {
+        let pattern = #"^\[\[NEXT\s*[:：]\s*@?([A-Za-z0-9_\-\u4e00-\u9fa5]+)\s*[|｜]\s*((?:(?!\]\]).)+)\]\]$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let nsLine = line as NSString
+        guard let marker = regex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else {
+            return nil
+        }
+        let handle = nsLine.substring(with: marker.range(at: 1))
+        let instruction = nsLine.substring(with: marker.range(at: 2)).trimmingCharacters(in: .whitespaces)
+        guard !instruction.isEmpty else { return nil }
+        return RelayDirective(targetHandle: handle, instruction: instruction)
+    }
+
+    private static func matchesTodoCompletion(_ line: String, expectedID: UUID) -> Bool {
+        let pattern = #"^\[\[TODO-DONE\s*[:：]\s*([0-9A-Fa-f-]+)\]\]$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return false }
+        let nsLine = line as NSString
+        guard let match = regex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else {
+            return false
+        }
+        return UUID(uuidString: nsLine.substring(with: match.range(at: 1))) == expectedID
+    }
+
+    private static func matchCombinedTrailingControls(in line: String, expectedID: UUID) -> RelayDirective? {
+        let tokenPattern = #"\[\[(?:NEXT\s*[:：]\s*@?[A-Za-z0-9_\-\u4e00-\u9fa5]+\s*[|｜]\s*(?:(?!\]\]).)+|TODO-DONE\s*[:：]\s*[0-9A-Fa-f-]+)\]\]"#
+        guard let regex = try? NSRegularExpression(pattern: tokenPattern, options: [.caseInsensitive]) else { return nil }
+        let nsLine = line as NSString
+        let matches = regex.matches(in: line, range: NSRange(location: 0, length: nsLine.length))
+        guard matches.count == 2 else { return nil }
+
+        // Ensure nothing besides whitespace separates the two directives on this line.
+        var cursor = 0
+        for match in matches {
+            let gap = nsLine.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            guard gap.allSatisfy(\.isWhitespace) else { return nil }
+            cursor = match.range.location + match.range.length
+        }
+        let tail = nsLine.substring(from: cursor)
+        guard tail.allSatisfy(\.isWhitespace) else { return nil }
+
+        let first = nsLine.substring(with: matches[0].range)
+        let second = nsLine.substring(with: matches[1].range)
+        if matchesTodoCompletion(first, expectedID: expectedID), let directive = matchRelayDirective(in: second) {
+            return directive
+        }
+        if let directive = matchRelayDirective(in: first), matchesTodoCompletion(second, expectedID: expectedID) {
+            return directive
+        }
+        return nil
     }
 
     static func trailingControlLine(in text: String) -> (text: String, start: String.Index)? {

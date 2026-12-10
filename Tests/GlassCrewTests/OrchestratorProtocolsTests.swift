@@ -30,6 +30,97 @@ struct OrchestratorProtocolsTests {
         #expect(mentioned.map(\.id) == [reviewer.id, author.id])
         #expect(ControlProtocolParser.mentionedAgents(in: "@all", candidates: [author, reviewer],
                                                       broadcast: [author]).map(\.id) == [author.id])
+
+        // Trailing [[NEXT]] + [[TODO-DONE]] must parse in either order, with blank lines, or on one line.
+        let todoID = UUID()
+        let nextBeforeDone = """
+            已完成采购预算表。
+
+            [[NEXT: @reviewer | 按 brief 起草执行清单 [x] 核验]]
+            [[TODO-DONE: \(todoID.uuidString)]]
+            """
+        let parsedA = ControlProtocolParser.parseTrailingControls(from: nextBeforeDone, todoItemID: todoID)
+        #expect(parsedA.cleanedText == "已完成采购预算表。")
+        #expect(parsedA.explicitlyCompleted)
+        #expect(parsedA.relayDirective?.targetHandle == "reviewer")
+        #expect(parsedA.relayDirective?.instruction == "按 brief 起草执行清单 [x] 核验")
+
+        let doneBeforeNext = """
+            已完成清单。
+
+            [[TODO-DONE：\(todoID.uuidString.lowercased())]]
+
+            [[NEXT: @author | 终稿审计]]
+            """
+        let parsedB = ControlProtocolParser.parseTrailingControls(from: doneBeforeNext, todoItemID: todoID)
+        #expect(parsedB.cleanedText == "已完成清单。")
+        #expect(parsedB.explicitlyCompleted)
+        #expect(parsedB.relayDirective?.targetHandle == "author")
+        #expect(parsedB.relayDirective?.instruction == "终稿审计")
+
+        let sameLine = "已完成。\n[[NEXT: @reviewer | 下一步]] [[TODO-DONE: \(todoID.uuidString)]]"
+        let parsedC = ControlProtocolParser.parseTrailingControls(from: sameLine, todoItemID: todoID)
+        #expect(parsedC.cleanedText == "已完成。")
+        #expect(parsedC.explicitlyCompleted)
+        #expect(parsedC.relayDirective?.targetHandle == "reviewer")
+        #expect(parsedC.relayDirective?.instruction == "下一步")
+
+        let wrongID = ControlProtocolParser.parseTrailingControls(
+            from: "仅汇报。\n[[NEXT: @reviewer | 请继续]]\n[[TODO-DONE: \(UUID().uuidString)]]",
+            todoItemID: todoID
+        )
+        #expect(!wrongID.explicitlyCompleted)
+        #expect(wrongID.relayDirective == nil)
+
+        let fencedControls = "说明\n```text\n[[NEXT: @reviewer | 示例]]\n[[TODO-DONE: \(todoID.uuidString)]]\n```"
+        let parsedFenced = ControlProtocolParser.parseTrailingControls(from: fencedControls, todoItemID: todoID)
+        #expect(!parsedFenced.explicitlyCompleted)
+        #expect(parsedFenced.relayDirective == nil)
+    }
+
+    @Test
+    @MainActor
+    func multiStepRelayContinuesWhenTodoDoneFollowsNextDirective() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = WorkspaceManager(rootOverride: root)
+        let runner = FourStepRelayTestRunner()
+        let store = OrchestratorStore(workspace: workspace, galaxy: GalaxyRAGEngine(workspace: workspace),
+                                      runner: runner, skipAutomaticDiscovery: true)
+        try await wait { !store.isLoadingData }
+        var lead = AgentConfig.defaultRoster()[0]
+        lead.id = "lead"
+        lead.handle = "hy4"
+        lead.name = "HY4"
+        lead.driver = .customCLI
+        var budgeter = lead
+        budgeter.id = "budgeter"
+        budgeter.handle = "dsfree"
+        budgeter.name = "DeepSeek"
+        var ops = lead
+        ops.id = "ops"
+        ops.handle = "mimo"
+        ops.name = "MiMo"
+        store.agents = [lead, budgeter, ops]
+        store.activeOrchestratorId = lead.id
+        store.maxAutoHops = 3
+        store.selectPermissionMode(.safe)
+        let room = store.createNewRoom(title: "Relay chain fixture", customMemberIds: [lead.id, budgeter.id, ops.id])
+        let index = try #require(store.rooms.firstIndex { $0.id == room.id })
+        store.rooms[index].hasAutoTitled = true
+
+        store.sendUserMessage("请按专长接力完成 4 步筹备包")
+        try await wait { !store.anyAgentBusyInCurrentRoom }
+
+        #expect(await runner.callOrder == ["hy4", "dsfree", "mimo", "hy4"])
+        let todos = try #require(store.currentRoom?.todos)
+        #expect(todos.count == 4)
+        #expect(todos.allSatisfy { $0.status == .done })
+        let agentMessages = (store.currentRoom?.messages ?? []).filter { $0.senderType == .agent }
+        #expect(agentMessages.count == 4)
+        #expect(agentMessages.allSatisfy { !$0.content.contains("[[NEXT:") && !$0.content.contains("[[TODO-DONE:") })
+        await store.prepareToQuit()
+        try await wait { !store.isGalaxyRefreshing }
     }
 
     @Test
@@ -162,5 +253,64 @@ private actor HandoffTestRunner: AgentTurnRunning {
         let kind = outcomes.popFirst() ?? .none
         return RunnerResult(finalText: kind == .none ? "已完成" : "", sessionId: nil,
                             activities: [], errorKind: kind, errorMessage: kind == .none ? nil : "测试错误", durationSeconds: 0)
+    }
+}
+
+private actor FourStepRelayTestRunner: AgentTurnRunning {
+    private(set) var callOrder: [String] = []
+
+    func run(
+        agent: AgentConfig, prompt: String, workingDirectory: URL, sessionId: String?,
+        readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
+        onStreamDelta: @escaping @Sendable (String) -> Void,
+        onActivity: @escaping @Sendable (String) -> Void,
+        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
+    ) async -> RunnerResult {
+        callOrder.append(agent.handle)
+        let todoToken = Self.extractTodoDoneToken(from: prompt)
+        let reply: String
+        switch callOrder.count {
+        case 1:
+            reply = """
+                已完成第 1 步定盘。
+                [[TODO]]
+                - [x] 定盘规范 | @hy4
+                - [ ] 预算表 | @dsfree
+                - [ ] 执行清单 | @mimo
+                - [ ] 验算定稿 | @hy4
+                [[/TODO]]
+                [[NEXT: @dsfree | 起草预算表]]
+                """
+        case 2:
+            reply = """
+                已完成预算表。
+
+                [[NEXT: @mimo | 起草执行清单]]
+                \(todoToken ?? "")
+                """
+        case 3:
+            reply = """
+                已完成执行清单。
+
+                [[NEXT: @hy4 | 审计修订并定稿交付]]
+                \(todoToken ?? "")
+                """
+        default:
+            reply = """
+                全部验算并修订定稿完成。
+
+                \(todoToken ?? "")
+                """
+        }
+        return RunnerResult(finalText: reply, sessionId: "session-\(agent.handle)",
+                            activities: [], errorKind: .none, errorMessage: nil, durationSeconds: 0)
+    }
+
+    private static func extractTodoDoneToken(from prompt: String) -> String? {
+        guard let range = prompt.range(of: #"\[\[TODO-DONE:\s*[0-9A-Fa-f-]+\]\]"#, options: .regularExpression) else {
+            return nil
+        }
+        return String(prompt[range])
     }
 }
