@@ -1,97 +1,144 @@
-using CrackCrew.Core;
+using System.Reflection;
 
-// Temporary harness: exercises Subprocess + WorkspaceSandbox before the rest of the port lands on top.
-static class Program
+namespace CrackCrew.Checks;
+
+/// <summary>Marks a check. Checks are public static methods (void or `Task`) on any static class
+/// in this assembly; they mirror the `func test…` methods of Tests/GlassCrewTests one for one.</summary>
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class CheckAttribute(string name) : Attribute
 {
-    private static int failures;
+    public string Name { get; } = name;
+}
 
-    static int Main(string[] args)
+/// <summary>Assertion helpers. A failed check throws <see cref="CheckFailure"/> and is reported
+/// without stopping the run.</summary>
+public static class Check
+{
+    public sealed class CheckFailure(string message) : Exception(message);
+
+    public static void True(bool condition, string message)
     {
-        var room = Path.Combine(Path.GetTempPath(), "cc-sandbox-probe-" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(room);
-        Directory.CreateDirectory(Path.Combine(room, ".git"));
-        Console.WriteLine("room: " + room);
-
-        Check("shim launch: opencode --version", () =>
-        {
-            var output = new System.Text.StringBuilder();
-            var result = Subprocess.Run("opencode", ["--version"], data => output.Append(data.LenientUtf8()),
-                timeout: TimeSpan.FromSeconds(60)).GetAwaiter().GetResult();
-            Console.WriteLine("   exit=" + result.Status + " output=" + output.ToString().Trim());
-            return result.Status == 0 && output.Length > 0;
-        });
-
-        Check("cmd.exe is found on PATH", () => Subprocess.SearchPath("cmd.exe") is not null);
-
-        Run("safe: write inside room is blocked", ExecutionPermissionMode.Safe, room, Path.Combine(room, "out.txt"), expectWritten: false);
-        Run("safe: write to user profile is blocked", ExecutionPermissionMode.Safe, room,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "cc-sandbox-probe.txt"), expectWritten: false);
-        Run("safe: write to temp scratch is allowed", ExecutionPermissionMode.Safe, room,
-            Path.Combine(WorkspaceSandbox.ScratchDirectory, "probe.txt"), expectWritten: true);
-        Run("auto: write inside room is allowed", ExecutionPermissionMode.Auto, room, Path.Combine(room, "ok.txt"), expectWritten: true);
-        Run("auto: write inside room/.git is blocked", ExecutionPermissionMode.Auto, room, Path.Combine(room, ".git", "x"), expectWritten: false);
-        Run("auto after safe: write to user profile is blocked", ExecutionPermissionMode.Auto, room,
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "cc-sandbox-probe.txt"), expectWritten: false);
-
-        Run("safe again after auto: write inside room is blocked again", ExecutionPermissionMode.Safe, room, Path.Combine(room, "again.txt"), expectWritten: false);
-        Run("auto: deleting an existing room file is allowed", ExecutionPermissionMode.Auto, room, Path.Combine(room, "victim.txt"), expectWritten: false, delete: true);
-        Run("safe: deleting an existing room file is blocked", ExecutionPermissionMode.Safe, room, Path.Combine(room, "keeper.txt"), expectWritten: true, delete: true);
-        Run("auto: a nested folder inside the room is writable", ExecutionPermissionMode.Auto, room, Path.Combine(room, "notes", "nested.txt"), expectWritten: true);
-        Run("auto: renaming an existing room file is allowed", ExecutionPermissionMode.Auto, room, Path.Combine(room, "renamed.txt"), expectWritten: true, renameFrom: Path.Combine(room, "ok.txt"));
-        Run("safe: renaming an existing room file is blocked", ExecutionPermissionMode.Safe, room, Path.Combine(room, "moved.txt"), expectWritten: false, renameFrom: Path.Combine(room, "renamed.txt"));
-
-        Check("shim launch sandboxed: opencode --version", () =>
-        {
-            var plan = WorkspaceSandbox.Plan(ExecutionPermissionMode.Safe, room, DriverType.OpencodeCLI, Environment.GetEnvironmentVariables()
-                .Cast<System.Collections.DictionaryEntry>().ToDictionary(p => (string)p.Key, p => (string?)p.Value ?? ""));
-            var output = new System.Text.StringBuilder();
-            var errors = new System.Text.StringBuilder();
-            var result = Subprocess.Run("opencode", ["--version"], data => output.Append(data.LenientUtf8()),
-                stderr: data => errors.Append(data.LenientUtf8()), directory: room, sandbox: plan,
-                timeout: TimeSpan.FromSeconds(90)).GetAwaiter().GetResult();
-            Console.WriteLine("   exit=" + result.Status + " out=" + output.ToString().Trim() + " err=" + errors.ToString().Trim()[..Math.Min(200, errors.ToString().Trim().Length)]);
-            return result.Status == 0 && output.Length > 0;
-        });
-
-        try { Directory.Delete(room, true); } catch { }
-        Console.WriteLine(failures == 0 ? "ALL PASSED" : failures + " FAILED");
-        return failures == 0 ? 0 : 1;
+        if (!condition) throw new CheckFailure(message);
     }
 
-    private static void Run(string name, ExecutionPermissionMode mode, string room, string target, bool expectWritten,
-        bool delete = false, string? renameFrom = null)
+    public static void False(bool condition, string message)
     {
-        Check(name, () =>
-        {
-            var plan = WorkspaceSandbox.Plan(mode, room, DriverType.CustomCLI, new Dictionary<string, string>());
-            if (renameFrom is not null) { Directory.CreateDirectory(Path.GetDirectoryName(target)!); File.WriteAllText(renameFrom, "existing"); }
-            else Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            if (delete) File.WriteAllText(target, "existing");
-            else File.Delete(target);
-
-            string[] command = delete ? ["del", target] : renameFrom is not null ? ["move", "/Y", renameFrom, target] : ["echo", "probe>", target];
-            var result = Subprocess.Run("cmd.exe", ["/d", "/c", .. command], _ => { }, directory: room, sandbox: plan,
-                timeout: TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
-
-            bool outcome = delete ? File.Exists(target) : renameFrom is not null ? File.Exists(target) && !File.Exists(renameFrom) : File.Exists(target);
-            var label = delete ? "stillExists" : renameFrom is not null ? "renamed" : "written";
-            Console.WriteLine($"   exit={result.Status} {label}={outcome}");
-            return outcome == expectWritten;
-        });
+        if (condition) throw new CheckFailure(message);
     }
 
-    private static void Check(string name, Func<bool> body)
+    public static void Equal<T>(T? expected, T? actual, string message)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        {
+            throw new CheckFailure($"{message}\n      expected: {Show(expected)}\n      actual:   {Show(actual)}");
+        }
+    }
+
+    public static void NotNull<T>(T? value, string message) where T : class
+    {
+        if (value is null) throw new CheckFailure(message);
+    }
+
+    public static void Null<T>(T? value, string message) where T : class
+    {
+        if (value is not null) throw new CheckFailure($"{message} (got {Show(value)})");
+    }
+
+    public static TException Throws<TException>(Action body, string message) where TException : Exception
     {
         try
         {
-            var ok = body();
-            Console.WriteLine((ok ? "PASS  " : "FAIL  ") + name);
-            if (!ok) failures++;
+            body();
+        }
+        catch (TException error)
+        {
+            return error;
         }
         catch (Exception error)
         {
-            failures++;
-            Console.WriteLine("FAIL  " + name + "  -> " + error.GetType().Name + ": " + error.Message);
+            throw new CheckFailure($"{message} — threw {error.GetType().Name} instead of {typeof(TException).Name}: {error.Message}");
         }
+        throw new CheckFailure($"{message} — nothing was thrown");
+    }
+
+    public static async Task<TException> ThrowsAsync<TException>(Func<Task> body, string message) where TException : Exception
+    {
+        try
+        {
+            await body().ConfigureAwait(false);
+        }
+        catch (TException error)
+        {
+            return error;
+        }
+        catch (Exception error)
+        {
+            throw new CheckFailure($"{message} — threw {error.GetType().Name} instead of {typeof(TException).Name}: {error.Message}");
+        }
+        throw new CheckFailure($"{message} — nothing was thrown");
+    }
+
+    private static string Show<T>(T? value) => value switch
+    {
+        null => "null",
+        string text => "\"" + text + "\"",
+        _ => value.ToString() ?? ""
+    };
+}
+
+static class Program
+{
+    private static async Task<int> Main(string[] args)
+    {
+        // Every check gets an isolated profile and no automatic CLI discovery, like the Swift runner.
+        var profile = Path.Combine(Path.GetTempPath(), "crackcrew-checks-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(profile);
+        Environment.SetEnvironmentVariable("CRACKCREW_DATA_ROOT", profile);
+        Environment.SetEnvironmentVariable("CRACKCREW_SKIP_AUTOMATIC_DISCOVERY", "1");
+
+        // Tools print GBK on Chinese Windows; keep the console readable without extra packages.
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
+
+        var filter = args.FirstOrDefault(argument => !argument.StartsWith('-'));
+        var methods = Assembly.GetExecutingAssembly().GetTypes()
+            .SelectMany(type => type.GetMethods(BindingFlags.Public | BindingFlags.Static))
+            .Where(method => method.GetCustomAttribute<CheckAttribute>() is not null
+                && (method.ReturnType == typeof(void) || method.ReturnType == typeof(Task)))
+            .Select(method => (Method: method, Name: method.GetCustomAttribute<CheckAttribute>()!.Name))
+            .Where(entry => filter is null || entry.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)
+                || entry.Method.DeclaringType!.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(entry => entry.Name, StringComparer.Ordinal)
+            .ToList();
+
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+
+        var failures = new List<string>();
+        var passed = 0;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var (method, name) in methods)
+        {
+            try
+            {
+                if (method.ReturnType == typeof(Task)) await (Task)method.Invoke(null, null)!;
+                else method.Invoke(null, null);
+                Console.WriteLine("PASS  " + name);
+                passed++;
+            }
+            catch (Exception error)
+            {
+                var cause = error is TargetInvocationException { InnerException: { } inner } ? inner : error;
+                failures.Add(name);
+                Console.WriteLine("FAIL  " + name);
+                Console.WriteLine("      " + cause.GetType().Name + ": " + cause.Message.Replace("\n", "\n      "));
+            }
+        }
+
+        System.Globalization.CultureInfo.CurrentCulture = culture;
+        try { Directory.Delete(profile, true); } catch { }
+
+        Console.WriteLine();
+        Console.WriteLine(passed + " passed, " + failures.Count + " failed, " + methods.Count + " total (" + clock.Elapsed.TotalSeconds.ToString("0.0") + "s)");
+        return failures.Count == 0 ? 0 : 1;
     }
 }
