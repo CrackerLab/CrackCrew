@@ -97,7 +97,8 @@ public sealed partial class OrchestratorStore
 
     public void RunWatchdogCheckNow(Guid roomId)
     {
-        _ = Task.Run(async () => await PerformWatchdogInspection(roomId, forceModelReview: true));
+        // A main-actor method in Swift, like the scheduled watchdog checks below.
+        _ = MainActor.Run(async () => await PerformWatchdogInspection(roomId, forceModelReview: true));
     }
 
     internal void RestoreActiveWatchdogs()

@@ -1262,19 +1262,31 @@ public sealed partial class OrchestratorStore : ObservableObject
                 RoomJobs.RemoveAt(index);
                 RunningJobs[job.RoomId] = job;
             }
+            // Swift runs the job on the main actor (`Task { … }` from a main-actor method): the turn
+            // mutates rooms while views read them, so it must not run on a pool thread.
             _ = Task.Run(async () =>
             {
-                if (!job.Chain.Cancelled)
+                try
                 {
-                    try { await job.Run(job.Chain); }
-                    catch
+                    await MainActor.Run(async () =>
                     {
-                        // Swift: an escaping error would crash the Task; the store treats the turn as finished.
-                    }
+                        if (!job.Chain.Cancelled)
+                        {
+                            try { await job.Run(job.Chain); }
+                            catch
+                            {
+                                // Swift: an escaping error would crash the Task; the store treats the turn as finished.
+                            }
+                        }
+                        lock (_gate) RunningJobs.Remove(job.RoomId);
+                        UpdateOccupiedRooms();
+                        ScheduleRoomJobs();
+                    });
                 }
-                lock (_gate) RunningJobs.Remove(job.RoomId);
-                UpdateOccupiedRooms();
-                ScheduleRoomJobs();
+                catch
+                {
+                    // The job is responsible for its own errors; the queue simply moves on.
+                }
             });
         }
     }

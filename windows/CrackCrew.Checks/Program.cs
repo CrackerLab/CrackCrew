@@ -1,4 +1,5 @@
 using System.Reflection;
+using CrackCrew.Core;
 
 namespace CrackCrew.Checks;
 
@@ -88,7 +89,28 @@ public static class Check
 
 static class Program
 {
-    private static async Task<int> Main(string[] args)
+    /// <summary>
+    /// The Swift checks and the store share the main actor, so a check polling the store never sees a
+    /// half-applied mutation. The runner gives the port the same single thread: the store's
+    /// continuations and the checks' own code after each await run on this pump.
+    /// </summary>
+    private static int Main(string[] args)
+    {
+        var loop = new MainLoop();
+        SynchronizationContext.SetSynchronizationContext(loop);
+        MainActor.Configure(loop);
+        var run = Run(args);
+        _ = run.ContinueWith(_ => loop.Complete(), TaskScheduler.Default);
+        while (!run.IsCompleted)
+        {
+            // A check blocks this thread only through Task.Delay, which posts its continuation here;
+            // null means the run finished on another thread and the queue was completed.
+            loop.Take()?.Invoke();
+        }
+        return run.GetAwaiter().GetResult();
+    }
+
+    private static async Task<int> Run(string[] args)
     {
         // Every check gets an isolated profile and no automatic CLI discovery, like the Swift runner.
         var profile = Path.Combine(Path.GetTempPath(), "crackcrew-checks-" + Guid.NewGuid().ToString("N")[..8]);
@@ -146,6 +168,9 @@ static class Program
                 failures.Add(name);
                 Console.WriteLine("FAIL  " + name);
                 Console.WriteLine("      " + cause.GetType().Name + ": " + cause.Message.Replace("\n", "\n      "));
+                // CRACKCREW_CHECK_TRACE=1 adds the stack, for failures that only show sometimes.
+                if (Environment.GetEnvironmentVariable("CRACKCREW_CHECK_TRACE") == "1" && cause.StackTrace is { } trace)
+                    Console.WriteLine(string.Join("\n", trace.Split('\n').Take(14).Select(line => "      " + line.TrimEnd())));
             }
         }
 
@@ -156,4 +181,17 @@ static class Program
         Console.WriteLine(passed + " passed, " + failures.Count + " failed, " + methods.Count + " total (" + clock.Elapsed.TotalSeconds.ToString("0.0") + "s)");
         return failures.Count == 0 ? 0 : 1;
     }
+}
+
+/// A single-thread executor: posted work waits in a queue until <see cref="Take"/> hands it back.</summary>
+internal sealed class MainLoop : SynchronizationContext
+{
+    private readonly System.Collections.Concurrent.BlockingCollection<Action> _queue = [];
+
+    public override void Post(SendOrPostCallback callback, object? state) => _queue.Add(() => callback(state));
+
+    /// The next unit of work; completes the queue when the runner is done.
+    public Action? Take() => _queue.TryTake(out var action) ? action : null;
+
+    public void Complete() => _queue.CompleteAdding();
 }
