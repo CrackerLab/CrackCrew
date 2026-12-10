@@ -37,27 +37,12 @@ public sealed class SheetWindow : Window
         };
         WindowChrome.SetWindowChrome(this, chrome);
 
-        // The sheet's own close button: the window has no system caption.
-        var close = new Button
+        // The sheets draw their own close and cancel buttons (as the SwiftUI ones do); Esc dismisses.
+        Content = content;
+        PreviewKeyDown += (_, key) =>
         {
-            Style = (Style)Application.Current.FindResource("GhostIconButton"),
-            Content = Icons.Element("xmark", 14),
-            Width = 34,
-            Height = 28,
-            IsCancel = true
+            if (key.Key == System.Windows.Input.Key.Escape) Close();
         };
-        close.Click += (_, _) => Close();
-        System.Windows.Automation.AutomationProperties.SetName(close, "关闭");
-        var chromeBar = new Grid { Height = 36, Margin = new Thickness(0, 0, 10, 0) };
-        chromeBar.HorizontalAlignment = HorizontalAlignment.Right;
-        chromeBar.VerticalAlignment = VerticalAlignment.Top;
-        chromeBar.Children.Add(close);
-        Panel.SetZIndex(chromeBar, 1);
-
-        var root = new Grid();
-        root.Children.Add(content);
-        root.Children.Add(chromeBar);
-        Content = root;
 
         SizeToContent = SizeToContent.WidthAndHeight;
         Closed += (_, _) => _onClosed?.Invoke();
