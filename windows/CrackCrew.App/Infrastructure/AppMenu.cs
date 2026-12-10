@@ -16,7 +16,10 @@ public static class AppMenu
     public static Menu Build(OrchestratorStore store)
     {
         var menu = new Menu { Background = Brushes.Transparent, Padding = new Thickness(8, 0, 0, 0) };
-        var collaboration = new MenuItem { Header = "协作", StaysOpenOnClick = true };
+        // Hairline separators for this dropdown only — the `new Separator()` rows of popovers and
+        // stack panels elsewhere keep the default look.
+        menu.Resources[typeof(Separator)] = MenuSeparatorStyle();
+        var collaboration = new MenuItem { Header = "协作", StaysOpenOnClick = true, Style = ViewKit.Resource<Style>("MenuHeading") };
         menu.Items.Add(collaboration);
 
         var newRoom = Item("新建任务群", "Ctrl+N", () => store.CreateNewRoom("新任务", seedWelcome: false));
@@ -29,13 +32,13 @@ public static class AppMenu
         var settings = Item("设置…", "Ctrl+,", AppShell.RequestOpenSettingsSheet);
         var checkpoint = Item("预览上一轮文件回退…", "Ctrl+Shift+Z", AppShell.RequestOpenCheckpointPreview);
 
-        var appearance = new MenuItem { Header = "外观" };
+        // `Menu("外观")` on macOS becomes three checkable rows of the 协作 menu itself: WPF submenu
+        // templates kept crashing, and a flat list reads the same.
         MenuItem[] appearanceItems = [];
         foreach (var mode in Enum.GetValues<AppAppearanceMode>())
         {
             var option = new MenuItem { Header = mode.DisplayName(), IsCheckable = true, Tag = mode };
             option.Click += (_, _) => SetAppearance(mode);
-            appearance.Items.Add(option);
             appearanceItems = [.. appearanceItems, option];
         }
 
@@ -43,7 +46,7 @@ public static class AppMenu
         collaboration.Items.Add(watchdog);
         collaboration.Items.Add(addAgent);
         collaboration.Items.Add(new Separator());
-        collaboration.Items.Add(appearance);
+        foreach (var option in appearanceItems) collaboration.Items.Add(option);
         collaboration.Items.Add(new Separator());
         collaboration.Items.Add(usage);
         collaboration.Items.Add(galaxy);
@@ -71,6 +74,21 @@ public static class AppMenu
         var item = new MenuItem { Header = header, InputGestureText = gesture };
         item.Click += (_, _) => action();
         return item;
+    }
+
+    /// The `Divider()` rows: a theme-aware 0.6pt hairline, scoped to the menu's own resources.
+    private static Style MenuSeparatorStyle()
+    {
+        var line = new FrameworkElementFactory(typeof(System.Windows.Shapes.Rectangle));
+        line.SetValue(System.Windows.Shapes.Rectangle.HeightProperty, 0.6);
+        line.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, "HairlineBrush");
+        line.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 4, 8, 4));
+        return new Style(typeof(Separator))
+        {
+            // `Template` is declared on Control even though Separator is only a FrameworkElement —
+            // the same setter XAML uses for implicit separator templates.
+            Setters = { new Setter(Control.TemplateProperty, new ControlTemplate(typeof(Separator)) { VisualTree = line }) }
+        };
     }
 
     private static void SetAppearance(AppAppearanceMode mode)

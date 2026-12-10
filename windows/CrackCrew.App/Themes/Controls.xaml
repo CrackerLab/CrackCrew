@@ -300,16 +300,71 @@
             </Setter.Value>
         </Setter>
     </Style>
-    <Style TargetType="MenuItem">
+    <!-- Top-level menu headings (协作) — the header row plus its dropdown: one glass popup that hosts
+         the entries (PART_Popup + ItemsPresenter are what make a WPF submenu able to open at all).
+         Entries themselves are leaves and use the plain template below. -->
+    <Style x:Key="MenuHeading" TargetType="MenuItem">
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="MenuItem">
-                    <Border x:Name="Root" Background="Transparent" CornerRadius="6" Padding="10,5">
-                        <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" />
+                    <Border x:Name="Root" Background="Transparent" CornerRadius="6" Padding="10,4">
+                        <Grid>
+                            <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" VerticalAlignment="Center" />
+                            <Popup x:Name="PART_Popup" IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                                   Placement="Bottom" VerticalOffset="2" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                                <Border Background="{DynamicResource GlassMaterialBrush}" BorderBrush="{DynamicResource GlassRimBrush}"
+                                        BorderThickness="1" CornerRadius="10" Padding="4" Margin="0,0,12,12">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="24" ShadowDepth="6" Opacity="0.3" />
+                                    </Border.Effect>
+                                    <ItemsPresenter />
+                                </Border>
+                            </Popup>
+                        </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Root" Property="Background" Value="{DynamicResource SidebarRowHoverFillBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsSubmenuOpen" Value="True">
                             <Setter TargetName="Root" Property="Background" Value="{DynamicResource SidebarRowSelectedFillBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <!-- A menu entry: check column, header, shortcut. Entries never nest (the appearance options are
+         checkable rows in the 协作 menu itself), so the template stays a single Border — no popup. -->
+    <Style TargetType="MenuItem">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="MenuItem">
+                    <Border x:Name="Root" Background="Transparent" CornerRadius="6" Padding="8,5">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="18" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="CheckMark" Text="✓" FontSize="12" Visibility="Collapsed" VerticalAlignment="Center"
+                                       Foreground="{DynamicResource AppleBlueBrush}" />
+                            <ContentPresenter Grid.Column="1" ContentSource="Header" RecognizesAccessKey="True" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="2" Text="{TemplateBinding InputGestureText}" Margin="24,0,4,0" FontSize="11.5"
+                                       Foreground="{DynamicResource TextTertiaryBrush}" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="CheckMark" Property="Visibility" Value="Visible" />
+                        </Trigger>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Root" Property="Background" Value="{DynamicResource SidebarRowSelectedFillBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Root" Property="Opacity" Value="0.45" />
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
