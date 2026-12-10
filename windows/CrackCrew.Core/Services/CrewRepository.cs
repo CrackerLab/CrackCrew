@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Runtime.InteropServices;
 
@@ -406,14 +407,15 @@ public sealed class CrewRepository
 
     /// <summary>
     /// The Swift encoder writes camelCase keys and milliseconds-since-1970 dates, and the synthesized
-    /// enum decoders throw on unknown raw values (only absent fields fall back). CrewJson's shared
-    /// options are resilient instead, so the storage layer keeps its own options with the exact
-    /// Swift payload shape.
+    /// enum decoders throw on unknown raw values. Every payload also decodes through the resilient
+    /// `init(from decoder:)` extensions of Models.swift, which apply defaults for ABSENT fields
+    /// (<c>decodeIfPresent ?? fallback</c>) — <see cref="ResilientModelConverterFactory"/> carries
+    /// those defaults, so both decode paths here match Swift exactly.
     /// </summary>
-    internal static readonly JsonSerializerOptions PayloadOptions = BuildOptions(millisecondsSince1970: true);
-    private static readonly JsonSerializerOptions LegacyOptions = BuildOptions(millisecondsSince1970: false);
+    internal static readonly JsonSerializerOptions PayloadOptions = BuildOptions(millisecondsSince1970: true, resilientDefaults: true);
+    private static readonly JsonSerializerOptions LegacyOptions = BuildOptions(millisecondsSince1970: false, resilientDefaults: true);
 
-    private static JsonSerializerOptions BuildOptions(bool millisecondsSince1970)
+    private static JsonSerializerOptions BuildOptions(bool millisecondsSince1970, bool resilientDefaults = false)
     {
         var options = new JsonSerializerOptions
         {
@@ -423,6 +425,7 @@ public sealed class CrewRepository
         if (millisecondsSince1970) options.Converters.Add(new MillisecondsSince1970Converter());
         options.Converters.Add(new StrictEnumConverterFactory());
         options.Converters.Add(new PayloadValueMapConverterFactory());
+        if (resilientDefaults) options.Converters.Add(new ResilientModelConverterFactory());
         return options;
     }
 
@@ -442,7 +445,7 @@ public sealed class CrewRepository
     // the repository snapshots the room/message graphs it retains for change detection.
     private static List<TaskRoom> CloneRooms(IEnumerable<TaskRoom> rooms) => rooms.Select(CloneRoom).ToList();
 
-    private static TaskRoom CloneRoom(TaskRoom room) => room with
+    internal static TaskRoom CloneRoom(TaskRoom room) => room with
     {
         Messages = new ValueList<ChatMessage>(room.Messages.Select(CloneMessage)),
         AgentSessions = new ValueMap<string, string>(room.AgentSessions),
@@ -620,4 +623,175 @@ public sealed class PayloadValueMapConverterFactory : JsonConverterFactory
             writer.WriteEndObject();
         }
     }
+}
+
+/// <summary>
+/// The resilient `init(from decoder:)` extensions of Models.swift, expressed as decode-time
+/// patches: a key ABSENT from the payload receives the same fallback the Swift
+/// <c>decodeIfPresent ?? fallback</c> line applies (a present field is never rewritten, so
+/// <c>"title": ""</c> stays empty). <see cref="ResilientModelDefaults.Patch"/> mutates a copy of
+/// the object before it reaches the model's regular deserializer, keeping the review diff
+/// line-for-line against Models.swift.
+/// </summary>
+public sealed class ResilientModelConverterFactory : JsonConverterFactory
+{
+    public override bool CanConvert(Type typeToConvert) => ResilientModelDefaults.Handles(typeToConvert);
+
+    public override JsonConverter? CreateConverter(Type typeToConvert, JsonSerializerOptions options)
+    {
+        // The patched object deserializes through the sibling converters of the same options, minus
+        // this factory (a plain copy would recurse into itself through JsonNode.Deserialize).
+        var inner = new JsonSerializerOptions(options);
+        inner.Converters.Remove(this);
+        return (JsonConverter?)Activator.CreateInstance(
+            typeof(ResilientModelConverterFactory.Converter<>).MakeGenericType(typeToConvert),
+            inner, inner.Converters.OfType<MillisecondsSince1970Converter>().Any());
+    }
+
+    private sealed class Converter<T>(JsonSerializerOptions inner, bool millisecondsDates) : JsonConverter<T> where T : class
+    {
+        public override T? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            // Parse the whole value first so absence can be told apart from a present default.
+            using var document = JsonDocument.ParseValue(ref reader);
+            var patched = ResilientModelDefaults.Patch(document.RootElement, typeof(T), millisecondsDates);
+            return JsonSerializer.Deserialize<T>(patched ?? document.RootElement.GetRawText(), inner);
+        }
+
+        public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
+            => JsonSerializer.Serialize(writer, value, inner);
+    }
+}
+
+internal static class ResilientModelDefaults
+{
+    private static readonly Dictionary<Type, Action<JsonObject, bool>> Patches = new()
+    {
+        // AgentConfig.init(from decoder:) — `id` is a non-optional `decode`: an absent id throws,
+        // exactly like the Swift decoder (the payload becomes unreadable, not defaulted).
+        [typeof(AgentConfig)] = (json, _) =>
+        {
+            var id = RequiredText(json, "id");
+            Absent(json, "name", () => id!);
+            Absent(json, "handle", () => id!);
+            Absent(json, "roleSummary", () => "");
+            Absent(json, "driver", () => "custom_cli");
+            Absent(json, "binaryPath", () => "");
+            Absent(json, "modelId", () => "");
+            Absent(json, "apiBaseURL", () => "");
+            Absent(json, "apiKey", () => "");
+            Absent(json, "customCommandTemplate", () => "");
+            Absent(json, "accent", () => "cyan");
+            Absent(json, "canBeOrchestrator", () => "false");
+            Absent(json, "isEnabled", () => "true");
+        },
+
+        [typeof(TokenUsageSnapshot)] = (json, _) =>
+        {
+            Absent(json, "inputTokens", () => "0");
+            Absent(json, "outputTokens", () => "0");
+            Absent(json, "thinkingTokens", () => "0");
+            Absent(json, "cacheReadTokens", () => "0");
+            Absent(json, "cacheWriteTokens", () => "0");
+            Absent(json, "totalTokens", () => "0");
+        },
+
+        [typeof(UsageLedgerEntry)] = (json, millisecondsDates) =>
+        {
+            Absent(json, "id", GuidText);
+            Absent(json, "timestamp", () => DateText(DateTimeOffset.Now, millisecondsDates));
+            Absent(json, "roomId", GuidText);
+            Absent(json, "roomTitle", () => "未命名任务");
+            Absent(json, "agentId", () => "");
+            Absent(json, "agentName", () => "");
+            Absent(json, "driver", () => "custom_cli");
+            Absent(json, "modelId", () => "");
+            Absent(json, "durationSeconds", () => "0");
+            Absent(json, "isFreePool", () => "false");
+        },
+
+        [typeof(ChatMessage)] = (json, millisecondsDates) =>
+        {
+            Absent(json, "id", GuidText);
+            Absent(json, "senderType", () => "system");
+            Absent(json, "senderName", () => "");
+            Absent(json, "content", () => "");
+            Absent(json, "activities", () => "[]");
+            Absent(json, "fileCards", () => "[]");
+            Absent(json, "isStreaming", () => "false");
+            Absent(json, "isError", () => "false");
+            Absent(json, "timestamp", () => DateText(DateTimeOffset.Now, millisecondsDates));
+        },
+
+        [typeof(WatchdogConfig)] = (json, _) =>
+        {
+            Absent(json, "isEnabled", () => "false");
+            Absent(json, "targetAgentId", () => "");
+            Absent(json, "supervisorAgentId", () => "");
+            Absent(json, "intervalMinutes", () => "60");
+            Absent(json, "maxRestarts", () => "3");
+            Absent(json, "restartsUsed", () => "0");
+            Absent(json, "originalGoal", () => "");
+        },
+
+        // TaskRoom.init(from decoder:) — `folderName` falls back to the (possibly generated) id and
+        // `updatedAt` to the (possibly decoded) createdAt, in the same order as Swift.
+        [typeof(TaskRoom)] = (json, millisecondsDates) =>
+        {
+            if (!json.ContainsKey("id")) json["id"] = CrewRepository.UUIDText(Guid.NewGuid());
+            Absent(json, "folderName", () => RequiredText(json, "id")!);
+            Absent(json, "createdAt", () => DateText(DateTimeOffset.Now, millisecondsDates));
+            Absent(json, "updatedAt", () => json.TryGetPropertyValue("createdAt", out var created) && created is not null
+                ? created.ToJsonString()
+                : DateText(DateTimeOffset.Now, millisecondsDates));
+            Absent(json, "messages", () => "[]");
+            Absent(json, "agentSessions", () => "{}");
+            Absent(json, "snapshotCount", () => "0");
+        },
+
+        [typeof(PersistedAppState)] = (json, millisecondsDates) =>
+        {
+            Absent(json, "agents", () => JsonSerializer.Serialize(AgentConfig.DefaultRoster(), CrewRepository.PayloadOptions));
+            Absent(json, "activeOrchestratorId", () => "neon");
+            Absent(json, "maxAutoHops", () => "3");
+            Absent(json, "rooms", () => "[]");
+        },
+    };
+
+    public static bool Handles(Type type) => Patches.ContainsKey(type);
+
+    /// Returns the patched JSON text, or null when the value is not an object to patch.
+    public static string? Patch(JsonElement root, Type type, bool millisecondsDates)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (!Patches.TryGetValue(type, out var patch)) return null;
+        var node = JsonSerializer.Deserialize<JsonObject>(root.GetRawText());
+        if (node is null) return null;
+        patch(node, millisecondsDates);
+        return node.ToJsonString();
+    }
+
+    /// Inserts `produce()` when `key` is absent — one Swift `decodeIfPresent ?? fallback` line each.
+    private static void Absent(JsonObject json, string key, Func<string> produce)
+    {
+        if (!json.ContainsKey(key)) json[key] = JsonNode.Parse(produce());
+    }
+
+    private static string? RequiredText(JsonObject json, string key)
+    {
+        if (json.TryGetPropertyValue(key, out var node) && node is JsonValue value
+            && value.TryGetValue<string>(out var text))
+        {
+            return text;
+        }
+        throw new JsonException("The payload misses the required string key \"" + key + "\".");
+    }
+
+    private static string GuidText() => "\"" + Guid.NewGuid().ToString("D") + "\"";
+
+    /// Swift's default is a `Date()` instance, independent of the decoder's date strategy.
+    private static string DateText(DateTimeOffset date, bool millisecondsDates) => millisecondsDates
+        ? ((long)(date - DateTimeOffset.UnixEpoch).TotalMilliseconds)
+            .ToString(System.Globalization.CultureInfo.InvariantCulture)
+        : "\"" + date.Iso8601() + "\"";
 }
