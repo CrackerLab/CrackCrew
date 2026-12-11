@@ -9,8 +9,9 @@ namespace CrackCrew.App;
 /// Desktop blur behind a window — the WPF stand-in for `NSVisualEffectView(.behindWindow)` and the
 /// macOS 26 `glassEffect`. Setting <see cref="SetEnabled"/> to true turns on the system acrylic
 /// (blurred desktop with a tint) for the whole window; the sidebar and the floating controls lay
-/// their translucent surfaces on top of it. When the composition API is unavailable (older Windows
-/// 10 builds, transparency effects switched off) the window simply stays opaque.
+/// their translucent surfaces on top of it. The call is undocumented and not guaranteed to take:
+/// Windows 11 accepts it and then draws nothing, which is why a window using it must still carry an
+/// opaque theme background — anything left transparent shows white where the effect did not apply.
 /// </summary>
 public static class AcrylicWindow
 {

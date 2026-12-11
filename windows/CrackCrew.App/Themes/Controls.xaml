@@ -304,6 +304,9 @@
          the entries (PART_Popup + ItemsPresenter are what make a WPF submenu able to open at all).
          Entries themselves are leaves and use the plain template below. -->
     <Style x:Key="MenuHeading" TargetType="MenuItem">
+        <!-- Left alone a MenuItem paints with the system menu text colour, which ignores the theme. -->
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+        <Setter Property="FontSize" Value="13" />
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="MenuItem">

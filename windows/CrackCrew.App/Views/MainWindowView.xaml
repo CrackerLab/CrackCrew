@@ -5,8 +5,11 @@
         Title="CrackCrew" Width="1080" Height="740" MinWidth="880" MinHeight="600"
         WindowStartupLocation="CenterScreen"
         local:AcrylicWindow.Enabled="True" local:AcrylicWindow.Tint="#B0202022"
-        Background="#01FFFFFF" WindowStyle="None" ResizeMode="CanResize" UseLayoutRounding="True">
+        Background="{DynamicResource SheetBackgroundBrush}" WindowStyle="None" ResizeMode="CanResize" UseLayoutRounding="True">
     <!-- MainWindowView.swift + GlassCrewApp.swift window shell (hidden title bar, acrylic). The
+         background is the theme's opaque sheet colour: the desktop acrylic is an undocumented
+         composition call that Windows 11 accepts and then ignores, and a near-transparent window
+         showed white behind the menu bar and through the sidebar wherever it did not take. The
          layout itself is built in code — the root grid is filled by MainWindowView.xaml.cs. -->
     <WindowChrome.WindowChrome>
         <WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="-1" CornerRadius="0" UseAeroCaptionButtons="False" />
