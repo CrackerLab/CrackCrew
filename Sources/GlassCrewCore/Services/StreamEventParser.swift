@@ -73,7 +73,8 @@ final class StreamEventParser {
         self.driver = driver
     }
 
-    func consume(line: String) -> (textDelta: String?, thinkingDelta: String?, activity: String?, usageUpdated: Bool) {
+    func consume(line: String) -> (textDelta: String?, thinkingDelta: String?, activity: String?,
+                                   usageUpdated: Bool, observedEvent: Bool) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -83,9 +84,9 @@ final class StreamEventParser {
             if driver == .customCLI {
                 let chunk = accumulatedText.isEmpty ? line : "\n\(line)"
                 accumulatedText += chunk
-                return (chunk, nil, nil, false)
+                return (chunk, nil, nil, false, false)
             }
-            return (nil, nil, nil, false)
+            return (nil, nil, nil, false, false)
         }
 
         // Capture session / conversation / thread ID, actual runtime model & exact token/cache telemetry
@@ -105,7 +106,8 @@ final class StreamEventParser {
             let g = consumeGenericEvent(json)
             res = (g.textDelta, nil, g.activity)
         }
-        return (res.textDelta, res.thinkingDelta, res.activity, usageUpdated)
+        let observedEvent = (json["type"] as? String)?.isEmpty == false
+        return (res.textDelta, res.thinkingDelta, res.activity, usageUpdated, observedEvent)
     }
 
     func finalAccumulatedText() -> String {

@@ -61,6 +61,7 @@ struct Subprocess {
         timeout: Duration? = nil,
         outputBoundary: OutputBoundary? = nil,
         isCancelled: () -> Bool = { false },
+        onTick: (() -> Void)? = nil,
         stdout: (Data) -> Void,
         stderr: (Data) -> Void = { _ in }
     ) throws -> Result {
@@ -162,6 +163,7 @@ struct Subprocess {
             // process notification instead of polling three disabled descriptors for 40 ms.
             if handles.allSatisfy({ $0 == nil }) {
                 _ = exited.wait(timeout: .now() + .milliseconds(Int(pollMS)))
+                if let onTick, process.isRunning { onTick() }
                 continue
             }
             var descriptors = handles.enumerated().map { index, handle in
@@ -202,6 +204,7 @@ struct Subprocess {
                     if inputOffset == input.count || (count < 0 && errno != EAGAIN && errno != EINTR) { close(2) }
                 }
             }
+            if let onTick, process.isRunning { onTick() }
         }
 
         // A stopped leader may have left children behind even if they closed their pipes.

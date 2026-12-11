@@ -73,6 +73,10 @@ final class ActiveRunHandle: Sendable {
         }
     }
 
+    func setStderrSummary(_ summary: String) {
+        state.withLock { $0.stderrTail = summary }
+    }
+
     func recordProgress() { state.withLock { $0.markProgress() } }
 
     var progressVersion: UInt64 { state.withLock { $0.progressGeneration } }
@@ -120,7 +124,18 @@ final class ActiveRunHandle: Sendable {
 final class CLIRunner: Sendable {
     static let shared = CLIRunner()
 
-    init() {}
+    private let openCodeFirstEventDelay: Duration
+    private let apiSession: URLSession
+
+    init(openCodeFirstEventDelay: Duration = .seconds(30)) {
+        self.openCodeFirstEventDelay = openCodeFirstEventDelay
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 120
+        configuration.timeoutIntervalForResource = 600
+        configuration.waitsForConnectivity = false
+        apiSession = URLSession(configuration: configuration)
+    }
 
     func run(
         agent: AgentConfig,
@@ -336,13 +351,15 @@ final class CLIRunner: Sendable {
                         if effectiveMode == .safe || environment["CRACKCREW_OPENCODE_PLUGINS"] != "1" {
                             launchArguments.insert("--pure", at: 1)
                         }
-                        if let permissionJSON = Self.openCodePermissionEnvironmentValue(
+                        guard let permissionJSON = Self.openCodePermissionEnvironmentValue(
                             mode: effectiveMode,
                             workingDirectory: workingDirectory,
                             existingValue: environment["OPENCODE_PERMISSION"]
-                        ) {
-                            environment["OPENCODE_PERMISSION"] = permissionJSON
+                        ) else {
+                            continuation.resume(returning: self.missingBinaryResult("无法配置 OpenCode 无头权限。", start: start))
+                            return
                         }
+                        environment["OPENCODE_PERMISSION"] = permissionJSON
                     }
                     if effectiveMode != .turbo && (agent.driver == .opencodeCLI || agent.driver == .customCLI) {
                         guard let profile = WorkspaceSandbox.profile(mode: effectiveMode, directory: canonicalWorkingDir,
@@ -359,8 +376,12 @@ final class CLIRunner: Sendable {
                     var rawStderr = Data()
                     var stdoutLineBuffer = Data()
                     var stdoutScannedBytes = 0
+                    var waitingForOpenCodeEvent = agent.driver == .opencodeCLI
+                    var firstEventDeadline: ContinuousClock.Instant?
+                    var stderrSummary: String?
                     func consume(_ line: String) {
                         let parsed = parser.consume(line: line)
+                        if parsed.observedEvent { waitingForOpenCodeEvent = false }
                         if let thinking = parsed.thinkingDelta, !thinking.isEmpty {
                             handle.recordProgress()
                             onThinkingDelta(thinking)
@@ -392,6 +413,17 @@ final class CLIRunner: Sendable {
                             executable: launchURL, arguments: launchArguments, directory: canonicalWorkingDir,
                             environment: environment, input: stdinPrompt,
                             isCancelled: { handle.isCancelled },
+                            onTick: {
+                                guard waitingForOpenCodeEvent, !handle.isCancelled else { return }
+                                let now = ContinuousClock.now
+                                if let deadline = firstEventDeadline {
+                                    guard now >= deadline else { return }
+                                    waitingForOpenCodeEvent = false
+                                    onActivity(Self.openCodeFirstEventNotice)
+                                } else {
+                                    firstEventDeadline = now.advanced(by: self.openCodeFirstEventDelay)
+                                }
+                            },
                             stdout: { data in
                                 stdoutLineBuffer.append(data)
                                 for line in Self.drainLines(from: &stdoutLineBuffer, scanned: &stdoutScannedBytes) { consume(line) }
@@ -399,7 +431,12 @@ final class CLIRunner: Sendable {
                             stderr: { data in
                                 rawStderr.append(data)
                                 if rawStderr.count > 64 * 1024 { rawStderr = Data(rawStderr.suffix(64 * 1024)) }
-                                handle.appendStderr(String(decoding: data, as: UTF8.self))
+                                if agent.driver == .opencodeCLI {
+                                    stderrSummary = Self.openCodeStderrSummary(rawStderr)
+                                    handle.setStderrSummary(stderrSummary ?? "")
+                                } else {
+                                    handle.appendStderr(String(decoding: data, as: UTF8.self))
+                                }
                             }
                         )
                         if !stdoutLineBuffer.isEmpty {
@@ -448,12 +485,13 @@ final class CLIRunner: Sendable {
                     let capturedThinking = parser.accumulatedThinkingText()
 
                     if handle.isCancelled {
+                        let cancellation = handle.killedByWatchdog ? "已被定时监工切断" : "已手动停止"
                         continuation.resume(returning: RunnerResult(
                             finalText: finalText,
                             sessionId: parser.capturedSessionId ?? sessionId,
                             activities: capturedActivities,
                             errorKind: .cancelled,
-                            errorMessage: handle.killedByWatchdog ? "已被定时监工切断" : "已手动停止",
+                            errorMessage: [cancellation, stderrSummary].compactMap { $0 }.joined(separator: "。"),
                             durationSeconds: elapsed,
                             resolvedModel: resolvedModelId,
                             resolvedReasoningEffort: resolvedEffort,
@@ -541,10 +579,12 @@ final class CLIRunner: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         request.setValue("Bearer \(agent.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
 
         let requestedModel = agent.modelId.isEmpty ? "gpt-4o-mini" : agent.modelId
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": requestedModel,
             "stream": true,
             "stream_options": ["include_usage": true],
@@ -562,136 +602,180 @@ final class CLIRunner: Sendable {
 
         var accumulated = ""
         var accumulatedThinking = ""
-        var reportedModel: String? = nil
-        var apiUsage: TokenUsageSnapshot? = nil
+        var reportedModel: String?
+        var apiUsage: TokenUsageSnapshot?
         var finished = false
         var receivedCompletionEvent = false
         var terminalIssue: String?
-        do {
-            let (bytes, response) = try await URLSession.shared.bytes(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                var errBody = ""
-                for try await line in bytes.lines {
-                    errBody += line
-                    if errBody.utf8.count >= 4096 { break }
-                }
-                let kind: RunnerErrorKind = http.statusCode == 429 ? .rateLimited : (http.statusCode == 401 || http.statusCode == 403 ? .authExpired : .generic)
-                return RunnerResult(
-                    finalText: "",
-                    sessionId: nil,
-                    activities: [ToolActivity(label: "HTTP \(http.statusCode)")],
-                    errorKind: kind,
-                    errorMessage: Self.humanReadableError(kind: kind, raw: errBody, exitCode: Int32(http.statusCode)),
-                    durationSeconds: Date().timeIntervalSince(start),
-                    resolvedModel: requestedModel
-                )
-            }
 
-            for try await line in bytes.lines {
-                if handle.isCancelled {
-                    return RunnerResult(
-                        finalText: accumulated,
-                        sessionId: nil,
-                        activities: [],
-                        errorKind: .cancelled,
-                        errorMessage: "已停止",
-                        durationSeconds: Date().timeIntervalSince(start),
-                        resolvedModel: reportedModel ?? requestedModel,
-                        usage: apiUsage,
-                        thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                }
-                guard line.hasPrefix("data:") else { continue }
-                let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if payloadStr == "[DONE]" {
-                    finished = receivedCompletionEvent
-                    break
-                }
-                guard let data = payloadStr.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-                if let error = json["error"] {
-                    let message = (error as? [String: Any])?["message"] as? String ?? String(describing: error)
-                    let kind = Self.classifyError(message)
-                    return RunnerResult(finalText: accumulated, sessionId: nil, activities: [], errorKind: kind,
-                                        errorMessage: Self.humanReadableError(kind: kind, raw: message, exitCode: 0),
-                                        durationSeconds: Date().timeIntervalSince(start), resolvedModel: reportedModel ?? requestedModel,
-                                        usage: apiUsage, thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                if let choices = json["choices"] as? [[String: Any]], let choice = choices.first {
-                    receivedCompletionEvent = true
-                    if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
-                        finished = true
-                        if ["length", "content_filter", "tool_calls", "function_call", "error"].contains(reason.lowercased()) {
-                            terminalIssue = "API 提前结束本轮（\(reason)），已保留收到的内容。"
-                        }
-                    }
-                }
-                if reportedModel == nil, let m = json["model"] as? String, !m.isEmpty {
-                    reportedModel = m
-                }
-                if let u = json["usage"] as? [String: Any] {
-                    let inp = (u["prompt_tokens"] as? Int) ?? (u["input_tokens"] as? Int) ?? 0
-                    let out = (u["completion_tokens"] as? Int) ?? (u["output_tokens"] as? Int) ?? 0
-                    let tot = (u["total_tokens"] as? Int) ?? (inp + out)
-                    let details = u["prompt_tokens_details"] as? [String: Any]
-                    let cached = (details?["cached_tokens"] as? Int)
-                        ?? (u["prompt_cache_hit_tokens"] as? Int)
-                        ?? (u["cached_input_tokens"] as? Int)
-                        ?? 0
-                    let compDetails = u["completion_tokens_details"] as? [String: Any]
-                    let think = (compDetails?["reasoning_tokens"] as? Int) ?? 0
-                    let snap = TokenUsageSnapshot(
-                        inputTokens: max(inp, cached),
-                        outputTokens: out,
-                        thinkingTokens: think,
-                        cacheReadTokens: cached,
-                        cacheWriteTokens: 0,
-                        totalTokens: tot
-                    )
-                    if snap.hasData {
-                        apiUsage = snap
-                        handle.recordProgress()
-                        onUsageUpdate(snap)
-                    }
-                }
-                guard let choices = json["choices"] as? [[String: Any]],
-                      let delta = choices.first?["delta"] as? [String: Any] else { continue }
-                if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
-                   !reasoning.isEmpty {
-                    accumulatedThinking += reasoning
-                    handle.recordProgress()
-                    onThinkingDelta(reasoning)
-                }
-                if let content = delta["content"] as? String, !content.isEmpty {
-                    accumulated += content
-                    handle.appendOutput(content)
-                    onStreamDelta(content)
-                }
-            }
-
-            return RunnerResult(
-                finalText: accumulated.trimmingCharacters(in: .whitespacesAndNewlines),
+        func result(_ kind: RunnerErrorKind, _ message: String? = nil, activities: [ToolActivity] = []) -> RunnerResult {
+            RunnerResult(
+                finalText: (kind == .cancelled ? accumulated : accumulated.trimmingCharacters(in: .whitespacesAndNewlines)),
                 sessionId: nil,
-                activities: [],
-                errorKind: terminalIssue != nil ? .generic : (finished ? .none : .network),
-                errorMessage: terminalIssue ?? (finished ? nil : "API 未返回有效的本轮完成事件，已保留收到的内容。"),
+                activities: activities,
+                errorKind: kind,
+                errorMessage: message,
                 durationSeconds: Date().timeIntervalSince(start),
                 resolvedModel: reportedModel ?? requestedModel,
                 usage: apiUsage,
                 thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
             )
+        }
+
+        func consume(_ json: [String: Any], nonStreaming: Bool) {
+            if reportedModel == nil, let model = json["model"] as? String, !model.isEmpty {
+                reportedModel = model
+            }
+            if let usage = json["usage"] as? [String: Any] {
+                let input = (usage["prompt_tokens"] as? Int) ?? (usage["input_tokens"] as? Int) ?? 0
+                let output = (usage["completion_tokens"] as? Int) ?? (usage["output_tokens"] as? Int) ?? 0
+                let details = usage["prompt_tokens_details"] as? [String: Any]
+                let cached = (details?["cached_tokens"] as? Int)
+                    ?? (usage["prompt_cache_hit_tokens"] as? Int)
+                    ?? (usage["cached_input_tokens"] as? Int)
+                    ?? 0
+                let completionDetails = usage["completion_tokens_details"] as? [String: Any]
+                let snapshot = TokenUsageSnapshot(
+                    inputTokens: max(input, cached),
+                    outputTokens: output,
+                    thinkingTokens: (completionDetails?["reasoning_tokens"] as? Int) ?? 0,
+                    cacheReadTokens: cached,
+                    cacheWriteTokens: 0,
+                    totalTokens: (usage["total_tokens"] as? Int) ?? (input + output)
+                )
+                if snapshot.hasData {
+                    apiUsage = snapshot
+                    handle.recordProgress()
+                    onUsageUpdate(snapshot)
+                }
+            }
+
+            guard let choices = json["choices"] as? [[String: Any]], let choice = choices.first else { return }
+            let message = choice[nonStreaming ? "message" : "delta"] as? [String: Any]
+            if !nonStreaming {
+                receivedCompletionEvent = true
+            }
+            if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
+                if !nonStreaming { finished = true }
+                if ["length", "content_filter", "tool_calls", "function_call", "error"].contains(reason.lowercased()) {
+                    terminalIssue = "API 提前结束本轮（\(reason)），已保留收到的内容。"
+                }
+            }
+            guard let message else { return }
+            if let reasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String),
+               !reasoning.isEmpty {
+                accumulatedThinking += reasoning
+                handle.recordProgress()
+                onThinkingDelta(reasoning)
+            }
+            if let content = message["content"] as? String {
+                if nonStreaming { finished = true }
+                if !content.isEmpty {
+                    accumulated += content
+                    handle.appendOutput(content)
+                    onStreamDelta(content)
+                }
+            }
+        }
+
+        func apiError(_ error: Any) -> RunnerResult {
+            let message = (error as? [String: Any])?["message"] as? String ?? String(describing: error)
+            let kind = Self.classifyError(message)
+            return result(kind, Self.humanReadableError(kind: kind, raw: message, exitCode: 0))
+        }
+
+        func consumeJSONResponse(_ body: Data) -> RunnerResult? {
+            guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+            if let error = json["error"] { return apiError(error) }
+            consume(json, nonStreaming: true)
+            return nil
+        }
+
+        let jsonBodyLimit = 8 * 1024 * 1024
+        let oversizedJSONMessage = "API 返回的 JSON 超过 8 MB。"
+        do {
+            for attempt in 0...1 {
+                try Task.checkCancellation()
+                let (bytes, response) = try await apiSession.bytes(for: request)
+                guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                guard (200...299).contains(http.statusCode) else {
+                    var errorBody = Data()
+                    for try await byte in bytes {
+                        errorBody.append(byte)
+                        if errorBody.count == 4096 { break }
+                    }
+                    let message = String(decoding: errorBody, as: UTF8.self)
+                    if attempt == 0, [400, 422].contains(http.statusCode),
+                       message.localizedCaseInsensitiveContains("stream_options") {
+                        payload.removeValue(forKey: "stream_options")
+                        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                        continue
+                    }
+                    let kind: RunnerErrorKind
+                    switch http.statusCode {
+                    case 429: kind = .rateLimited
+                    case 401, 403: kind = .authExpired
+                    default: kind = .generic
+                    }
+                    return result(
+                        kind,
+                        Self.humanReadableError(kind: kind, raw: message, exitCode: Int32(http.statusCode)),
+                        activities: [ToolActivity(label: "HTTP \(http.statusCode)")]
+                    )
+                }
+
+                let mediaType = http.mimeType?.lowercased() ?? ""
+                if mediaType == "application/json" || mediaType.hasSuffix("+json") {
+                    var body = Data()
+                    for try await byte in bytes {
+                        guard body.count < jsonBodyLimit else { return result(.network, oversizedJSONMessage) }
+                        body.append(byte)
+                    }
+                    if handle.isCancelled || Task.isCancelled { return result(.cancelled, "已停止") }
+                    if let error = consumeJSONResponse(body) { return error }
+                    break
+                }
+
+                // Some compatible gateways label a JSON response as SSE, or omit Content-Type.
+                // A JSON object starts with "{", whereas a streaming response starts with an SSE field.
+                var firstNonemptyLine = true
+                var jsonBody: Data?
+                for try await line in bytes.lines {
+                    if handle.isCancelled || Task.isCancelled { return result(.cancelled, "已停止") }
+                    if firstNonemptyLine {
+                        let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmedLine.isEmpty { continue }
+                        firstNonemptyLine = false
+                        if trimmedLine.hasPrefix("{") { jsonBody = Data() }
+                    }
+                    if let size = jsonBody?.count {
+                        guard size + line.utf8.count < jsonBodyLimit else {
+                            return result(.network, oversizedJSONMessage)
+                        }
+                        jsonBody?.append(contentsOf: line.utf8)
+                        jsonBody?.append(0x0A)
+                        continue
+                    }
+                    guard line.hasPrefix("data:") else { continue }
+                    let event = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    if event == "[DONE]" {
+                        finished = receivedCompletionEvent
+                        break
+                    }
+                    guard let json = try? JSONSerialization.jsonObject(with: Data(event.utf8)) as? [String: Any] else { continue }
+                    if let error = json["error"] { return apiError(error) }
+                    consume(json, nonStreaming: false)
+                }
+                if let jsonBody, let error = consumeJSONResponse(jsonBody) { return error }
+                break
+            }
+
+            if handle.isCancelled || Task.isCancelled { return result(.cancelled, "已停止") }
+            if let terminalIssue { return result(.generic, terminalIssue) }
+            return finished ? result(.none) : result(.network, "API 未返回有效的本轮完成事件，已保留收到的内容。")
         } catch {
-            let kind: RunnerErrorKind = (handle.isCancelled || Task.isCancelled) ? .cancelled : .network
-            return RunnerResult(
-                finalText: accumulated,
-                sessionId: nil,
-                activities: [],
-                errorKind: kind,
-                errorMessage: kind == .cancelled ? "已停止" : "网络连接失败：\(error.localizedDescription)",
-                durationSeconds: Date().timeIntervalSince(start),
-                resolvedModel: reportedModel ?? requestedModel, usage: apiUsage,
-                thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
+            if handle.isCancelled || Task.isCancelled { return result(.cancelled, "已停止") }
+            return result(.network, "网络连接失败：\(error.localizedDescription)")
         }
     }
 
@@ -709,72 +793,27 @@ final class CLIRunner: Sendable {
         workingDirectory: URL,
         existingValue: String? = nil
     ) -> String? {
-        let roots = openCodeReferenceRoots(for: workingDirectory)
-        var config: [String: Any] = [:]
-        if let existingValue,
-           let data = existingValue.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            config = parsed
-        }
-
-        if mode == .turbo {
-            if config["external_directory"] == nil {
-                config["external_directory"] = "allow"
-            } else if let action = config["external_directory"] as? String, action.lowercased() == "ask" {
-                config["external_directory"] = "allow"
-            } else if var rules = config["external_directory"] as? [String: Any] {
-                if rules["*"] == nil {
-                    rules["*"] = "allow"
-                }
-                config["external_directory"] = rules
-            }
-        } else {
-            guard !roots.isEmpty else { return existingValue }
-            let patterns = roots.flatMap { root -> [String] in
-                let trimmed = root == "/" ? "" : root.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
-                return ["\(trimmed)/*", "\(trimmed)/**"]
-            }
-            if config["external_directory"] == nil {
-                var rules: [String: String] = [:]
-                for pattern in patterns { rules[pattern] = "allow" }
-                config["external_directory"] = rules
-            } else if let action = config["external_directory"] as? String, action.lowercased() == "ask" {
-                var rules: [String: String] = ["*": "ask"]
-                for pattern in patterns { rules[pattern] = "allow" }
-                config["external_directory"] = rules
-            } else if var rules = config["external_directory"] as? [String: Any] {
-                for pattern in patterns where rules[pattern] == nil {
-                    rules[pattern] = "allow"
-                }
-                config["external_directory"] = rules
-            } else {
-                return existingValue
-            }
-        }
-
-        guard let encoded = try? JSONSerialization.data(
-            withJSONObject: config,
-            options: [.sortedKeys, .withoutEscapingSlashes]
-        ) else {
-            return existingValue
-        }
-        return String(data: encoded, encoding: .utf8)
+        OpenCodeHeadlessPermission.environmentValue(mode: mode, workingDirectory: workingDirectory,
+                                                   existingValue: existingValue)
     }
 
-    private static func openCodeReferenceRoots(for workingDirectory: URL) -> [String] {
-        let standardized = workingDirectory.standardizedFileURL
-        let canonical = standardized.resolvingSymlinksInPath()
-        var roots: Set<String> = []
-        for dir in [canonical, standardized] {
-            let parent = dir.deletingLastPathComponent()
-            if parent.lastPathComponent == "Tasks" {
-                let root = parent.deletingLastPathComponent().path
-                if !root.isEmpty && root != "/" {
-                    roots.insert(root)
-                }
+    static let openCodeFirstEventNotice = "等待 OpenCode 首个事件（若持续无响应请检查权限或重试）"
+
+    private static func openCodeStderrSummary(_ tail: Data) -> String? {
+        let text = String(decoding: tail.suffix(2_000), as: UTF8.self).lowercased()
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let category: String
+        if text.contains("permission") || text.contains("access denied") {
+            category = "权限"
+        } else {
+            switch classifyError(text) {
+            case .authExpired: category = "鉴权"
+            case .rateLimited: category = "限流"
+            case .network: category = "连接"
+            default: category = "其他"
             }
         }
-        return roots.sorted()
+        return "OpenCode 标准错误末尾有输出（\(category)类）"
     }
 
     private func missingBinaryResult(_ message: String, start: Date) -> RunnerResult {
