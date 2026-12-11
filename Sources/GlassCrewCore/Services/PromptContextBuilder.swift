@@ -20,6 +20,26 @@ enum PromptContextBuilder {
         let values: Context
     }
 
+    static func staticMemberIdentity(for agent: AgentConfig) -> String {
+        let expertise = agent.roleSummary.isEmpty ? "" : "专长：\(agent.roleSummary)。"
+        return "你是 CrackCrew 本任务群的成员「\(agent.name)」（@\(agent.handle)）。\(expertise)群组协作规范见工作区 AGENTS.md。每轮的职责以该轮的【本轮职责】为准。"
+    }
+
+    private static func turnResponsibility(
+        for agent: AgentConfig, orchestrator: AgentConfig?, isReview: Bool
+    ) -> String {
+        let responsibility: String
+        if isReview {
+            responsibility = "本轮由你担任只读审阅者。对照原文件与实际变更给出审阅结论，严禁修改工作区文件。"
+        } else if orchestrator?.id == agent.id {
+            responsibility = "当前本群总控是你（@\(agent.handle)）。直接完成本步读改与落盘，避免空口预告。仅需同事接手时末行写 [[NEXT: @handle | 任务与文件]]。仅 ≥2 步协作任务可附 [[TODO]]...[done/doing/todo] 步骤 | @handle...[[/TODO]]。收尾步直接向用户交付。"
+        } else {
+            let leadNote = orchestrator.map { "当前本群总控是「\($0.name)」（@\($0.handle)）。" } ?? ""
+            responsibility = "\(leadNote)你本轮作为专长成员，直接完成读改、落盘与核对，在群聊简报结论与文件名。仅需同事接手时末行写 [[NEXT: @handle | 说明]]。收尾步直接向用户交付，勿再回传总控。"
+        }
+        return "【本轮职责】\(responsibility)"
+    }
+
     static func build(
         for agent: AgentConfig,
         room: TaskRoom,
@@ -29,7 +49,7 @@ enum PromptContextBuilder {
         previousContext: Delivery?,
         globalMemory: String,
         recalledHistory: String?,
-        isOrchestrator: Bool,
+        currentOrchestrator: AgentConfig?,
         hasExistingSession: Bool,
         queuedRequestIndex: Int?,
         includeRequestInHistory: Bool,
@@ -57,6 +77,7 @@ enum PromptContextBuilder {
             .joined(separator: "\n")
         let shouldVerifyReview = reviewPrompt == nil && recent.contains { $0.reviewReceipt != nil }
         let reviewHandoff = "前一轮审阅意见是待核验的线索。对照原文件和实际证据再决定取舍；证据不足的意见暂不采纳。"
+        let responsibility = turnResponsibility(for: agent, orchestrator: currentOrchestrator, isReview: reviewPrompt != nil)
 
         if hasExistingSession {
             var parts: [String] = []
@@ -77,23 +98,15 @@ enum PromptContextBuilder {
             }
             if let reviewPrompt { parts.append(reviewPrompt) }
             if shouldVerifyReview { parts.append(reviewHandoff) }
+            parts.append(responsibility)
             parts.append("[本轮指令]\n\(instruction)")
             return parts.joined(separator: "\n\n")
         }
 
         // Fresh session: structured brief + compact recent context (full AGENTS.md is also in cwd)
         let rosterNames = roster.map { "@\($0.handle)(\($0.name))" }.joined(separator: "、")
-        let roleNote: String
-        if reviewPrompt != nil {
-            roleNote = "你是本群的审阅者「\(agent.name)」（@\(agent.handle)）。"
-        } else if isOrchestrator {
-            roleNote = "你是本群总控「\(agent.name)」（@\(agent.handle)）。单回合直接完成本步读改与落盘，严禁只发“收到/我先看看”；仅需同事接手时末行写 [[NEXT: @handle | 任务与文件]]，若是收尾步直接向用户交付、勿再回传。仅 ≥2 步协作任务在末尾附 [[TODO]]...[done/doing/todo] 步骤 | @handle...[[/TODO]]。"
-        } else {
-            roleNote = "你是成员「\(agent.name)」（@\(agent.handle)），专长：\(agent.roleSummary)。单回合直接完成读文件、落盘修改与核对，严禁空口预告；群聊简报结论与文件名；仅需下一位接手时末行写 [[NEXT: @handle | 说明]]，收尾完成直接向用户汇报、严禁再回传总控。"
-        }
-
         var sections: [String] = [
-            roleNote,
+            staticMemberIdentity(for: agent),
             "成员：\(rosterNames) ｜ 共享文件：\(context.files)"
         ]
         if let brief = context.brief {
@@ -114,6 +127,7 @@ enum PromptContextBuilder {
         }
         if let reviewPrompt { sections.append(reviewPrompt) }
         if shouldVerifyReview { sections.append(reviewHandoff) }
+        sections.append(responsibility)
         sections.append("【本轮任务】\n\(instruction)")
         return sections.joined(separator: "\n\n")
     }

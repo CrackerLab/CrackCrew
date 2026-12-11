@@ -206,6 +206,7 @@ struct RoomHeaderView: View {
 
     private var orchestratorDropdownList: some View {
         let enabledAgents = store.currentRoomMembers
+        let roomId = store.currentRoom?.id
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -232,7 +233,7 @@ struct RoomHeaderView: View {
                             isSelected: isSelected,
                             isBusy: isBusy,
                             onSelect: {
-                                store.selectOrchestrator(agent.id)
+                                if let roomId { store.selectOrchestrator(agent.id, in: roomId) }
                                 showOrchestratorPicker = false
                             },
                             onEdit: {

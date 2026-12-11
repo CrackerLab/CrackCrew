@@ -141,7 +141,7 @@ struct OrchestratorProtocolsTests {
         )
         let prompt = PromptContextBuilder.build(
             for: author, room: room, roster: [author], instruction: "QUEUED_REQUEST", context: context,
-            previousContext: acknowledged, globalMemory: "", recalledHistory: nil, isOrchestrator: true,
+            previousContext: acknowledged, globalMemory: "", recalledHistory: nil, currentOrchestrator: author,
             hasExistingSession: true, queuedRequestIndex: 1, includeRequestInHistory: false, reviewPrompt: nil
         )
         #expect(prompt.components(separatedBy: "QUEUED_REQUEST").count == 2)

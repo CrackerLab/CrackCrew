@@ -67,6 +67,7 @@ extension OrchestratorStore {
 
         let liveIds = Set(liveFreeOptions.map(\.id))
         var changed = false
+        var retired: [AgentConfig] = []
 
         // 1. Auto-enable live built-in free models; disable retired ones that OpenCode removed
         for idx in agents.indices where agents[idx].isFreeBuiltin == true {
@@ -74,8 +75,7 @@ extension OrchestratorStore {
             if agents[idx].isEnabled != shouldBeEnabled {
                 agents[idx].isEnabled = shouldBeEnabled
                 if !shouldBeEnabled {
-                    let agent = agents[idx]
-                    stopWatchdogsInvolving(agentId: agent.id, reason: "免费模型成员「\(agent.name)」已不可用，已停止关联的定时监工。")
+                    retired.append(agents[idx])
                 }
                 changed = true
             }
@@ -128,6 +128,11 @@ extension OrchestratorStore {
         }
 
         if changed {
+            for agent in retired {
+                replaceUnavailableRoomOrchestrator(agent.id)
+                stopWatchdogsInvolving(agentId: agent.id, reason: "免费模型成员「\(agent.name)」已不可用，已停止关联的定时监工。")
+            }
+            pinUnassignedRoomOrchestrators()
             persistImmediatelyAsync()
         }
     }

@@ -507,6 +507,7 @@ public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
     public var verifiedCompressionThrough: Int? = nil
     public var verifiedCompressionBrief: String? = nil
     public var memberIds: [String]? = nil // Per-room group roster (nil = all enabled agents for backwards compatibility)
+    public var orchestratorId: String? = nil
     public var hasAutoTitled: Bool? = nil // True once background auto-title summarization has run
     public var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)
     var checkpointTurns: [UUID: CheckpointChatTurn]? = nil
@@ -663,6 +664,7 @@ extension TaskRoom {
         verifiedCompressionThrough = try c.decodeIfPresent(Int.self, forKey: .verifiedCompressionThrough)
         verifiedCompressionBrief = try c.decodeIfPresent(String.self, forKey: .verifiedCompressionBrief)
         memberIds = try c.decodeIfPresent([String].self, forKey: .memberIds)
+        orchestratorId = try c.decodeIfPresent(String.self, forKey: .orchestratorId)
         hasAutoTitled = try c.decodeIfPresent(Bool.self, forKey: .hasAutoTitled)
         todos = try c.decodeIfPresent([TaskTodoItem].self, forKey: .todos)
         checkpointTurns = try c.decodeIfPresent([UUID: CheckpointChatTurn].self, forKey: .checkpointTurns)

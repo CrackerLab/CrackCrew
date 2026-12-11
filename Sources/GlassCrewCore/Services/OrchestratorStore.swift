@@ -14,6 +14,7 @@ public final class OrchestratorStore: ObservableObject {
     public var canModifyData: Bool { storageReadOnlyError == nil && storageWriteError == nil && !isQuitting }
     @Published public var agents: [AgentConfig] = []
     @Published public var defaultCrewIds: [String] = []
+    // The persisted name is retained for compatibility; this preference applies to new rooms.
     @Published var activeOrchestratorId: String = "neon"
     @Published public var permissionMode: ExecutionPermissionMode = .auto
     @Published public var maxAutoHops: Int = 3
@@ -90,16 +91,14 @@ public final class OrchestratorStore: ObservableObject {
         let maxHops: Int
         let userMessageID: UUID?
         let userMessageIndex: Int?
-        let orchestratorID: String?
         var hops = 0
         var cancelled = false
         var visitedAgentIds: Set<String> = []
 
-        init(maxHops: Int, userMessageID: UUID?, userMessageIndex: Int?, orchestratorID: String?) {
+        init(maxHops: Int, userMessageID: UUID?, userMessageIndex: Int?) {
             self.maxHops = maxHops
             self.userMessageID = userMessageID
             self.userMessageIndex = userMessageIndex
-            self.orchestratorID = orchestratorID
         }
 
         func locateUserMessage(in messages: [ChatMessage]) -> Int? {
@@ -127,8 +126,7 @@ public final class OrchestratorStore: ObservableObject {
                                 _ work: @escaping @MainActor (RunChain) async -> Void) {
         guard canModifyData, let room = rooms.first(where: { $0.id == roomId }) else { return }
         let chain = RunChain(maxHops: maxAutoHops, userMessageID: userMessageID,
-                             userMessageIndex: userMessageID.flatMap { id in room.messages.lastIndex { $0.id == id } },
-                             orchestratorID: orchestrator(in: room)?.id)
+                             userMessageIndex: userMessageID.flatMap { id in room.messages.lastIndex { $0.id == id } })
         roomJobs.append(RoomJob(roomId: roomId, chain: chain, canStop: canStop, run: work))
         updateOccupiedRooms()
         scheduleRoomJobs()
@@ -213,21 +211,39 @@ public final class OrchestratorStore: ObservableObject {
         return rooms.firstIndex(where: { $0.id == id })
     }
 
-    var orchestratorCandidates: [AgentConfig] {
-        let roomCrew = currentRoomMembers
-        return roomCrew.isEmpty ? agents.filter(\.isEnabled) : roomCrew
-    }
-
     public var activeOrchestrator: AgentConfig? {
         orchestrator(in: currentRoom)
     }
 
     func orchestrator(in room: TaskRoom?) -> AgentConfig? {
         let roomCrew = members(in: room)
-        if let match = roomCrew.first(where: { $0.id == activeOrchestratorId }) {
-            return match
+        let preferredID = room?.orchestratorId ?? activeOrchestratorId
+        return roomCrew.first(where: { $0.id == preferredID }) ?? roomCrew.first
+    }
+
+    @discardableResult
+    func pinRoomOrchestrator(at index: Int) -> Bool {
+        let room = rooms[index]
+        let leaderID = orchestrator(in: room)?.id
+        guard room.orchestratorId != leaderID else { return false }
+        if let leaderID, let memberIDs = room.memberIds, !memberIDs.contains(leaderID) {
+            // When every explicit member is unavailable, keep the replacement in the roster when they return.
+            rooms[index].memberIds = memberIDs + [leaderID]
         }
-        return roomCrew.first ?? agents.first(where: \.isEnabled)
+        rooms[index].orchestratorId = leaderID
+        return true
+    }
+
+    func replaceUnavailableRoomOrchestrator(_ agentID: String) {
+        for index in rooms.indices where rooms[index].orchestratorId == agentID {
+            pinRoomOrchestrator(at: index)
+        }
+    }
+
+    func pinUnassignedRoomOrchestrators() {
+        for index in rooms.indices where rooms[index].orchestratorId == nil {
+            pinRoomOrchestrator(at: index)
+        }
     }
 
     /// Returns the active AI members in the currently selected room (per-room group roster).
@@ -237,12 +253,12 @@ public final class OrchestratorStore: ObservableObject {
 
     public func members(in room: TaskRoom?) -> [AgentConfig] {
         let enabled = agents.filter(\.isEnabled)
-        guard let ids = room?.memberIds, !ids.isEmpty else {
-            let primary = enabled.filter { !$0.isFreePoolAgent }
-            return primary.isEmpty ? enabled : primary
+        if let ids = room?.memberIds, !ids.isEmpty {
+            let filtered = ids.compactMap { id in enabled.first(where: { $0.id == id }) }
+            if !filtered.isEmpty { return filtered }
         }
-        let filtered = ids.compactMap { id in enabled.first(where: { $0.id == id }) }
-        return filtered.isEmpty ? enabled.filter { !$0.isFreePoolAgent } : filtered
+        let primary = enabled.filter { !$0.isFreePoolAgent }
+        return primary.isEmpty ? enabled : primary
     }
 
     public func nonMembers(in room: TaskRoom?) -> [AgentConfig] {
@@ -258,6 +274,7 @@ public final class OrchestratorStore: ObservableObject {
         guard !currentIds.contains(agentId) else { return }
         currentIds.append(agentId)
         rooms[idx].memberIds = currentIds
+        pinRoomOrchestrator(at: idx)
         rooms[idx].messages.append(ChatMessage(
             senderType: .system,
             agentId: nil,
@@ -274,15 +291,14 @@ public final class OrchestratorStore: ObservableObject {
         guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
               let agent = agents.first(where: { $0.id == agentId }) else { return }
         var currentIds = members(in: rooms[idx]).map(\.id)
+        guard currentIds.contains(agentId) else { return }
         guard currentIds.count > 1 else {
             showToast("每个任务群至少保留一位成员")
             return
         }
         currentIds.removeAll(where: { $0 == agentId })
         rooms[idx].memberIds = currentIds
-        if activeOrchestratorId == agentId, let fallback = currentIds.first {
-            activeOrchestratorId = fallback
-        }
+        pinRoomOrchestrator(at: idx)
         rooms[idx].messages.append(ChatMessage(
             senderType: .system,
             agentId: nil,
@@ -395,6 +411,10 @@ public final class OrchestratorStore: ObservableObject {
             self.permissionMode = saved.permissionMode ?? .auto
             self.maxAutoHops = max(1, saved.maxAutoHops)
             self.rooms = saved.rooms
+            var migratedOrchestrator = false
+            for roomIndex in rooms.indices {
+                if pinRoomOrchestrator(at: roomIndex) { migratedOrchestrator = true }
+            }
             self.selectedRoomId = saved.selectedRoomId.flatMap { id in saved.rooms.contains(where: { $0.id == id }) ? id : nil }
                 ?? saved.rooms.first?.id
             var interrupted = false
@@ -406,7 +426,7 @@ public final class OrchestratorStore: ObservableObject {
                     interrupted = true
                 }
             }
-            if mergedAnyFree || interrupted {
+            if mergedAnyFree || interrupted || migratedOrchestrator {
                 persistImmediatelyAsync()
             }
         } else {
@@ -535,7 +555,7 @@ public final class OrchestratorStore: ObservableObject {
         guard canModifyData else { return }
         guard selectedRoomId == roomId, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
               var list = rooms[rIdx].todos, let tIdx = list.firstIndex(where: { $0.id == item.id }),
-              let target = list[tIdx].assigneeHandle.flatMap(findAgent(byHandle:)) ?? activeOrchestrator else { return }
+              let target = list[tIdx].assigneeHandle.flatMap(findAgent(byHandle:)) ?? orchestrator(in: rooms[rIdx]) else { return }
         list[tIdx].status = .inProgress
         rooms[rIdx].todos = list
         queueTodoMirror(list, room: rooms[rIdx])
@@ -694,7 +714,8 @@ public final class OrchestratorStore: ObservableObject {
         let baseIds = customMemberIds ?? defaultCrewIds
         let initialIds = baseIds.filter { id in agents.contains(where: { $0.id == id && $0.isEnabled }) }
         let memberIds = initialIds.isEmpty ? agents.filter(\.isEnabled).map(\.id) : initialIds
-        let room = TaskRoom(title: title, folderName: folderName, memberIds: memberIds)
+        let leaderID = memberIds.contains(activeOrchestratorId) ? activeOrchestratorId : memberIds.first
+        let room = TaskRoom(title: title, folderName: folderName, memberIds: memberIds, orchestratorId: leaderID)
         guard canModifyData else { return room }
         rooms.insert(room, at: 0)
         selectedRoomId = room.id
@@ -749,9 +770,15 @@ public final class OrchestratorStore: ObservableObject {
         refreshGalaxyIndexInBackground(roomId: room.id)
     }
 
-    public func selectOrchestrator(_ agentId: String) {
-        guard canModifyData else { return }
-        guard activeOrchestratorId != agentId else { return }
+    public func selectOrchestrator(_ agentId: String, in roomId: UUID? = nil) {
+        guard canModifyData, let targetID = roomId ?? currentRoom?.id,
+              let index = rooms.firstIndex(where: { $0.id == targetID }),
+              members(in: rooms[index]).contains(where: { $0.id == agentId }) else { return }
+        guard rooms[index].orchestratorId != agentId || activeOrchestratorId != agentId else { return }
+        if let memberIDs = rooms[index].memberIds, !memberIDs.contains(agentId) {
+            rooms[index].memberIds = memberIDs + [agentId]
+        }
+        rooms[index].orchestratorId = agentId
         activeOrchestratorId = agentId
         scheduleDebouncedPersist(delayMs: 200)
     }
@@ -783,11 +810,12 @@ public final class OrchestratorStore: ObservableObject {
         guard canModifyData else { return }
         guard !isCompressingContext,
               let room = currentRoom,
-              let orchestrator = activeOrchestrator else { return }
+              orchestrator(in: room) != nil else { return }
 
         let roomId = room.id
         enqueueRoomJob(roomId) { [self] chain in
-            guard let current = rooms.first(where: { $0.id == roomId }), !chain.cancelled else { return }
+            guard let current = rooms.first(where: { $0.id == roomId }),
+                  let orchestrator = self.orchestrator(in: current), !chain.cancelled else { return }
             compressingRoomIDs.insert(roomId)
             defer { compressingRoomIDs.remove(roomId) }
             let roomDir = await workspace.ensureRoomReady(for: current, agents: members(in: current))
@@ -975,13 +1003,17 @@ public final class OrchestratorStore: ObservableObject {
             }
         }
         if !config.isEnabled {
+            replaceUnavailableRoomOrchestrator(config.id)
             stopWatchdogsInvolving(agentId: config.id, reason: "成员「\(config.name)」已停用，已停止关联的定时监工。")
+        } else {
+            pinUnassignedRoomOrchestrators()
         }
         if existingIndex == nil && config.isEnabled, let rIdx = currentRoomIndex {
             var currentIds = members(in: rooms[rIdx]).map(\.id)
             if !currentIds.contains(config.id) {
                 currentIds.append(config.id)
                 rooms[rIdx].memberIds = currentIds
+                pinRoomOrchestrator(at: rIdx)
             }
         }
         if let room = currentRoom {
@@ -1001,9 +1033,10 @@ public final class OrchestratorStore: ObservableObject {
         automaticRelayFailures = automaticRelayFailures.filter { $0.key.agentID != agentId }
         let name = agents.first(where: { $0.id == agentId })?.name ?? agentId
         agents.removeAll(where: { $0.id == agentId })
+        replaceUnavailableRoomOrchestrator(agentId)
         stopWatchdogsInvolving(agentId: agentId, reason: "成员「\(name)」已删除，已停止关联的定时监工。")
         if activeOrchestratorId == agentId {
-            activeOrchestratorId = orchestratorCandidates.first?.id ?? agents.first?.id ?? ""
+            activeOrchestratorId = orchestrator(in: nil)?.id ?? ""
         }
         persistImmediatelyAsync()
     }
