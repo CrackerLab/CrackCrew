@@ -27,9 +27,12 @@ public sealed class SheetWindow : Window
         AcrylicWindow.SetEnabled(this, false);
         Background = (Brush)Application.Current.FindResource("SheetBackgroundBrush");
 
+        // No caption band: a macOS sheet is attached to its parent and cannot be dragged, and the
+        // sheets draw their own close buttons inside the top 36px. With CaptionHeight > 0 Windows
+        // turned a click on those buttons into a window drag, so they never closed anything.
         var chrome = new WindowChrome
         {
-            CaptionHeight = 36,
+            CaptionHeight = 0,
             ResizeBorderThickness = new Thickness(6),
             GlassFrameThickness = new Thickness(-1),
             CornerRadius = new CornerRadius(0),
