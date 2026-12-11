@@ -140,24 +140,26 @@ actor GalaxyPreparer {
                 continue
             }
             let former = indexedRooms[room.id] ?? []
-            let previousDocs = Dictionary(uniqueKeysWithValues: former.dropFirst().map { ($0.id, $0) })
+            let previousDocs = Dictionary(former.dropFirst().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             var roomDrafts: [PreparedGraph.Draft] = []
             let dir = ws.roomDirectory(for: room)
             let briefURL = dir.appendingPathComponent("notes/BRIEF.md")
             let briefText = (try? String(contentsOf: briefURL, encoding: .utf8)) ?? ""
-            let msgDigest = room.messages.reversed().lazy
-                .filter { $0.senderType != .system && !$0.isStreaming }
-                .prefix(8).reversed()
+            // Counts above 17 already reach the maximum conversation importance.
+            let recentMessages = Array(room.messages.reversed().lazy
+                .filter { $0.senderType.isConversationContent && !$0.isStreaming }
+                .prefix(17))
+            let msgDigest = recentMessages.prefix(8).reversed()
                 .map { "\($0.senderName): \(String($0.content.prefix(280)))" }
                 .joined(separator: "\n")
 
             let roomBody = [briefText, msgDigest].filter { !$0.isEmpty }.joined(separator: "\n\n")
             let roomSummary: String = {
                 if !briefText.isEmpty { return cleanOneLine(briefText, limit: 180) }
-                if let last = room.messages.last(where: { $0.senderType != .system }) {
+                if let last = recentMessages.first {
                     return cleanOneLine(last.content, limit: 180)
                 }
-                return "任务工作区（\(room.messages.count) 条记录）"
+                return "任务工作区"
             }()
 
             let full = "\(room.title)\n\(roomBody)"
@@ -174,11 +176,12 @@ actor GalaxyPreparer {
                 updatedAt: room.updatedAt,
                 tokens: toks,
                 vector: GalaxySearchText.computeSemanticVector(text: full, tokens: toks),
-                importance: 1.30 + min(0.5, Double(room.messages.count) * 0.03)
+                importance: 1.30 + min(0.5, Double(recentMessages.count) * 0.03)
             ))
 
             // Index files inside room folder
             var docDrafts: [PreparedGraph.Draft] = []
+            var seenDocIDs: Set<String> = []
             if let enumerator = fm.enumerator(
                 at: dir,
                 includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
@@ -191,9 +194,11 @@ actor GalaxyPreparer {
                     if ignoredFiles.contains(name) { continue }
                     guard let rel = WorkspaceManager.relativePath(of: fileURL, inside: dir) else { continue }
                     let id = "doc-\(room.folderName)-\(rel)"
+                    guard seenDocIDs.insert(id).inserted else { continue }
                     let date = vals.contentModificationDate ?? room.updatedAt
                     if !forceFileRefresh, !isInvalidated("Tasks/\(room.folderName)/\(rel)", by: changedPaths),
-                       let cached = previousDocs[id], date == cached.updatedAt, former.first?.title == room.title {
+                       let cached = previousDocs[id], date == cached.updatedAt, former.first?.title == room.title,
+                       cached.filePath?.utf8.elementsEqual(fileURL.path.utf8) == true {
                         docDrafts.append(cached)
                         continue
                     }

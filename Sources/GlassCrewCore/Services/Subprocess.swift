@@ -27,6 +27,30 @@ struct Subprocess {
         let isComplete: () -> Bool
     }
 
+    private struct SignalTarget {
+        let process: Process
+        let pid: pid_t
+        let groupID: pid_t?
+
+        init(_ process: Process) {
+            self.process = process
+            pid = process.processIdentifier
+            groupID = pid > 1 && getpgid(pid) == pid ? pid : nil
+        }
+
+        func send(_ signal: Int32) {
+            guard pid > 1 else { return }
+            let running = process.isRunning
+            if let groupID {
+                // The group can outlive its leader, but a reused leader PID no longer belongs to this run.
+                guard running || (getpgid(pid) == -1 && errno == ESRCH) else { return }
+                Darwin.kill(-groupID, signal)
+            } else if running {
+                Darwin.kill(pid, signal)
+            }
+        }
+    }
+
     static func run(
         executable: URL,
         arguments: [String],
@@ -36,7 +60,7 @@ struct Subprocess {
         input: Data? = nil,
         timeout: Duration? = nil,
         outputBoundary: OutputBoundary? = nil,
-        onLaunch: (Process) -> Void = { _ in },
+        isCancelled: () -> Bool = { false },
         stdout: (Data) -> Void,
         stderr: (Data) -> Void = { _ in }
     ) throws -> Result {
@@ -82,11 +106,12 @@ struct Subprocess {
         let clock = ContinuousClock()
         let outputDeadline = outputBoundary.map { clock.now.advanced(by: $0.budget) }
         try process.run()
-        onLaunch(process)
+        let target = SignalTarget(process)
         let deadline = timeout.map { clock.now.advanced(by: $0) }
         var killAt: ContinuousClock.Instant?
         var drainUntil: ContinuousClock.Instant?
         var timedOut = false
+        var sentKill = false
         var truncated = false
         var inputOffset = 0
         var buffer = [UInt8](repeating: 0, count: 32 * 1024)
@@ -96,26 +121,36 @@ struct Subprocess {
             handles[index] = nil
         }
 
-        while process.isRunning || handles[0] != nil || handles[1] != nil {
+        func forceStop() {
+            guard !sentKill else { return }
+            sentKill = true
+            target.send(SIGKILL)
+        }
+
+        while true {
             let now = clock.now
+            let running = process.isRunning
             var pollMS: Int32 = 40
-            if let outputDeadline {
+            if let outputDeadline, running || handles[0] != nil || handles[1] != nil {
                 if now >= outputDeadline {
-                    signal(process, SIGKILL)
+                    forceStop()
                     return Result(status: process.isRunning ? -1 : process.terminationStatus,
                                   timedOut: true, outputTruncated: true)
                 }
                 pollMS = Int32(min(40, (now.duration(to: outputDeadline) / .milliseconds(1)).rounded(.up)))
             }
-            if process.isRunning {
-                if let deadline, now >= deadline, !timedOut {
-                    timedOut = true
-                    signal(process, SIGTERM)
-                    killAt = now.advanced(by: .milliseconds(700))
+            if killAt == nil {
+                let cancelled = isCancelled()
+                timedOut = !cancelled && running && (deadline.map { now >= $0 } ?? false)
+                if cancelled || timedOut {
+                    target.send(SIGTERM)
+                    killAt = now.advanced(by: .milliseconds(cancelled ? 1_200 : 700))
                 }
-                if let killAt, now >= killAt { signal(process, SIGKILL) }
-            } else {
+            }
+            if let killAt, now >= killAt { forceStop() }
+            if !running {
                 close(2)
+                if handles[0] == nil && handles[1] == nil { break }
                 if drainUntil == nil { drainUntil = now.advanced(by: .milliseconds(500)) }
                 if let drainUntil, now >= drainUntil {
                     truncated = handles[0] != nil || handles[1] != nil
@@ -126,7 +161,6 @@ struct Subprocess {
             // Both output pipes can close before Foundation reports the exit. Wait for the
             // process notification instead of polling three disabled descriptors for 40 ms.
             if handles.allSatisfy({ $0 == nil }) {
-                if !process.isRunning { break }
                 _ = exited.wait(timeout: .now() + .milliseconds(Int(pollMS)))
                 continue
             }
@@ -135,9 +169,10 @@ struct Subprocess {
             }
             let ready = poll(&descriptors, nfds_t(descriptors.count), pollMS)
             if ready < 0 {
-                if errno == EINTR { continue }
-                signal(process, SIGKILL)
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                let error = errno
+                if error == EINTR { continue }
+                forceStop()
+                throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
             }
             for index in 0..<2 where descriptors[index].revents != 0 {
                 let count = Darwin.read(descriptors[index].fd, &buffer, buffer.count)
@@ -169,14 +204,9 @@ struct Subprocess {
             }
         }
 
+        // A stopped leader may have left children behind even if they closed their pipes.
+        if killAt != nil { forceStop() }
         process.waitUntilExit()
         return Result(status: process.terminationStatus, timedOut: timedOut, outputTruncated: truncated)
-    }
-
-    static func signal(_ process: Process, _ signal: Int32) {
-        guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        guard pid > 0 else { return }
-        Darwin.kill(getpgid(pid) == pid ? -pid : pid, signal)
     }
 }

@@ -350,7 +350,7 @@ public final class OrchestratorStore: ObservableObject {
         let startIdx = max(0, min(room.compressedUpToCount ?? 0, room.messages.count))
         var estimated = 0
         var messageCount = 0
-        for msg in room.messages[startIdx...] where msg.senderType != .system {
+        for msg in room.messages[startIdx...] where msg.senderType.isConversationContent {
             estimated += Self.estimateTokens(in: msg.content)
             messageCount += 1
         }
@@ -796,7 +796,7 @@ public final class OrchestratorStore: ObservableObject {
             let verifiedBrief = previousBrief.map(Self.briefDigest) == current.verifiedCompressionBrief && previousBrief != nil
             let start = min(max(0, verifiedBrief ? current.verifiedCompressionThrough ?? 0 : 0), current.messages.count)
             let end = current.messages[start...].firstIndex(where: \.isStreaming) ?? current.messages.endIndex
-            let messages = current.messages[start..<end].filter { $0.senderType != .system }
+            let messages = current.messages[start..<end].filter { $0.senderType.isConversationContent }
             guard !messages.isEmpty else {
                 showToast("当前对话还没有可压缩的内容")
                 return
@@ -952,11 +952,13 @@ public final class OrchestratorStore: ObservableObject {
 
     // MARK: - Agent Roster Management (Hot-Plug New AI)
 
-    public func saveAgent(_ config: AgentConfig) {
+    public func saveAgent(_ requested: AgentConfig) {
         guard canModifyData else { return }
-        let isNewAgent = !agents.contains(where: { $0.id == config.id })
-        if let idx = agents.firstIndex(where: { $0.id == config.id }) {
+        var config = requested
+        let existingIndex = agents.firstIndex(where: { $0.id == config.id })
+        if let idx = existingIndex {
             let prev = agents[idx]
+            config.userDisabled = prev.isEnabled == config.isEnabled ? prev.userDisabled : !config.isEnabled
             agents[idx] = config
             if prev != config {
                 configurationRevisions[config.id, default: 0] += 1
@@ -966,12 +968,16 @@ public final class OrchestratorStore: ObservableObject {
                 }
             }
         } else {
+            config.userDisabled = config.isEnabled ? nil : true
             agents.append(config)
             if config.isEnabled && !defaultCrewIds.contains(config.id) {
                 defaultCrewIds.append(config.id)
             }
         }
-        if isNewAgent && config.isEnabled, let rIdx = currentRoomIndex {
+        if !config.isEnabled {
+            stopWatchdogsInvolving(agentId: config.id, reason: "成员「\(config.name)」已停用，已停止关联的定时监工。")
+        }
+        if existingIndex == nil && config.isEnabled, let rIdx = currentRoomIndex {
             var currentIds = members(in: rooms[rIdx]).map(\.id)
             if !currentIds.contains(config.id) {
                 currentIds.append(config.id)
@@ -993,7 +999,9 @@ public final class OrchestratorStore: ObservableObject {
         }
         configurationRevisions[agentId, default: 0] += 1
         automaticRelayFailures = automaticRelayFailures.filter { $0.key.agentID != agentId }
+        let name = agents.first(where: { $0.id == agentId })?.name ?? agentId
         agents.removeAll(where: { $0.id == agentId })
+        stopWatchdogsInvolving(agentId: agentId, reason: "成员「\(name)」已删除，已停止关联的定时监工。")
         if activeOrchestratorId == agentId {
             activeOrchestratorId = orchestratorCandidates.first?.id ?? agents.first?.id ?? ""
         }

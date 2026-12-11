@@ -132,11 +132,12 @@ public struct AgentConfig: Identifiable, Codable, Equatable, Sendable {
     public var canBeOrchestrator: Bool
     public var isEnabled: Bool
     public var isFreeBuiltin: Bool? = nil
+    public var userDisabled: Bool? = nil
 
     public init(id: String, name: String, handle: String, roleSummary: String, driver: DriverType,
                 binaryPath: String, modelId: String, reasoningEffort: String? = nil, apiBaseURL: String,
                 apiKey: String, customCommandTemplate: String, accent: AgentAccent,
-                canBeOrchestrator: Bool, isEnabled: Bool, isFreeBuiltin: Bool? = nil) {
+                canBeOrchestrator: Bool, isEnabled: Bool, isFreeBuiltin: Bool? = nil, userDisabled: Bool? = nil) {
         self.id = id
         self.name = name
         self.handle = handle
@@ -152,6 +153,7 @@ public struct AgentConfig: Identifiable, Codable, Equatable, Sendable {
         self.canBeOrchestrator = canBeOrchestrator
         self.isEnabled = isEnabled
         self.isFreeBuiltin = isFreeBuiltin
+        self.userDisabled = userDisabled
     }
 
     /// Identifies built-in zero-cost OpenCode free-tier members so UI selectors can fold them neatly by default.
@@ -299,6 +301,8 @@ public enum MessageSenderType: String, Codable, Sendable {
     case agent
     case system
     case watchdog
+
+    var isConversationContent: Bool { self == .user || self == .agent }
 }
 
 public struct ToolActivity: Identifiable, Codable, Equatable, Sendable {
@@ -565,6 +569,7 @@ extension AgentConfig {
         canBeOrchestrator = try c.decodeIfPresent(Bool.self, forKey: .canBeOrchestrator) ?? false
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         isFreeBuiltin = try c.decodeIfPresent(Bool.self, forKey: .isFreeBuiltin)
+        userDisabled = try c.decodeIfPresent(Bool.self, forKey: .userDisabled)
     }
 }
 

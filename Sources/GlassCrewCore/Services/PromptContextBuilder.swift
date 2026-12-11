@@ -38,7 +38,7 @@ enum PromptContextBuilder {
         var recent: [ChatMessage] = []
         for index in room.messages.indices.reversed() {
             let message = room.messages[index]
-            guard message.senderType != .system, !message.isStreaming else { continue }
+            guard message.senderType.isConversationContent, !message.isStreaming else { continue }
             if hasExistingSession {
                 if let previousContext {
                     if message.id == previousContext.responseID { break }

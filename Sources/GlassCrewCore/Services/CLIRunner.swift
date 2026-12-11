@@ -9,7 +9,6 @@ final class ActiveRunHandle: Sendable {
     let startedAt: Date = Date()
 
     private struct State: Sendable {
-        var process: Process?
         var cancelNetwork: (@Sendable () -> Void)?
         var isCancelled = false
         var killedByWatchdog = false
@@ -31,14 +30,6 @@ final class ActiveRunHandle: Sendable {
     init(agentId: String, roomId: UUID) {
         self.agentId = agentId
         self.roomId = roomId
-    }
-
-    func attach(process: Process) {
-        let cancelled = state.withLock {
-            $0.process = process
-            return $0.isCancelled
-        }
-        if cancelled { terminateProcess(process) }
     }
 
     func attachNetwork(_ cancel: @escaping @Sendable () -> Void) {
@@ -99,18 +90,16 @@ final class ActiveRunHandle: Sendable {
     }
 
     private func cancel(expectedProgress: UInt64?, byWatchdog: Bool) -> Bool {
-        let work: (Process?, (@Sendable () -> Void)?)? = state.withLock { value in
+        let work = state.withLock { value -> (accepted: Bool, stopNetwork: (@Sendable () -> Void)?) in
             guard !value.isCancelled, expectedProgress.map({ $0 == value.progressGeneration }) ?? true else {
-                return nil
+                return (false, nil)
             }
             value.isCancelled = true
             value.killedByWatchdog = byWatchdog
-            return (value.process, value.cancelNetwork)
+            return (true, value.cancelNetwork)
         }
-        guard let (process, stopNetwork) = work else { return false }
-        stopNetwork?()
-        if let process { terminateProcess(process) }
-        return true
+        work.stopNetwork?()
+        return work.accepted
     }
 
     func telemetrySnapshot() -> (elapsedSeconds: Int, idleSeconds: Int, activities: [String], outputTail: String, stderrTail: String) {
@@ -123,13 +112,6 @@ final class ActiveRunHandle: Sendable {
                 $0.outputTail,
                 $0.stderrTail
             )
-        }
-    }
-
-    private func terminateProcess(_ proc: Process) {
-        Subprocess.signal(proc, SIGTERM)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.2) {
-            Subprocess.signal(proc, SIGKILL)
         }
     }
 }
@@ -409,7 +391,7 @@ final class CLIRunner: Sendable {
                         execution = try Subprocess.run(
                             executable: launchURL, arguments: launchArguments, directory: canonicalWorkingDir,
                             environment: environment, input: stdinPrompt,
-                            onLaunch: { handle.attach(process: $0) },
+                            isCancelled: { handle.isCancelled },
                             stdout: { data in
                                 stdoutLineBuffer.append(data)
                                 for line in Self.drainLines(from: &stdoutLineBuffer, scanned: &stdoutScannedBytes) { consume(line) }
@@ -482,13 +464,15 @@ final class CLIRunner: Sendable {
                     }
 
                     let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let terminalMissing = agent.driver != .customCLI && !parser.confirmedCompletion
+                    let protocolComplete = agent.driver != .customCLI && parser.confirmedCompletion
+                    let terminalMissing = agent.driver != .customCLI && !protocolComplete
                     let parserErr = parser.capturedError
                         ?? ((trimmedFinal.isEmpty || terminalMissing) ? parser.capturedToolError : nil)
                         ?? (terminalMissing ? "CLI 未返回本轮完成事件，已保留收到的内容。" : nil)
+                    let fatalTruncation = execution.outputTruncated && !protocolComplete
 
-                    if exitCode != 0 || parserErr != nil || execution.outputTruncated {
-                        let combinedErr = [parserErr, execution.outputTruncated ? "子进程结束后输出流未正常关闭" : nil,
+                    if exitCode != 0 || parserErr != nil || fatalTruncation {
+                        let combinedErr = [parserErr, fatalTruncation ? "子进程结束后输出流未正常关闭" : nil,
                                            String(decoding: rawStderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)]
                             .compactMap { $0 }
                             .filter { !$0.isEmpty }

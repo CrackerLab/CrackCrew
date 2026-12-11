@@ -34,6 +34,11 @@ extension OrchestratorStore {
     ) {
         guard canModifyData else { return }
         guard let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
+        guard let target = enabledWatchdogAgent(targetAgentId),
+              let supervisor = enabledWatchdogAgent(supervisorAgentId) else {
+            showToast("请先启用参与定时监工的成员。")
+            return
+        }
         watchdogChecks[roomId]?.cancel()
         let now = Date()
         let intervalMinutes = WatchdogService.validInterval(intervalMinutes)
@@ -52,13 +57,11 @@ extension OrchestratorStore {
             localFirst: localFirst
         )
 
-        let targetName = agents.first(where: { $0.id == targetAgentId })?.name ?? targetAgentId
-        let supName = agents.first(where: { $0.id == supervisorAgentId })?.name ?? supervisorAgentId
         rooms[idx].messages.append(ChatMessage(
             senderType: .watchdog,
             agentId: supervisorAgentId,
-            senderName: "定时监工 · \(supName)",
-            content: "已开启定时监工：每 \(intervalMinutes) 分钟巡检一次 **\(targetName)**（最多自动切断重启 \(maxRestarts) 次）。已锁定防息屏休眠，夜间挂机请保持 Mac 插电不合盖。"
+            senderName: "定时监工 · \(supervisor.name)",
+            content: "已开启定时监工：每 \(intervalMinutes) 分钟巡检一次 **\(target.name)**（最多自动切断重启 \(maxRestarts) 次）。已锁定防息屏休眠，夜间挂机请保持 Mac 插电不合盖。"
         ))
         persistImmediatelyAsync()
 
@@ -70,13 +73,36 @@ extension OrchestratorStore {
     }
 
     public func stopWatchdog(roomId: UUID) {
+        stopWatchdog(roomId: roomId, reason: nil)
+    }
+
+    private func stopWatchdog(roomId: UUID, reason: String?) {
         watchdog.stop(roomId: roomId)
         watchdogChecks[roomId]?.cancel()
         if let idx = rooms.firstIndex(where: { $0.id == roomId }) {
             rooms[idx].watchdog?.isEnabled = false
             rooms[idx].watchdog?.nextCheckAt = nil
+            if let reason {
+                rooms[idx].watchdog?.lastVerdict = reason
+                rooms[idx].messages.append(ChatMessage(senderType: .system, senderName: "定时监工", content: reason))
+            }
             persistImmediatelyAsync()
         }
+    }
+
+    func stopWatchdogsInvolving(agentId: String, reason: String) {
+        let affectedRoomIDs = rooms.compactMap { room -> UUID? in
+            guard let wd = room.watchdog, wd.isEnabled,
+                  wd.targetAgentId == agentId || wd.supervisorAgentId == agentId else { return nil }
+            return room.id
+        }
+        for roomId in affectedRoomIDs {
+            stopWatchdog(roomId: roomId, reason: reason)
+        }
+    }
+
+    private func enabledWatchdogAgent(_ id: String) -> AgentConfig? {
+        agents.first { $0.id == id && $0.isEnabled }
     }
 
     public func runWatchdogCheckNow(roomId: UUID) {
@@ -88,6 +114,11 @@ extension OrchestratorStore {
     func restoreActiveWatchdogs() {
         for room in rooms {
             if let wd = room.watchdog, wd.isEnabled {
+                guard enabledWatchdogAgent(wd.targetAgentId) != nil,
+                      enabledWatchdogAgent(wd.supervisorAgentId) != nil else {
+                    stopWatchdog(roomId: room.id, reason: "巡检成员已删除或停用，已停止定时监工。")
+                    continue
+                }
                 watchdog.schedule(roomId: room.id, intervalMinutes: wd.intervalMinutes) { [weak self] in
                     Task { @MainActor in
                         await self?.performWatchdogInspection(roomId: room.id)
@@ -97,14 +128,16 @@ extension OrchestratorStore {
         }
     }
 
-    private func performWatchdogInspection(roomId: UUID, forceModelReview: Bool = false) async {
+    func performWatchdogInspection(roomId: UUID, forceModelReview: Bool = false) async {
         guard canModifyData else { return }
-        guard watchdogChecks[roomId] == nil,
-              let idx = rooms.firstIndex(where: { $0.id == roomId }),
-              let wd = rooms[idx].watchdog,
-              wd.isEnabled,
-              let target = agents.first(where: { $0.id == wd.targetAgentId }),
-              let supervisor = agents.first(where: { $0.id == wd.supervisorAgentId }) else { return }
+        guard let idx = rooms.firstIndex(where: { $0.id == roomId }),
+              let wd = rooms[idx].watchdog, wd.isEnabled else { return }
+        guard let target = enabledWatchdogAgent(wd.targetAgentId),
+              let supervisor = enabledWatchdogAgent(wd.supervisorAgentId) else {
+            stopWatchdog(roomId: roomId, reason: "巡检成员已删除或停用，已停止定时监工。")
+            return
+        }
+        guard watchdogChecks[roomId] == nil else { return }
 
         let checkHandle = ActiveRunHandle(agentId: supervisor.id, roomId: roomId)
         watchdogChecks[roomId] = checkHandle
@@ -122,6 +155,7 @@ extension OrchestratorStore {
         // If target is currently rate-limited, don't falsely treat it as stuck!
         if case .rateLimited(let retryAt, let detail) = runtimeByRoom[roomId]?[target.id],
            retryAt.map({ $0 > now }) ?? true {
+            rooms[idx].watchdog?.lastVerdict = "\(target.name) 处于限流或配额等待状态"
             rooms[idx].messages.append(ChatMessage(
                 senderType: .watchdog,
                 agentId: supervisor.id,
@@ -144,9 +178,7 @@ extension OrchestratorStore {
             }
             if let summary {
                 rooms[idx].watchdog?.lastVerdict = summary
-                rooms[idx].messages.append(ChatMessage(senderType: .watchdog, agentId: supervisor.id,
-                                                        senderName: "定时监工 · \(supervisor.name)", content: summary))
-                persistImmediatelyAsync()
+                scheduleDebouncedPersist(delayMs: 300)
                 return
             }
         }
@@ -168,7 +200,10 @@ extension OrchestratorStore {
         let roomSnapshot = rooms[idx]
         let roomDir = await workspace.ensureRoomReady(for: roomSnapshot, agents: agents)
         let visibleFiles = await workspace.listVisibleFilesAsync(in: roomSnapshot)
-        let recentTargetMsgs = roomSnapshot.messages.filter { $0.agentId == target.id }.suffix(2).map(\.content).joined(separator: "\n---\n")
+        guard !checkHandle.isCancelled else { return }
+        let recentTargetMsgs = roomSnapshot.messages.reversed().lazy
+            .filter { $0.senderType == .agent && $0.agentId == target.id && !$0.isStreaming }
+            .prefix(2).reversed().map(\.content).joined(separator: "\n---\n")
 
         var telemetryText = ""
         let inspectedProgressVersion = liveHandle?.progressVersion
@@ -249,13 +284,17 @@ extension OrchestratorStore {
         rooms[rIdx].watchdog?.lastVerdict = verdict.summary
 
         if !verdict.isStuck {
-            rooms[rIdx].messages.append(ChatMessage(
-                senderType: .watchdog,
-                agentId: supervisor.id,
-                senderName: "定时监工 · \(supervisor.name)",
-                content: "✅ 巡检正常：\(verdict.summary)"
-            ))
-            persistImmediatelyAsync()
+            if forceModelReview {
+                rooms[rIdx].messages.append(ChatMessage(
+                    senderType: .watchdog,
+                    agentId: supervisor.id,
+                    senderName: "定时监工 · \(supervisor.name)",
+                    content: "✅ 巡检正常：\(verdict.summary)"
+                ))
+                persistImmediatelyAsync()
+            } else {
+                scheduleDebouncedPersist(delayMs: 300)
+            }
             return
         }
 
@@ -307,7 +346,9 @@ extension OrchestratorStore {
         """
 
         enqueueRoomJob(roomId) { [self] chain in
-            guard rooms.first(where: { $0.id == roomId })?.watchdog?.isEnabled == true else { return }
+            guard let current = rooms.first(where: { $0.id == roomId })?.watchdog, current.isEnabled,
+                  current.targetAgentId == target.id, current.supervisorAgentId == supervisor.id,
+                  current.restartsUsed >= used + 1 else { return }
             await executeTurn(roomId: roomId, agent: target, instruction: restartPrompt,
                               isRelay: true, forceNewSession: true, reviewState: nil, chain: chain,
                               usagePurpose: .watchdogRestart)

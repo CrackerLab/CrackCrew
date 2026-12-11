@@ -12,9 +12,10 @@ final class WatchdogService {
     static func validInterval(_ minutes: Int) -> Int { min(max(1, minutes), maximumIntervalMinutes) }
     private var timers: [UUID: Timer] = [:]
     private var sleepAssertion: NSObjectProtocol?
+    var hasSleepAssertion: Bool { sleepAssertion != nil }
 
     func syncSleepAssertion(anyActive: Bool) {
-        if anyActive && sleepAssertion == nil {
+        if anyActive && !hasSleepAssertion {
             sleepAssertion = ProcessInfo.processInfo.beginActivity(
                 options: [.idleSystemSleepDisabled, .suddenTerminationDisabled, .userInitiated],
                 reason: "GlassCrew 定时监工任务运行中"

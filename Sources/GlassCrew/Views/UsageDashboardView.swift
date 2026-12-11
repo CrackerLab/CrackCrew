@@ -219,7 +219,8 @@ struct UsageDashboardView: View {
         } else {
             let earliest = scopedEntries.map { cal.startOfDay(for: $0.timestamp) }.min() ?? todayStart
             let minSpanStart = cal.date(byAdding: .day, value: -13, to: todayStart) ?? todayStart
-            startDay = min(earliest, minSpanStart)
+            let maxLookbackStart = cal.date(byAdding: .day, value: -89, to: todayStart) ?? todayStart
+            startDay = max(maxLookbackStart, min(earliest, minSpanStart))
         }
 
         let grouped = Dictionary(grouping: scopedEntries) { entry in
@@ -752,7 +753,9 @@ struct UsageDashboardView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(GlassTheme.textPrimary)
 
-                    Text("完整时间轴按比例分布 · 绿色为前缀缓存命中，越高越省额度")
+                    Text(timeRange == .all
+                         ? "日图最多显示近 90 天 · 全年分布见下方活动点阵图"
+                         : "完整时间轴按比例分布 · 绿色为前缀缓存命中，越高越省额度")
                         .font(.system(size: 11))
                         .foregroundColor(GlassTheme.textSecondary)
                 }

@@ -60,7 +60,7 @@ extension OrchestratorStore {
     }
 
     /// Dynamically aligns built-in free members with live `opencode models` output (zero backend server needed!).
-    private func syncDynamicOpenCodeFreeAgents(from catalog: DriverModelCatalog) {
+    func syncDynamicOpenCodeFreeAgents(from catalog: DriverModelCatalog) {
         guard canModifyData else { return }
         let liveFreeOptions = catalog.options.filter { $0.id.lowercased().hasPrefix("opencode/") }
         guard !liveFreeOptions.isEmpty else { return }
@@ -70,9 +70,13 @@ extension OrchestratorStore {
 
         // 1. Auto-enable live built-in free models; disable retired ones that OpenCode removed
         for idx in agents.indices where agents[idx].isFreeBuiltin == true {
-            let shouldBeEnabled = liveIds.contains(agents[idx].modelId)
+            let shouldBeEnabled = liveIds.contains(agents[idx].modelId) && agents[idx].userDisabled != true
             if agents[idx].isEnabled != shouldBeEnabled {
                 agents[idx].isEnabled = shouldBeEnabled
+                if !shouldBeEnabled {
+                    let agent = agents[idx]
+                    stopWatchdogsInvolving(agentId: agent.id, reason: "免费模型成员「\(agent.name)」已不可用，已停止关联的定时监工。")
+                }
                 changed = true
             }
         }
