@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import GlassCrewCore
 
-@Suite
+@Suite(.serialized)
 struct SubprocessLifecycleChecks {
     @Test func timeoutCleansUpChildAfterLeaderExitsOnTERM() async throws {
         let root = try testDirectory()

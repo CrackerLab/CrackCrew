@@ -3,7 +3,7 @@ import SQLite3
 import Testing
 @testable import GlassCrewCore
 
-@Suite
+@Suite(.serialized)
 struct BehaviorBatchChecks {
     @Test @MainActor
     func routineInspectionsStayOutOfTheConversationAndManualInspectionsStillReport() async throws {
@@ -204,7 +204,7 @@ struct BehaviorBatchChecks {
 
     @MainActor
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }

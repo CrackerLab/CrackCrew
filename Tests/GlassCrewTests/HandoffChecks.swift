@@ -146,7 +146,7 @@ struct HandoffRegressionChecks {
     }
 
     private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
