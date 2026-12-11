@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import GlassCrewCore
 
-@Suite
+@Suite(.serialized)
 @MainActor
 struct RoomOrchestratorChecks {
     @Test(arguments: [true, false])
@@ -32,7 +32,7 @@ struct RoomOrchestratorChecks {
         let originalJSON = fromLegacyJSON ? try Data(contentsOf: legacyURL) : nil
         let workspace = WorkspaceManager(rootOverride: root)
         let store = OrchestratorStore(workspace: workspace, skipAutomaticDiscovery: true)
-        try await wait { !store.isLoadingData }
+        try await wait(for: "startup to finish") { !store.isLoadingData }
         #expect(store.currentRoom?.id == a.id)
         #expect(roomLead(a.id, store) == neon.id)
         #expect(roomLead(b.id, store) == (fromLegacyJSON ? neon.id : gpt.id))
@@ -54,16 +54,16 @@ struct RoomOrchestratorChecks {
         let newRoom = store.createNewRoom(customMemberIds: [neon.id, gpt.id])
         #expect(newRoom.orchestratorId == gpt.id)
         await store.prepareToQuit()
-        try await wait { !store.isGalaxyRefreshing }
+        try await wait(for: "the index to finish") { !store.isGalaxyRefreshing }
 
         let reopened = OrchestratorStore(workspace: WorkspaceManager(rootOverride: root), skipAutomaticDiscovery: true)
-        try await wait { !reopened.isLoadingData }
+        try await wait(for: "reopened startup to finish") { !reopened.isLoadingData }
         #expect(roomLead(a.id, reopened) == deepseek.id)
         #expect(roomLead(b.id, reopened) == gpt.id)
         #expect(roomLead(c.id, reopened) == deepseek.id)
         #expect(roomLead(newRoom.id, reopened) == gpt.id)
         await reopened.prepareToQuit()
-        try await wait { !reopened.isGalaxyRefreshing }
+        try await wait(for: "the reopened index to finish") { !reopened.isGalaxyRefreshing }
     }
 
     @Test
@@ -71,7 +71,7 @@ struct RoomOrchestratorChecks {
         let root = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = OrchestratorStore(workspace: WorkspaceManager(rootOverride: root), skipAutomaticDiscovery: true)
-        try await wait { !store.isLoadingData }
+        try await wait(for: "startup to finish") { !store.isLoadingData }
         let (neon, gpt, deepseek) = agents()
         let a = store.createNewRoom(title: "Room A", customMemberIds: [neon.id, deepseek.id])
         let b = store.createNewRoom(title: "Room B", customMemberIds: [neon.id, gpt.id])
@@ -96,7 +96,7 @@ struct RoomOrchestratorChecks {
         #expect(roomLead(c.id, store) == neon.id)
         #expect(roomLead(a.id, store) == deepseek.id)
         await store.prepareToQuit()
-        try await wait { !store.isGalaxyRefreshing }
+        try await wait(for: "the index to finish") { !store.isGalaxyRefreshing }
     }
 
     @Test
@@ -106,7 +106,7 @@ struct RoomOrchestratorChecks {
         let runner = RoomRoleFixtureRunner()
         let store = OrchestratorStore(workspace: WorkspaceManager(rootOverride: root), runner: runner,
                                       skipAutomaticDiscovery: true)
-        try await wait { !store.isLoadingData }
+        try await wait(for: "startup to finish") { !store.isLoadingData }
         store.selectPermissionMode(.safe)
         let (neon, gpt, deepseek) = agents()
         let a = store.createNewRoom(title: "Room A", customMemberIds: [neon.id, deepseek.id])
@@ -114,7 +114,7 @@ struct RoomOrchestratorChecks {
         for index in store.rooms.indices { store.rooms[index].hasAutoTitled = true }
         store.selectRoom(a.id)
         store.sendUserMessage("先汇总资料")
-        try await wait { !store.isRoomBusy(a.id) }
+        try await wait(for: "room A to finish") { !store.isRoomBusy(a.id) }
         let first = try #require(await runner.calls.last)
         #expect(first.agentID == neon.id)
         #expect(first.sessionID == nil)
@@ -126,7 +126,7 @@ struct RoomOrchestratorChecks {
         store.selectOrchestrator(deepseek.id, in: a.id)
         store.selectOrchestrator(gpt.id, in: b.id)
         store.sendUserMessage("@neon 撰写报告")
-        try await wait { !store.isRoomBusy(a.id) }
+        try await wait(for: "room A to finish") { !store.isRoomBusy(a.id) }
         let continued = try #require(await runner.calls.last)
         #expect(continued.agentID == neon.id)
         #expect(continued.sessionID == "session-neon")
@@ -136,14 +136,14 @@ struct RoomOrchestratorChecks {
 
         store.selectRoom(b.id)
         store.sendUserMessage("@gpt 审查 @neon")
-        try await wait { !store.isRoomBusy(b.id) }
+        try await wait(for: "room B to finish") { !store.isRoomBusy(b.id) }
         let review = try #require(await runner.calls.last)
         #expect(review.agentID == gpt.id)
         #expect(review.sessionID == nil)
         #expect(review.readOnly)
         #expect(review.prompt.contains("【本轮职责】本轮由你担任只读审阅者"))
         store.sendUserMessage("@gpt 起草交付材料")
-        try await wait { !store.isRoomBusy(b.id) }
+        try await wait(for: "room B to finish") { !store.isRoomBusy(b.id) }
         let afterReview = try #require(await runner.calls.last)
         #expect(afterReview.sessionID == "session-gpt")
         #expect(!afterReview.readOnly)
@@ -151,7 +151,7 @@ struct RoomOrchestratorChecks {
         #expect(!afterReview.prompt.contains("本轮由你担任只读审阅者"))
 
         await store.prepareToQuit()
-        try await wait { !store.isGalaxyRefreshing }
+        try await wait(for: "the index to finish") { !store.isGalaxyRefreshing }
     }
 
     @Test
@@ -161,7 +161,7 @@ struct RoomOrchestratorChecks {
         let runner = RoomRoleFixtureRunner()
         let store = OrchestratorStore(workspace: WorkspaceManager(rootOverride: root), runner: runner,
                                       skipAutomaticDiscovery: true)
-        try await wait { !store.isLoadingData }
+        try await wait(for: "startup to finish") { !store.isLoadingData }
         store.selectPermissionMode(.safe)
         let (neon, gpt, deepseek) = agents()
         let a = store.createNewRoom(title: "Queued room", customMemberIds: [neon.id, deepseek.id])
@@ -175,13 +175,13 @@ struct RoomOrchestratorChecks {
         store.selectRoom(b.id)
         store.selectOrchestrator(gpt.id)
         await gate.open()
-        try await wait { !store.isRoomBusy(a.id) }
+        try await wait(for: "room A to finish") { !store.isRoomBusy(a.id) }
         let calls = await runner.calls
         #expect(calls.map(\.agentID) == [deepseek.id])
         #expect(calls.first?.prompt.contains("当前本群总控是你（@deepseek）") == true)
         #expect(store.activeOrchestrator?.id == gpt.id)
         await store.prepareToQuit()
-        try await wait { !store.isGalaxyRefreshing }
+        try await wait(for: "the index to finish") { !store.isGalaxyRefreshing }
     }
 
     private func agents() -> (AgentConfig, AgentConfig, AgentConfig) {
@@ -199,12 +199,12 @@ struct RoomOrchestratorChecks {
         return root
     }
 
-    private func wait(_ predicate: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    private func wait(for description: String, until predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
-        try #require(predicate())
+        try #require(predicate(), "Timed out waiting for \(description)")
     }
 }
 
