@@ -48,7 +48,7 @@ final class GlobalMemoryEditor {
         } catch {
             guard readingID == id, !Task.isCancelled else { return }
             // Keep an existing draft visible if an explicit reload also fails.
-            issue = .load("无法读取 MEMORY.md：\\(error.localizedDescription)")
+            issue = .load("无法读取 MEMORY.md：\(error.localizedDescription)")
         }
     }
 
@@ -63,7 +63,7 @@ final class GlobalMemoryEditor {
         } catch GlobalMemoryEditError.changed {
             issue = .changed(GlobalMemoryEditError.changed.localizedDescription)
         } catch {
-            issue = .save("无法保存 MEMORY.md：\\(error.localizedDescription)")
+            issue = .save("无法保存 MEMORY.md：\(error.localizedDescription)")
         }
         return false
     }
