@@ -55,7 +55,7 @@ struct BehaviorBatchChecks {
         let prompt = PromptContextBuilder.build(
             for: supervisor, room: snapshot, roster: [target, supervisor], instruction: "新请求",
             context: .init(files: [], brief: nil, todos: nil), previousContext: nil, globalMemory: "",
-            recalledHistory: nil, isOrchestrator: false, hasExistingSession: false,
+            recalledHistory: nil, currentOrchestrator: target, hasExistingSession: false,
             queuedRequestIndex: nil, includeRequestInHistory: false, reviewPrompt: nil
         )
         #expect(prompt.contains(subject))

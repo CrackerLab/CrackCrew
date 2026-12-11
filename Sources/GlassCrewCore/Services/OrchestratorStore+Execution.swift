@@ -92,26 +92,22 @@ extension OrchestratorStore {
             return
         }
 
-        // 4. Standard routing: explicit @mentions or currently selected orchestrator
-        let targets: [AgentConfig]
-        if mentionedAgents.isEmpty {
-            if let orch = activeOrchestrator {
-                targets = [orch]
-            } else {
-                showToast("请先启用至少一位 AI 成员")
-                return
-            }
-        } else {
-            targets = mentionedAgents
+        // 4. Explicit assignments stay fixed; a message to the room follows its lead when dispatched.
+        guard !mentionedAgents.isEmpty || orchestrator(in: rooms[idx]) != nil else {
+            showToast("请先启用至少一位 AI 成员")
+            return
+        }
+        if !mentionedAgents.isEmpty {
             // Ensure explicitly @mentioned agents are registered in this room's visible roster
             var currentIds = members(in: rooms[idx]).map(\.id)
             var rosterChanged = false
-            for t in targets where !currentIds.contains(t.id) {
+            for t in mentionedAgents where !currentIds.contains(t.id) {
                 currentIds.append(t.id)
                 rosterChanged = true
             }
             if rosterChanged {
                 rooms[idx].memberIds = currentIds
+                pinRoomOrchestrator(at: idx)
                 persistImmediatelyAsync()
             }
         }
@@ -133,6 +129,17 @@ extension OrchestratorStore {
         }
 
         enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
+            let targets: [AgentConfig]
+            if mentionedAgents.isEmpty {
+                guard let room = rooms.first(where: { $0.id == roomId }),
+                      let leader = orchestrator(in: room) else {
+                    showToast("请先启用至少一位 AI 成员")
+                    return
+                }
+                targets = [leader]
+            } else {
+                targets = mentionedAgents
+            }
             for target in targets {
                 if chain.cancelled { break }
                 // Deduplicate: if an earlier agent already handed off to this target via [[NEXT]] relay,
@@ -192,7 +199,6 @@ extension OrchestratorStore {
         chain.visitedAgentIds.insert(agent.id)
         let configurationRevision = configurationRevisions[agent.id, default: 0]
         let effectivePermission = permissionMode
-        let isOrchestrator = agent.id == chain.orchestratorID
 
         // 1. Instant UI feedback (<1ms on MainActor) before any background filesystem/git prep
         let msgId = UUID()
@@ -251,7 +257,8 @@ extension OrchestratorStore {
         let visibleFiles = await workspace.listVisibleFilesAsync(in: roomSnapshot)
         let workspaceBrief = await workspace.readWorkspaceBriefAsync(in: roomSnapshot)
         let globalMemory = existingSessionId == nil ? await workspace.readGlobalMemoryAsync() : ""
-        let recalledHistory = (isOrchestrator || existingSessionId == nil) && !handle.isCancelled
+        let preparationOrchestrator = rooms.first(where: { $0.id == roomId }).flatMap { orchestrator(in: $0) }
+        let recalledHistory = (preparationOrchestrator?.id == agent.id || existingSessionId == nil) && !handle.isCancelled
             ? await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId)
             : nil
 
@@ -271,16 +278,19 @@ extension OrchestratorStore {
         } else {
             reviewPrompt = nil
         }
+        let roomAtDispatch = rooms.first(where: { $0.id == roomId }) ?? roomSnapshot
+        let currentOrchestrator = orchestrator(in: roomAtDispatch)
+        let isOrchestrator = currentOrchestrator?.id == agent.id
         let compiledPrompt = PromptContextBuilder.build(
             for: agent,
             room: roomSnapshot,
-            roster: roomRoster,
+            roster: members(in: roomAtDispatch),
             instruction: taskInstruction,
             context: promptContext,
             previousContext: previousContext,
             globalMemory: globalMemory,
             recalledHistory: recalledHistory,
-            isOrchestrator: isOrchestrator,
+            currentOrchestrator: currentOrchestrator,
             hasExistingSession: existingSessionId != nil,
             queuedRequestIndex: queuedRequestIndex,
             includeRequestInHistory: isRelay,

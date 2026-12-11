@@ -549,7 +549,7 @@ final class CLIRunner: Sendable {
             "stream": true,
             "stream_options": ["include_usage": true],
             "messages": [
-                ["role": "system", "content": "你是 CrackCrew 协作群中的成员 \(agent.name)（@\(agent.handle)）。请用简洁自然的中文回答；只有在明确需要其他同事接手时，才在回复最后一行写 [[NEXT: @handle | 任务说明]]。"],
+                ["role": "system", "content": PromptContextBuilder.staticMemberIdentity(for: agent)],
                 ["role": "user", "content": prompt]
             ]
         ]
