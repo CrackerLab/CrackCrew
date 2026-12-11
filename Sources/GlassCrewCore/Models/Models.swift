@@ -493,6 +493,29 @@ struct CheckpointChatTurn: Codable, Equatable {
     let todosAfter: [TaskTodoItem]?
 }
 
+public struct AgentSessionBinding: Codable, Equatable, Sendable {
+    public static let currentProtocolVersion = 2
+
+    public let sessionId: String
+    public let driver: DriverType
+    public let modelId: String
+    public let canonicalWorkingDirectory: String
+    public let promptProtocolVersion: Int
+    public let createdAt: Date
+
+    public init(
+        sessionId: String, driver: DriverType, modelId: String, canonicalWorkingDirectory: String,
+        promptProtocolVersion: Int = AgentSessionBinding.currentProtocolVersion, createdAt: Date = Date()
+    ) {
+        self.sessionId = sessionId
+        self.driver = driver
+        self.modelId = modelId
+        self.canonicalWorkingDirectory = canonicalWorkingDirectory
+        self.promptProtocolVersion = promptProtocolVersion
+        self.createdAt = createdAt
+    }
+}
+
 public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID = UUID()
     public var title: String
@@ -500,7 +523,9 @@ public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
     public var createdAt: Date = Date()
     public var updatedAt: Date = Date()
     public var messages: [ChatMessage] = []
-    public var agentSessions: [String: String] = [:] // agentId -> CLI session/conversation ID
+    // Kept for older app versions. Only a validated binding can authorize a resume.
+    public var agentSessions: [String: String] = [:]
+    public internal(set) var sessionBindings: [String: AgentSessionBinding]? = nil
     public var watchdog: WatchdogConfig?
     public var snapshotCount: Int = 0
     public var compressedUpToCount: Int? = nil
@@ -512,6 +537,23 @@ public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
     public var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)
     var checkpointTurns: [UUID: CheckpointChatTurn]? = nil
     var lastAppliedUndo: String? = nil
+
+    mutating func setSessionBinding(_ binding: AgentSessionBinding, for agentID: String) {
+        agentSessions[agentID] = binding.sessionId
+        if sessionBindings == nil { sessionBindings = [:] }
+        sessionBindings?[agentID] = binding
+    }
+
+    mutating func clearSession(for agentID: String) {
+        agentSessions.removeValue(forKey: agentID)
+        sessionBindings?.removeValue(forKey: agentID)
+        if sessionBindings?.isEmpty == true { sessionBindings = nil }
+    }
+
+    mutating func clearAllSessions() {
+        agentSessions.removeAll()
+        sessionBindings = nil
+    }
 }
 
 // MARK: - Persisted App Config
@@ -658,6 +700,8 @@ extension TaskRoom {
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
         messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
         agentSessions = try c.decodeIfPresent([String: String].self, forKey: .agentSessions) ?? [:]
+        // Damaged or newer optional session metadata must not prevent a room and its chat from loading.
+        sessionBindings = try? c.decodeIfPresent([String: AgentSessionBinding].self, forKey: .sessionBindings)
         watchdog = try c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog)
         snapshotCount = try c.decodeIfPresent(Int.self, forKey: .snapshotCount) ?? 0
         compressedUpToCount = try c.decodeIfPresent(Int.self, forKey: .compressedUpToCount)

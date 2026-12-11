@@ -206,7 +206,7 @@ extension OrchestratorStore {
         configurationRevisions[agentId, default: 0] += 1
         agents[idx].modelId = cleaned
         for rIdx in rooms.indices {
-            rooms[rIdx].agentSessions.removeValue(forKey: agentId)
+            rooms[rIdx].clearSession(for: agentId)
         }
         clearWorkspaceDedupCache(forAgentId: agentId)
 
@@ -250,7 +250,7 @@ extension OrchestratorStore {
         configurationRevisions[agentId, default: 0] += 1
         agents[idx].reasoningEffort = cleaned.isEmpty ? nil : cleaned
         for rIdx in rooms.indices {
-            rooms[rIdx].agentSessions.removeValue(forKey: agentId)
+            rooms[rIdx].clearSession(for: agentId)
         }
         clearWorkspaceDedupCache(forAgentId: agentId)
 

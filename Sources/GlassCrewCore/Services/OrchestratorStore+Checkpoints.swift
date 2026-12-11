@@ -128,7 +128,7 @@ extension OrchestratorStore {
                        let replyIndex = updated.messages.firstIndex(where: { $0.id == turn.replyID }) {
                         // Providers can mutate saved sessions in place; old IDs cannot restore their content.
                         for message in updated.messages[replyIndex...] {
-                            if let id = message.agentId { updated.agentSessions.removeValue(forKey: id) }
+                            if let id = message.agentId { updated.clearSession(for: id) }
                         }
                         let removeUser = turn.userMessageID.flatMap { id in
                             updated.messages.contains { $0.id != turn.replyID && $0.sourceUserMessageID == id } ? nil : id
@@ -190,7 +190,7 @@ extension OrchestratorStore {
         room.compressedUpToCount = nil
         room.verifiedCompressionThrough = nil
         room.verifiedCompressionBrief = nil
-        room.agentSessions.removeAll()
+        room.clearAllSessions()
     }
 
     private static func formatUndoSummary(_ changes: [WorkspaceHistory.Change]) -> String {
