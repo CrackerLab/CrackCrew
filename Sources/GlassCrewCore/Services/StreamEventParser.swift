@@ -8,6 +8,10 @@ final class StreamEventParser {
     private var accumulatedText = ""
     private var accumulatedThinking = ""
     private var lastFullMessage = ""
+    /// UTF-16 length of `lastFullMessage`. Snapshot streams (OpenCode/Codex) resend the full text on every
+    /// event; JSONSerialization hands us bridged NSStrings, so Character-level `hasPrefix`/`count` on them is
+    /// O(n) with a large constant and turns a long reply into O(n^2). Literal UTF-16 comparison is a memcmp.
+    private var lastFullMessageUTF16Count = 0
     private var seenActivityKeys: Set<String> = []
     private var seenReasoningPartLengths: [String: Int] = [:]
     private var _capturedSessionId: String?
@@ -339,10 +343,7 @@ final class StreamEventParser {
             if partType == "text", let text = part["text"] as? String, !text.isEmpty {
                 _openCodeCurrentStepText = text
                 // Only stream non-English-narration text live, or stream normally and let finalAccumulatedText replace with clean stop text
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let looksLikeEnglishToolNarration = trimmed.count < 260
-                    && (trimmed.hasPrefix("I'll ") || trimmed.hasPrefix("Let me ") || trimmed.hasPrefix("Now I'll ") || trimmed.hasPrefix("I have the full picture") || trimmed.hasPrefix("Skills reviewed"))
-                if looksLikeEnglishToolNarration {
+                if Self.looksLikeEnglishToolNarration(text) {
                     return (nil, nil, "正在检索工作区与技能…")
                 }
                 return (computeDelta(newText: text), nil, nil)
@@ -378,11 +379,26 @@ final class StreamEventParser {
         return (nil, nil, nil)
     }
 
+    static let toolNarrationPrefixes = ["I'll ", "Let me ", "Now I'll ", "I have the full picture", "Skills reviewed"]
+
+    /// Same result as trimming the whole snapshot and checking `count < 260 && hasPrefix(...)`, but only looks at
+    /// the head of the text unless a narration prefix actually matches.
+    static func looksLikeEnglishToolNarration(_ text: String) -> Bool {
+        let ns = text as NSString
+        let start = ns.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted)
+        guard start.location != NSNotFound else { return false }
+        let head = ns.substring(with: NSRange(location: start.location, length: min(64, ns.length - start.location)))
+        guard toolNarrationPrefixes.contains(where: head.hasPrefix) else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.index(trimmed.startIndex, offsetBy: 260, limitedBy: trimmed.endIndex) == nil
+    }
+
     private func appendReasoningChunk(partKey: String, fullText: String) -> String? {
-        let prevLen = seenReasoningPartLengths[partKey] ?? 0
-        guard fullText.count > prevLen else { return nil }
-        let suffix = String(fullText.dropFirst(prevLen))
-        seenReasoningPartLengths[partKey] = fullText.count
+        let prevLen = seenReasoningPartLengths[partKey] ?? 0  // UTF-16 units
+        let full = fullText as NSString
+        guard full.length > prevLen else { return nil }
+        let suffix = full.substring(from: prevLen)
+        seenReasoningPartLengths[partKey] = full.length
         let prefix = (prevLen == 0 && !accumulatedThinking.isEmpty && !accumulatedThinking.hasSuffix("\n")) ? "\n" : ""
         let chunk = prefix + suffix
         accumulatedThinking += chunk
@@ -623,9 +639,12 @@ final class StreamEventParser {
     }
 
     private func computeDelta(newText: String) -> String? {
-        if newText.hasPrefix(lastFullMessage) && !lastFullMessage.isEmpty {
-            let delta = String(newText.dropFirst(lastFullMessage.count))
-            lastFullMessage = newText
+        let new = newText as NSString
+        // Literal (UTF-16) prefix test: also keeps emoji ZWJ sequences / combining marks that are split across
+        // two snapshots on the delta path instead of re-appending the whole text as a new paragraph.
+        if !lastFullMessage.isEmpty, new.length >= lastFullMessageUTF16Count, new.hasPrefix(lastFullMessage) {
+            let delta = new.substring(from: lastFullMessageUTF16Count)
+            setLastFullMessage(newText, length: new.length)
             accumulatedText += delta
             return delta.isEmpty ? nil : delta
         }
@@ -633,13 +652,18 @@ final class StreamEventParser {
             return nil
         }
         if accumulatedText.isEmpty {
-            lastFullMessage = newText
+            setLastFullMessage(newText, length: new.length)
             accumulatedText = newText
             return newText
         }
         let sep = accumulatedText.hasSuffix("\n") ? "\n" : "\n\n"
-        lastFullMessage = newText
+        setLastFullMessage(newText, length: new.length)
         accumulatedText += sep + newText
         return sep + newText
+    }
+
+    private func setLastFullMessage(_ text: String, length: Int) {
+        lastFullMessage = text
+        lastFullMessageUTF16Count = length
     }
 }

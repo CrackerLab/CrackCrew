@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Synchronization
 
@@ -374,6 +375,7 @@ final class CLIRunner: Sendable {
                     var capturedActivities: [ToolActivity] = []
                     var rawStderr = Data()
                     var stdoutLineBuffer = Data()
+                    var stdoutScannedBytes = 0
                     func consume(_ line: String) {
                         let parsed = parser.consume(line: line)
                         if let thinking = parsed.thinkingDelta, !thinking.isEmpty {
@@ -409,7 +411,7 @@ final class CLIRunner: Sendable {
                             onLaunch: { handle.attach(process: $0) },
                             stdout: { data in
                                 stdoutLineBuffer.append(data)
-                                for line in Self.drainLines(from: &stdoutLineBuffer) { consume(line) }
+                                for line in Self.drainLines(from: &stdoutLineBuffer, scanned: &stdoutScannedBytes) { consume(line) }
                             },
                             stderr: { data in
                                 rawStderr.append(data)
@@ -801,17 +803,25 @@ final class CLIRunner: Sendable {
         )
     }
 
-    private static func drainLines(from buffer: inout Data) -> [String] {
+    /// Splits complete lines off `buffer`. `scanned` remembers how many pending bytes are already known to
+    /// contain no newline, so a huge single line (large tool output) is scanned once instead of once per chunk.
+    static func drainLines(from buffer: inout Data, scanned: inout Int) -> [String] {
         var result: [String] = []
-        let newline = UInt8(ascii: "\n")
-        var start = buffer.startIndex
-        for end in buffer.indices where buffer[end] == newline {
-            let line = String(decoding: buffer[start..<end], as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !line.isEmpty { result.append(line) }
-            start = buffer.index(after: end)
+        var consumed = 0
+        buffer.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            var cursor = max(0, min(scanned, raw.count))
+            while cursor < raw.count, let hit = memchr(base + cursor, 0x0A, raw.count - cursor) {
+                let end = base.distance(to: hit)
+                let line = String(decoding: UnsafeRawBufferPointer(rebasing: raw[consumed..<end]), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty { result.append(line) }
+                consumed = end + 1
+                cursor = consumed
+            }
         }
-        buffer.removeSubrange(buffer.startIndex..<start)
+        if consumed > 0 { buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + consumed)) }
+        scanned = buffer.count
         return result
     }
 
