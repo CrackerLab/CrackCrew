@@ -43,7 +43,7 @@ struct SettingsSheetView: View {
     @Environment(\.colorScheme) private var scheme
 
     @State private var selectedTab: SettingsTab = .general
-    @State private var memoryText: String = ""
+    @State private var memoryEditor = GlobalMemoryEditor()
     @State private var skillNames: [String] = []
     @State private var showAddAgentSheet = false
     @State private var editingAgent: AgentConfig?
@@ -160,8 +160,10 @@ struct SettingsSheetView: View {
             .background(GlassTheme.detailCanvasBackground(scheme))
         }
         .frame(width: 720, height: 510)
-        .onAppear {
-            loadMemoryAndSkillsAsync()
+        .task {
+            async let names = store.loadSharedSkillNames()
+            await memoryEditor.load(using: store)
+            skillNames = await names
         }
         .sheet(isPresented: $showAddAgentSheet) {
             AgentEditorSheet(store: store, editing: nil)
@@ -670,7 +672,7 @@ struct SettingsSheetView: View {
                         .foregroundColor(GlassTheme.textPrimary)
                     Spacer()
                     Button {
-                        store.saveGlobalMemoryAndSync(memoryText)
+                        Task { _ = await memoryEditor.save(using: store) }
                     } label: {
                         Text("保存并同步全员")
                             .font(.system(size: 11.5, weight: .medium))
@@ -680,9 +682,14 @@ struct SettingsSheetView: View {
                             .background(Capsule().fill(GlassTheme.userBubbleBlue(scheme)))
                     }
                     .buttonStyle(.plain)
+                    .disabled(!store.canModifyData || !memoryEditor.canSave)
                 }
 
-                TextEditor(text: $memoryText)
+                GlobalMemoryEditorStatus(editor: memoryEditor) {
+                    Task { await memoryEditor.load(using: store, force: true) }
+                }
+                TextEditor(text: $memoryEditor.text)
+                    .disabled(!store.canModifyData || !memoryEditor.canEdit)
                     .font(.system(size: 12.5))
                     .scrollContentBackground(.hidden)
                     .padding(8)
@@ -1137,23 +1144,8 @@ struct SettingsSheetView: View {
         (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "2"
     }
 
-    private func loadMemoryAndSkillsAsync() {
-        Task.detached(priority: .userInitiated) {
-            let mem = WorkspaceManager.shared.readGlobalMemory()
-            let skills = WorkspaceManager.shared.listSharedSkillNames()
-            await MainActor.run {
-                self.memoryText = mem
-                self.skillNames = skills
-            }
-        }
+    private func refreshSkillsAsync() {
+        Task { skillNames = await store.loadSharedSkillNames() }
     }
 
-    private func refreshSkillsAsync() {
-        Task.detached(priority: .userInitiated) {
-            let skills = WorkspaceManager.shared.listSharedSkillNames()
-            await MainActor.run {
-                self.skillNames = skills
-            }
-        }
-    }
 }

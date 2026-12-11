@@ -210,6 +210,7 @@ final class CLIRunner: Sendable {
         let executablePath: String
         var arguments: [String] = []
         var stdinPrompt: Data?
+        var customPrompt: String?
         var codexLastMsgURL: URL? = nil
         let trimmedModel = agent.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedEffort = (agent.reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -329,12 +330,11 @@ final class CLIRunner: Sendable {
                 return missingBinaryResult("自定义 CLI 命令模板为空，请在成员设置中填写。", start: start)
             }
             guard !prompt.utf8.contains(0) else {
-                return missingBinaryResult("自定义 CLI 无法通过命令参数接收包含 NUL 的消息。请改用支持标准输入的成员。", start: start)
+                return missingBinaryResult("自定义 CLI 无法接收包含 NUL 的消息。请改用支持标准输入的成员。", start: start)
             }
-            let escaped = prompt.replacingOccurrences(of: "'", with: "'\\''")
-            let cmd = template.replacingOccurrences(of: "{{prompt}}", with: "'\(escaped)'")
-            // Use non-login -c so user ~/.zprofile `cd` statements never hijack canonicalWorkingDir
-            arguments = ["-c", cmd]
+            customPrompt = prompt
+            // Use non-login -c so shell profiles cannot override the working directory.
+            arguments = ["-c", Self.expandCustomCLITemplate(template)]
 
         case .openAIAPI:
             return missingBinaryResult("内部驱动路由错误。", start: start)
@@ -342,11 +342,12 @@ final class CLIRunner: Sendable {
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async { [arguments, stdinPrompt, codexLastMsgURL] in
+                DispatchQueue.global(qos: .userInitiated).async { [arguments, stdinPrompt, codexLastMsgURL, customPrompt] in
                     defer {
                         if let codexLastMsgURL { try? FileManager.default.removeItem(at: codexLastMsgURL) }
                     }
                     var environment = EnvironmentResolver.shared.resolvedEnvironment()
+                    if let customPrompt { environment[Self.customPromptVariable] = customPrompt }
                     var launchURL = URL(fileURLWithPath: executablePath)
                     var launchArguments = arguments
                     if agent.driver == .opencodeCLI {
@@ -801,6 +802,49 @@ final class CLIRunner: Sendable {
             errorMessage: message,
             durationSeconds: Date().timeIntervalSince(start)
         )
+    }
+
+    private static let customPromptVariable = "CRACKCREW_PROMPT"
+
+    /// Keeps the prompt in the environment, outside the shell source, and adapts quoting at each placeholder.
+    static func expandCustomCLITemplate(_ template: String) -> String {
+        let placeholder = "{{prompt}}"
+        let expansion = "${\(customPromptVariable)}"
+        var result = ""
+        var quote: Character?
+        var index = template.startIndex
+
+        while index < template.endIndex {
+            let character = template[index]
+            if character == "\\", quote != "'" {
+                result.append(character)
+                template.formIndex(after: &index)
+                if index < template.endIndex {
+                    result.append(template[index])
+                    template.formIndex(after: &index)
+                }
+                continue
+            }
+            if character == "'" || character == "\"" {
+                if quote == character {
+                    quote = nil
+                } else if quote == nil {
+                    quote = character
+                }
+            }
+            if template[index...].hasPrefix(placeholder) {
+                switch quote {
+                case "'": result += "'\"\(expansion)\"'"
+                case "\"": result += expansion
+                default: result += "\"\(expansion)\""
+                }
+                template.formIndex(&index, offsetBy: placeholder.count)
+            } else {
+                result.append(character)
+                template.formIndex(after: &index)
+            }
+        }
+        return result
     }
 
     /// Splits complete lines off `buffer`. `scanned` remembers how many pending bytes are already known to

@@ -888,25 +888,66 @@ public final class OrchestratorStore: ObservableObject {
 
     public func openFileCard(_ card: FileCardItem) {
         guard let room = currentRoom else { return }
-        let fileURL = workspace.roomDirectory(for: room).appendingPathComponent(card.relativePath)
-        NSWorkspace.shared.open(fileURL)
+        openRoomRelativePath(card.relativePath, in: room)
     }
 
-    public func saveGlobalMemoryAndSync(_ text: String) {
-        guard canModifyData else { return }
+    public func openRoomRelativePath(_ relativePath: String, in room: TaskRoom) {
+        let directory = workspace.roomDirectory(for: room)
+        guard !room.folderName.isEmpty, room.folderName != ".", !room.folderName.contains("/"),
+              WorkspaceFileOpenPolicy.relativeTarget(room.folderName, in: workspace.tasksRootURL) != nil,
+              let target = WorkspaceFileOpenPolicy.relativeTarget(relativePath, in: directory) else {
+            showToast("已阻止打开工作区外路径")
+            return
+        }
+        openWorkspaceFile(target, confinedTo: directory)
+    }
+
+    public func openGalaxyFile(at path: String) {
+        guard path.hasPrefix("/"), !path.contains("\0"), !path.split(separator: "/").contains("..") else {
+            showToast("已阻止打开工作区外路径")
+            return
+        }
+        openWorkspaceFile(URL(fileURLWithPath: path), confinedTo: workspace.rootURL)
+    }
+
+    private func openWorkspaceFile(_ target: URL, confinedTo directory: URL) {
+        switch WorkspaceFileOpenPolicy.decision(for: target, confinedTo: directory, in: workspace.rootURL) {
+        case .open(let url):
+            if !NSWorkspace.shared.open(url) {
+                showToast("无法打开文件：\(url.lastPathComponent)")
+            }
+        case .reveal(let url):
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            showToast("出于安全考虑，已在访达中定位：\(url.lastPathComponent)")
+        case .outsideWorkspace:
+            showToast("已阻止打开工作区外路径：\(target.lastPathComponent)")
+        case .unavailable:
+            showToast("文件不存在或无法验证：\(target.lastPathComponent)")
+        }
+    }
+
+    public func loadGlobalMemoryForEditing() async throws -> GlobalMemorySnapshot {
+        try await workspace.readGlobalMemoryForEditing()
+    }
+
+    public func loadSharedSkillNames() async -> [String] {
+        await workspace.listSharedSkillNamesAsync()
+    }
+
+    public func saveGlobalMemoryAndSync(
+        _ text: String, replacing original: GlobalMemorySnapshot
+    ) async throws -> GlobalMemorySnapshot {
+        guard canModifyData else { throw GlobalMemoryEditError.readOnly }
         let room = currentRoom
         let agentsSnapshot = agents
-        Task {
-            await workspace.saveGlobalMemoryAsync(text)
-            if let room {
-                let dir = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
-                await workspace.syncRoomInfrastructureAsync(at: dir, agents: agentsSnapshot)
-            }
-            await MainActor.run {
-                self.refreshGalaxyIndexInBackground()
-                self.showToast("全局记忆已保存并同步全员")
-            }
+        let saved = try await workspace.saveGlobalMemory(text, replacing: original)
+        if let room {
+            let dir = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
+            await workspace.syncRoomInfrastructureAsync(at: dir, agents: agentsSnapshot)
         }
+        refreshGalaxyIndexInBackground()
+        showToast("全局记忆已保存并同步全员")
+        return saved
     }
 
     // MARK: - Agent Roster Management (Hot-Plug New AI)

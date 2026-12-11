@@ -390,8 +390,7 @@ struct RoomOverviewInspectorView: View {
                 VStack(spacing: 5) {
                     ForEach(visibleArtifacts) { item in
                         Button {
-                            let url = WorkspaceManager.shared.roomDirectory(for: room).appendingPathComponent(item.relativePath)
-                            NSWorkspace.shared.open(url)
+                            store.openRoomRelativePath(item.relativePath, in: room)
                         } label: {
                             HStack(spacing: 7) {
                                 Image(systemName: "doc.text")

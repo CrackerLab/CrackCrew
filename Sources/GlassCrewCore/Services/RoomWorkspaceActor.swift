@@ -38,7 +38,7 @@ actor RoomWorkspaceActor {
             - 沟通偏好：结论优先、简短自然、像共事同事一样说话；不堆砌无用客套。
             - 协作习惯：最终交付尽量可直接复制或直接打开查看；区分已验证事实与待确认事项。
             """
-            try? initialMemory.write(to: globalMemoryURL, atomically: true, encoding: .utf8)
+            try? GlobalMemoryFile.create(Data(initialMemory.utf8), at: globalMemoryURL)
         }
 
         let skillsReadme = sharedSkillsURL.appendingPathComponent("README.md")
@@ -63,14 +63,12 @@ actor RoomWorkspaceActor {
         Self.readGlobalMemory(at: globalMemoryURL)
     }
 
-    nonisolated func scheduleGlobalMemorySave(_ text: String) {
-        executor.async {
-            self.assumeIsolated { $0.saveGlobalMemory(text) }
-        }
+    func readGlobalMemoryForEditing() throws -> GlobalMemorySnapshot {
+        try GlobalMemoryFile.read(at: globalMemoryURL)
     }
 
-    func saveGlobalMemory(_ text: String) {
-        try? text.write(to: globalMemoryURL, atomically: true, encoding: .utf8)
+    func saveGlobalMemory(_ text: String, replacing original: GlobalMemorySnapshot) throws -> GlobalMemorySnapshot {
+        try GlobalMemoryFile.write(text, replacing: original, at: globalMemoryURL)
     }
 
     static func listSharedSkillNames(at sharedSkillsURL: URL) -> [String] {

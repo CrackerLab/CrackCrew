@@ -111,12 +111,12 @@ public final class WorkspaceManager: Sendable {
         await roomWorkspace.readGlobalMemory()
     }
 
-    func saveGlobalMemory(_ text: String) {
-        roomWorkspace.scheduleGlobalMemorySave(text)
+    func readGlobalMemoryForEditing() async throws -> GlobalMemorySnapshot {
+        try await roomWorkspace.readGlobalMemoryForEditing()
     }
 
-    func saveGlobalMemoryAsync(_ text: String) async {
-        await roomWorkspace.saveGlobalMemory(text)
+    func saveGlobalMemory(_ text: String, replacing original: GlobalMemorySnapshot) async throws -> GlobalMemorySnapshot {
+        try await roomWorkspace.saveGlobalMemory(text, replacing: original)
     }
 
     public func listSharedSkillNames() -> [String] {

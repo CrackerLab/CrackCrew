@@ -490,7 +490,7 @@ struct GalaxyView: View {
 
                 if let path = node.filePath {
                     Button {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                        store.openGalaxyFile(at: path)
                     } label: {
                         Text("打开原文件")
                             .font(.system(size: 12, weight: .medium))

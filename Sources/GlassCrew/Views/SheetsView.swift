@@ -425,7 +425,7 @@ struct MemoryAndSkillsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
-    @State private var memoryText: String = ""
+    @State private var memoryEditor = GlobalMemoryEditor()
     @State private var skillNames: [String] = []
     @State private var selectedTab: Int = 0
 
@@ -452,7 +452,11 @@ struct MemoryAndSkillsSheet: View {
                     .font(.system(size: 12))
                     .foregroundColor(GlassTheme.textSecondary)
 
-                TextEditor(text: $memoryText)
+                GlobalMemoryEditorStatus(editor: memoryEditor) {
+                    Task { await memoryEditor.load(using: store, force: true) }
+                }
+                TextEditor(text: $memoryEditor.text)
+                    .disabled(!store.canModifyData || !memoryEditor.canEdit)
                     .font(.system(size: 13))
                     .scrollContentBackground(.hidden)
                     .padding(10)
@@ -461,8 +465,9 @@ struct MemoryAndSkillsSheet: View {
                 HStack {
                     Spacer()
                     Button {
-                        store.saveGlobalMemoryAndSync(memoryText)
-                        dismiss()
+                        Task {
+                            if await memoryEditor.save(using: store) { dismiss() }
+                        }
                     } label: {
                         Text("保存并同步")
                             .font(.system(size: 13, weight: .medium))
@@ -472,6 +477,7 @@ struct MemoryAndSkillsSheet: View {
                             .background(Capsule().fill(GlassTheme.userBubbleBlue(scheme)))
                     }
                     .buttonStyle(.plain)
+                    .disabled(!store.canModifyData || !memoryEditor.canSave)
                 }
             } else {
                 Text("把任意包含 SKILL.md 的技能目录放入共享库，Neon、GPT、DeepSeek 会自动共享生效。")
@@ -538,28 +544,15 @@ struct MemoryAndSkillsSheet: View {
         .padding(22)
         .frame(width: 540, height: 440)
         .background(GlassTheme.sheetBackground(scheme))
-        .onAppear {
-            loadMemoryAndSkillsAsync()
-        }
-    }
-
-    private func loadMemoryAndSkillsAsync() {
-        Task.detached(priority: .userInitiated) {
-            let mem = WorkspaceManager.shared.readGlobalMemory()
-            let skills = WorkspaceManager.shared.listSharedSkillNames()
-            await MainActor.run {
-                self.memoryText = mem
-                self.skillNames = skills
-            }
+        .task {
+            async let names = store.loadSharedSkillNames()
+            await memoryEditor.load(using: store)
+            skillNames = await names
         }
     }
 
     private func refreshSkillsAsync() {
-        Task.detached(priority: .userInitiated) {
-            let skills = WorkspaceManager.shared.listSharedSkillNames()
-            await MainActor.run {
-                self.skillNames = skills
-            }
-        }
+        Task { skillNames = await store.loadSharedSkillNames() }
     }
+
 }
