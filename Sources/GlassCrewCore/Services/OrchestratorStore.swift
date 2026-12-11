@@ -77,6 +77,7 @@ public final class OrchestratorStore: ObservableObject {
     let watchdog = WatchdogService()
     var activeHandles: [String: ActiveRunHandle] = [:] // key = "\(roomId)-\(agentId)"
     var deliveredContext: [ConversationKey: PromptContextBuilder.Delivery] = [:]
+    var invalidatedSessionRuns: Set<ObjectIdentifier> = []
     var automaticRelayFailures: [ConversationKey: AutomaticRelayFailures] = [:]
     @Published private var occupiedRooms: Set<UUID> = []
     var roomJobs: [RoomJob] = []
@@ -297,6 +298,7 @@ public final class OrchestratorStore: ObservableObject {
             return
         }
         currentIds.removeAll(where: { $0 == agentId })
+        clearRoomSession(for: agentId, at: idx)
         rooms[idx].memberIds = currentIds
         pinRoomOrchestrator(at: idx)
         rooms[idx].messages.append(ChatMessage(
@@ -510,6 +512,18 @@ public final class OrchestratorStore: ObservableObject {
         usageEntries.removeAll()
         workspace.saveUsageLedgerAsync([])
         showToast("已清空用量统计记录")
+    }
+
+    func clearRoomSession(for agentID: String, at index: Int, invalidatingActiveRun: Bool = true) {
+        let roomID = rooms[index].id
+        let key = ConversationKey(roomID: roomID, agentID: agentID)
+        if invalidatingActiveRun, let handle = activeHandles["\(roomID.uuidString)-\(agentID)"] {
+            invalidatedSessionRuns.insert(ObjectIdentifier(handle))
+        }
+        deliveredContext.removeValue(forKey: key)
+        if rooms[index].sessionBindings?[agentID] != nil || rooms[index].agentSessions[agentID] != nil {
+            rooms[index].clearSession(for: agentID)
+        }
     }
 
     func clearWorkspaceDedupCache(forAgentId agentId: String) {
@@ -889,7 +903,7 @@ public final class OrchestratorStore: ObservableObject {
                     return
                 }
                 guard let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
-                rooms[idx].agentSessions.removeAll()
+                rooms[idx].clearAllSessions()
                 clearWorkspaceDedupCache(forRoomId: roomId)
                 rooms[idx].messages.append(ChatMessage(
                     senderType: .system, senderName: "上下文已精简",
@@ -992,7 +1006,7 @@ public final class OrchestratorStore: ObservableObject {
                 configurationRevisions[config.id, default: 0] += 1
                 clearWorkspaceDedupCache(forAgentId: config.id)
                 for rIdx in rooms.indices {
-                    rooms[rIdx].agentSessions.removeValue(forKey: config.id)
+                    rooms[rIdx].clearSession(for: config.id)
                 }
             }
         } else {
@@ -1031,6 +1045,7 @@ public final class OrchestratorStore: ObservableObject {
         }
         configurationRevisions[agentId, default: 0] += 1
         automaticRelayFailures = automaticRelayFailures.filter { $0.key.agentID != agentId }
+        for roomIndex in rooms.indices { clearRoomSession(for: agentId, at: roomIndex) }
         let name = agents.first(where: { $0.id == agentId })?.name ?? agentId
         agents.removeAll(where: { $0.id == agentId })
         replaceUnavailableRoomOrchestrator(agentId)

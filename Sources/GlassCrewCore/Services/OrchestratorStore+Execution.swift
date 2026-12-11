@@ -227,14 +227,15 @@ extension OrchestratorStore {
         let handleKey = "\(roomId.uuidString)-\(agent.id)"
         let handle = ActiveRunHandle(agentId: agent.id, roomId: roomId)
         activeHandles[handleKey] = handle
+        let runIdentity = ObjectIdentifier(handle)
         defer {
             liveMessages.removeValue(forKey: msgId)
+            invalidatedSessionRuns.remove(runIdentity)
             if activeHandles[handleKey] === handle { activeHandles.removeValue(forKey: handleKey) }
             if let reviewState, reviewsByRoom[roomId]?.id == reviewState.id { reviewsByRoom.removeValue(forKey: roomId) }
         }
 
         let roomSnapshot = rooms[rIdx]
-        let existingSessionId = forceNewSession ? nil : roomSnapshot.agentSessions[agent.id]
         let roomRoster = members(in: roomSnapshot)
         let roomDir = await workspace.ensureRoomReady(for: roomSnapshot, agents: roomRoster)
         await workspace.syncRoomInfrastructureAsync(at: roomDir, agents: roomRoster)
@@ -256,17 +257,10 @@ extension OrchestratorStore {
         }
         let visibleFiles = await workspace.listVisibleFilesAsync(in: roomSnapshot)
         let workspaceBrief = await workspace.readWorkspaceBriefAsync(in: roomSnapshot)
-        let globalMemory = existingSessionId == nil ? await workspace.readGlobalMemoryAsync() : ""
-        let preparationOrchestrator = rooms.first(where: { $0.id == roomId }).flatMap { orchestrator(in: $0) }
-        let recalledHistory = (preparationOrchestrator?.id == agent.id || existingSessionId == nil) && !handle.isCancelled
-            ? await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId)
-            : nil
-
         let taskInstruction = todoItemID.map { id in
             "\(instruction)\n只有实际完成该步骤后，才在回复末尾单独写 [[TODO-DONE: \(id.uuidString)]]（如需接力给下一位同事，另起一行写 [[NEXT: @handle | 任务与文件]]）。只汇报进度或需要补资料时不要写该标记。"
         } ?? instruction
         let contextKey = ConversationKey(roomID: roomId, agentID: agent.id)
-        let previousContext = deliveredContext[contextKey].flatMap { $0.sessionID == existingSessionId ? $0 : nil }
         let promptContext = PromptContextBuilder.Context(files: visibleFiles, brief: workspaceBrief, todos: roomSnapshot.todos)
         let reviewEvidence = reviewState.map {
             ReviewEvidence(review: $0, responseID: reviewSourceReplyID, room: roomSnapshot, instruction: instruction)
@@ -278,6 +272,21 @@ extension OrchestratorStore {
         } else {
             reviewPrompt = nil
         }
+        let preparationOrchestrator = rooms.first(where: { $0.id == roomId }).flatMap { orchestrator(in: $0) }
+        let preparingAsOrchestrator = preparationOrchestrator?.id == agent.id
+        var recalledHistory = preparingAsOrchestrator && !handle.isCancelled
+            ? await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId) : nil
+        let canonicalRoomDir = SessionBindingValidator.canonicalDirectory(roomDir)
+        let existingBinding = await validatedSessionBinding(
+            roomID: roomId, agent: agent, directory: canonicalRoomDir,
+            configurationRevision: configurationRevision, runIdentity: runIdentity, forceNew: forceNewSession
+        )
+        let existingSessionId = existingBinding?.sessionId
+        let globalMemory = existingSessionId == nil ? await workspace.readGlobalMemoryAsync() : ""
+        if existingSessionId == nil && !preparingAsOrchestrator && !handle.isCancelled {
+            recalledHistory = await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId)
+        }
+        let previousContext = deliveredContext[contextKey].flatMap { $0.sessionID == existingSessionId ? $0 : nil }
         let roomAtDispatch = rooms.first(where: { $0.id == roomId }) ?? roomSnapshot
         let currentOrchestrator = orchestrator(in: roomAtDispatch)
         let isOrchestrator = currentOrchestrator?.id == agent.id
@@ -319,7 +328,7 @@ extension OrchestratorStore {
             }
         }
         var result = await runner.run(
-            agent: agent, prompt: compiledPrompt, workingDirectory: roomDir, sessionId: existingSessionId,
+            agent: agent, prompt: compiledPrompt, workingDirectory: canonicalRoomDir, sessionId: existingSessionId,
             readOnly: reviewState != nil, permissionMode: effectivePermission, handle: handle,
             onStreamDelta: { events.append(text: $0) },
             onActivity: { events.append(activity: $0) },
@@ -346,7 +355,6 @@ extension OrchestratorStore {
                 result.errorMessage = "本轮文件未完成核对，已保留恢复点：\(error.localizedDescription)"
             }
         }
-        if activeHandles[handleKey] === handle { activeHandles.removeValue(forKey: handleKey) }
 
         let (textWithoutTodo, parsedTodos) = ControlProtocolParser.parseTodoBlock(from: result.finalText)
         let trailingControls = ControlProtocolParser.parseTrailingControls(from: textWithoutTodo, todoItemID: todoItemID)
@@ -360,6 +368,7 @@ extension OrchestratorStore {
             diskTodos = await workspace.readWorkspaceTodoAsync(in: roomSnapshot)
         }
 
+        if activeHandles[handleKey] === handle { activeHandles.removeValue(forKey: handleKey) }
         guard let finalRoomIdx = rooms.firstIndex(where: { $0.id == roomId }),
               let finalMsgIdx = rooms[finalRoomIdx].messages.firstIndex(where: { $0.id == msgId }) else { return }
         var acceptedRelay: (directive: RelayDirective, target: AgentConfig)?
@@ -489,10 +498,14 @@ extension OrchestratorStore {
         if !chain.cancelled, !handle.isCancelled {
             recordAutomaticRelayOutcome(.none, key: contextKey, at: Date())
         }
-        if configurationRevision == configurationRevisions[agent.id, default: 0], !chain.cancelled,
-           let newSid = result.sessionId, !newSid.isEmpty, !handle.isCancelled {
-            rooms[finalRoomIdx].agentSessions[agent.id] = newSid
-            deliveredContext[contextKey] = PromptContextBuilder.Delivery(sessionID: newSid, responseID: msgId, values: promptContext)
+        if configurationRevision == configurationRevisions[agent.id, default: 0], !chain.cancelled, !handle.isCancelled,
+           !invalidatedSessionRuns.contains(runIdentity), rooms[finalRoomIdx].sessionBindings?[agent.id] == existingBinding,
+           members(in: rooms[finalRoomIdx]).contains(where: { $0.id == agent.id }),
+           let sessionID = result.sessionId,
+           let binding = SessionBindingValidator.binding(sessionID: sessionID, agent: agent,
+                                                        workingDirectory: canonicalRoomDir, previous: existingBinding) {
+            rooms[finalRoomIdx].setSessionBinding(binding, for: agent.id)
+            deliveredContext[contextKey] = PromptContextBuilder.Delivery(sessionID: sessionID, responseID: msgId, values: promptContext)
         }
         let storedText = cleanText.isEmpty ? (relayRejection ?? "（已完成操作，未输出额外文本）") : cleanText
         rooms[finalRoomIdx].messages[finalMsgIdx].content = storedText
@@ -718,6 +731,42 @@ extension OrchestratorStore {
             cleaned = String(cleaned.prefix(18))
         }
         return cleaned
+    }
+
+    private func validatedSessionBinding(
+        roomID: UUID, agent: AgentConfig, directory: URL, configurationRevision: Int,
+        runIdentity: ObjectIdentifier, forceNew: Bool
+    ) async -> AgentSessionBinding? {
+        guard !invalidatedSessionRuns.contains(runIdentity),
+              let index = rooms.firstIndex(where: { $0.id == roomID }) else { return nil }
+        let binding = rooms[index].sessionBindings?[agent.id]
+        let legacyID = rooms[index].agentSessions[agent.id]
+        guard binding != nil || legacyID != nil else { return nil }
+        if forceNew {
+            clearRoomSession(for: agent.id, at: index, invalidatingActiveRun: false)
+            persistImmediatelyAsync()
+            return nil
+        }
+
+        let decision = await SessionBindingValidator.validate(binding, legacyID: legacyID, agent: agent,
+                                                              workingDirectory: directory)
+        // A model change or session reset may have happened during the read-only database probe.
+        guard configurationRevision == configurationRevisions[agent.id, default: 0],
+              !invalidatedSessionRuns.contains(runIdentity),
+              let currentIndex = rooms.firstIndex(where: { $0.id == roomID }),
+              rooms[currentIndex].sessionBindings?[agent.id] == binding,
+              rooms[currentIndex].agentSessions[agent.id] == legacyID else { return nil }
+        switch decision {
+        case .newSession:
+            return nil
+        case .resume(let confirmed):
+            return confirmed
+        case .discard(let reason):
+            clearRoomSession(for: agent.id, at: currentIndex, invalidatingActiveRun: false)
+            persistImmediatelyAsync()
+            NSLog("CrackCrew discarded an invalid session binding (%@).", reason.rawValue)
+            return nil
+        }
     }
 
     private func reviewFileChanges(for subject: ChatMessage?, in room: TaskRoom) async -> [ReviewFileChange]? {

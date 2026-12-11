@@ -324,7 +324,7 @@ extension OrchestratorStore {
 
         rooms[latestIdx].watchdog?.restartsUsed = used + 1
         // Clear target's old poisoned session so restart starts fresh!
-        rooms[latestIdx].agentSessions.removeValue(forKey: target.id)
+        clearRoomSession(for: target.id, at: latestIdx)
 
         rooms[latestIdx].messages.append(ChatMessage(
             senderType: .watchdog,

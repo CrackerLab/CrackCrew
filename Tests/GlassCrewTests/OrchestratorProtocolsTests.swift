@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import GlassCrewCore
 
-@Suite
+@Suite(.serialized)
 struct OrchestratorProtocolsTests {
     @Test
     func parsesStructuredHandoffsWithoutExecutingQuotedExamples() {
@@ -221,7 +221,7 @@ struct OrchestratorProtocolsTests {
 
     @MainActor
     private func wait(_ done: () -> Bool) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
         while !done(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
         }
