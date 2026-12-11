@@ -316,12 +316,14 @@ public partial class MainWindowView : Window
 
         var composer = new MessageComposerView(_store, _inputText, _mentionSelectedIndex, _mentionDismissedAtText,
             _showPermissionPopover, ActiveOrchestratorName);
-        Grid.SetRow(composer, 2);
-        canvas.Children.Add(new Border
+        // The row goes on the wrapper: it is the element added to the canvas, not the composer.
+        var composerHost = new Border
         {
             Padding = new Thickness(20, 8, 20, 16),
             Child = composer
-        });
+        };
+        Grid.SetRow(composerHost, 2);
+        canvas.Children.Add(composerHost);
 
         // `.overlay(alignment: .topTrailing)` — the floating todo card. It wraps the canvas in an
         // outer single-cell grid instead of joining the canvas itself: a Grid child participates in
