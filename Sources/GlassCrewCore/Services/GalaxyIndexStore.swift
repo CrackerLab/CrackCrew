@@ -11,6 +11,8 @@ actor GalaxyIndexStore {
     private var cachedSnapshot = GalaxySnapshot(nodes: [], edges: [], clusters: [], indexedAt: .distantPast)
     private var cachedVectors: [String: [Float]] = [:]
     private var cachedAdjacency: [String: [(String, Double)]] = [:]
+    private var cachedFTSRowIDs: [String: [Int64]] = [:]
+    private var cachedFTSDataVersion: Int64?
 
     init(dbURL: URL) {
         self.dbURL = dbURL
@@ -147,14 +149,21 @@ actor GalaxyIndexStore {
         let removedClusters = oldClusters.subtracting(newClusters)
         let addedClusters = newClusters.subtracting(oldClusters)
         let replacedSearchIDs = searchable.filter { oldRows?[$0.node.id] != nil }.map(\.node.id)
+        let deletedSearchIDs = removed + replacedSearchIDs
 
-        try connection.transaction {
+        let fts = try connection.transaction {
+            var dataVersion: Int64 = 0
+            try connection.rows("PRAGMA data_version") { dataVersion = sqlite3_column_int64($0, 0) }
+            // The first publication rebuilds the tables. Later publications only rescan
+            // row IDs if another connection changed the database.
+            let refreshed = oldRows != nil && cachedFTSDataVersion != dataVersion
+                ? try loadFTSRowIDs(connection) : nil
             if oldRows == nil {
                 for table in ["nodes", "nodes_fts", "edges", "clusters"] {
                     try connection.run("DELETE FROM " + table)
                 }
             } else {
-                try connection.changes("DELETE FROM nodes_fts WHERE id = ?", (removed + replacedSearchIDs).map { [.text($0)] })
+                try deleteFTSRows(deletedSearchIDs, using: refreshed ?? cachedFTSRowIDs, connection: connection)
                 try connection.changes("DELETE FROM nodes WHERE id = ?", removed.map { [.text($0)] })
                 try connection.changes("DELETE FROM edges WHERE source_id = ? AND target_id = ?",
                                        removedEdges.map { [.text($0.sourceId), .text($0.targetId)] })
@@ -172,8 +181,7 @@ actor GalaxyIndexStore {
                             .real(row.node.posX), .real(row.node.posY), .real(d.importance),
                             .real(d.updatedAt.timeIntervalSince1970), .blob(embedding)]
                 })
-            try connection.changes("INSERT INTO nodes_fts (id, title, summary, tokens) VALUES (?, ?, ?, ?)",
-                                   searchable.map { [.text($0.draft.id), .text($0.draft.title), .text($0.draft.summary), .text($0.draft.tokens.joined(separator: " "))] })
+            let inserted = try insertFTSRows(searchable, connection: connection)
             try connection.changes("INSERT OR REPLACE INTO edges (source_id, target_id, weight, relation) VALUES (?, ?, ?, ?)",
                                    addedEdges.map { [.text($0.sourceId), .text($0.targetId), .real($0.weight), .text($0.relation)] })
             try connection.changes("""
@@ -181,7 +189,18 @@ actor GalaxyIndexStore {
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """, addedClusters.map { [.text($0.id), .text($0.label), .integer(Int64($0.colorIndex)),
                                           .real($0.centerX), .real($0.centerY), .real($0.radius), .integer(Int64($0.nodeCount))] })
+            return (dataVersion: dataVersion, refreshed: refreshed, inserted: inserted)
         }
+
+        if let refreshed = fts.refreshed {
+            cachedFTSRowIDs = refreshed
+        } else if oldRows == nil {
+            cachedFTSRowIDs.removeAll(keepingCapacity: true)
+        }
+        // Apply only the committed delta on the normal incremental path.
+        for id in deletedSearchIDs { cachedFTSRowIDs.removeValue(forKey: id) }
+        for (id, rowIDs) in fts.inserted { cachedFTSRowIDs[id, default: []].append(contentsOf: rowIDs) }
+        cachedFTSDataVersion = fts.dataVersion
 
         var adjacency: [String: [(String, Double)]] = [:]
         for edge in graph.edges {
@@ -193,6 +212,65 @@ actor GalaxyIndexStore {
         cachedVectors = newRows.mapValues { $0.draft.vector }
         cachedAdjacency = adjacency
         cachedSnapshot = GalaxySnapshot(nodes: graph.rows.map(\.node), edges: graph.edges, clusters: graph.clusters, indexedAt: Date())
+    }
+
+    private func loadFTSRowIDs(_ connection: LocalSQLite) throws -> [String: [Int64]] {
+        var rowIDs: [String: [Int64]] = [:]
+        try connection.rows("SELECT rowid, id FROM nodes_fts") {
+            rowIDs[readText($0, 1), default: []].append(sqlite3_column_int64($0, 0))
+        }
+        return rowIDs
+    }
+
+    private func deleteFTSRows(
+        _ ids: [String], using index: [String: [Int64]], connection: LocalSQLite
+    ) throws {
+        var direct: [[LocalSQLite.Value]] = []
+        var fallback: [[LocalSQLite.Value]] = []
+        for id in ids {
+            if let rowIDs = index[id] {
+                direct.append(contentsOf: rowIDs.map { [.integer($0), .text(id)] })
+            } else {
+                fallback.append([.text(id)])
+            }
+        }
+        // Keep the ID predicate as a check on the logical key of the row.
+        try connection.changes("DELETE FROM nodes_fts WHERE rowid = ? AND id = ?", direct)
+        try connection.changes("DELETE FROM nodes_fts WHERE id = ?", fallback)
+    }
+
+    private func insertFTSRows(_ rows: [PreparedGraph.Row], connection: LocalSQLite) throws -> [String: [Int64]] {
+        guard !rows.isEmpty else { return [:] }
+        var highestID: Int64 = 0
+        // BEGIN IMMEDIATE covers allocation and insertion. The ordered FTS cursor
+        // supplies the largest current ID without scanning the virtual table.
+        try connection.rows("SELECT rowid FROM nodes_fts ORDER BY rowid DESC LIMIT 1") {
+            highestID = max(0, sqlite3_column_int64($0, 0))
+        }
+
+        var inserted: [String: [Int64]] = [:]
+        if highestID > Int64.max - Int64(rows.count) {
+            // Match SQLite's automatic ID allocation when the positive range is exhausted.
+            for row in rows {
+                try connection.run("INSERT INTO nodes_fts (id, title, summary, tokens) VALUES (?, ?, ?, ?)",
+                                   ftsValues(row))
+                inserted[row.draft.id, default: []].append(sqlite3_last_insert_rowid(connection.handle))
+            }
+            return inserted
+        }
+
+        let values = rows.enumerated().map { offset, row -> [LocalSQLite.Value] in
+            let rowID = highestID + Int64(offset) + 1
+            inserted[row.draft.id, default: []].append(rowID)
+            return [.integer(rowID)] + ftsValues(row)
+        }
+        try connection.changes("INSERT INTO nodes_fts (rowid, id, title, summary, tokens) VALUES (?, ?, ?, ?, ?)", values)
+        return inserted
+    }
+
+    private func ftsValues(_ row: PreparedGraph.Row) -> [LocalSQLite.Value] {
+        let draft = row.draft
+        return [.text(draft.id), .text(draft.title), .text(draft.summary), .text(draft.tokens.joined(separator: " "))]
     }
 
     private func loadCacheFromDB() {

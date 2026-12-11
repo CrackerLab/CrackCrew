@@ -31,13 +31,12 @@ enum UsageTimeRange: String, CaseIterable, Identifiable {
         }
     }
 
-    var cutoffDate: Date? {
-        let cal = Calendar.current
+    func cutoffDate(calendar: Calendar, today: Date) -> Date? {
         switch self {
         case .today:
-            return cal.startOfDay(for: Date())
+            return today
         case .last7Days:
-            return cal.date(byAdding: .day, value: -6, to: cal.startOfDay(for: Date()))
+            return calendar.date(byAdding: .day, value: -6, to: today)
         case .all:
             return nil
         }
@@ -124,78 +123,77 @@ struct UsageDashboardView: View {
     @State private var activeTab: UsageDashboardTab = .byModel
     @State private var timeRange: UsageTimeRange = .last7Days
     @State private var selectedModelKey: String? = nil // nil = 全部模型; non-nil = single model drill-down
-    @State private var hoveredHeatmapDay: HeatmapDayCell? = nil
+    @State private var snapshot: DashboardSnapshot?
     @State private var showClearConfirm = false
 
     // MARK: - Filtered & Aggregated Data
 
-    private var timeFilteredEntries: [UsageLedgerEntry] {
-        guard let cutoff = timeRange.cutoffDate else { return store.usageEntries }
-        return store.usageEntries.filter { $0.timestamp >= cutoff }
+    private var refreshKey: DashboardRefreshKey {
+        let calendar = Calendar.current
+        let byModel = activeTab == .byModel
+        return DashboardRefreshKey(
+            entries: store.usageEntries, tab: activeTab, range: timeRange,
+            modelKey: byModel ? selectedModelKey : nil,
+            agents: byModel ? store.agents : [],
+            modelOptions: byModel ? DriverType.allCases.map { store.modelOptions(for: $0) } : [],
+            roomTitles: byModel ? [:] : Dictionary(store.rooms.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first }),
+            calendar: calendar, today: calendar.startOfDay(for: Date())
+        )
     }
 
-    /// Entries scoped to BOTH timeRange and selectedModelKey (when in By-Model tab).
-    private var scopedEntries: [UsageLedgerEntry] {
-        guard activeTab == .byModel, let key = selectedModelKey else {
-            return timeFilteredEntries
-        }
-        return timeFilteredEntries.filter { Self.modelKey(for: $0) == key }
+    private func makeSnapshot(for key: DashboardRefreshKey) -> DashboardSnapshot {
+        let byModel = key.tab == .byModel
+        let rangeEntries = key.range.cutoffDate(calendar: key.calendar, today: key.today).map { cutoff in
+            key.entries.filter { $0.timestamp >= cutoff }
+        } ?? key.entries
+        let scoped = key.modelKey.map { model in rangeEntries.filter { Self.modelKey(for: $0) == model } } ?? rangeEntries
+        let agents = Dictionary(key.agents.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let allModels = byModel ? buildModelBuckets(from: key.entries, agents: agents) : []
+        let rangeModels = !byModel ? [] : (key.range == .all ? allModels : buildModelBuckets(from: rangeEntries, agents: agents))
+        let shownModels = key.modelKey.map { model in rangeModels.filter { $0.id == model } } ?? rangeModels
+        let heatmapEntries = key.modelKey.map { model in key.entries.filter { Self.modelKey(for: $0) == model } } ?? key.entries
+
+        return DashboardSnapshot(
+            key: key, hasScopedEntries: !scoped.isEmpty, summary: AggregateMetrics(entries: scoped),
+            allModels: allModels, shownModels: shownModels,
+            timeline: byModel && !scoped.isEmpty ? makeTimelineData(entries: scoped, key: key) : nil,
+            heatmap: byModel && !scoped.isEmpty ? makeHeatmap(entries: heatmapEntries, key: key) : nil,
+            rooms: byModel ? [] : buildRoomBuckets(from: rangeEntries, titles: key.roomTitles)
+        )
     }
 
-    /// All-time entries scoped ONLY by selectedModelKey (for the multi-week Activity Heatmap!).
-    private var heatmapEntries: [UsageLedgerEntry] {
-        guard activeTab == .byModel, let key = selectedModelKey else {
-            return store.usageEntries
-        }
-        return store.usageEntries.filter { Self.modelKey(for: $0) == key }
-    }
-
-    private var summary: AggregateMetrics {
-        AggregateMetrics(entries: scopedEntries)
-    }
-
-    /// All models present in the current time window (for the model filter bar & comparison list).
-    private var allModelBucketsInRange: [ModelBucket] {
-        buildModelBuckets(from: timeFilteredEntries)
-    }
-
-    /// All models ever recorded (so a selected model chip remains selectable across time ranges).
-    private var allModelBucketsEver: [ModelBucket] {
-        buildModelBuckets(from: store.usageEntries)
-    }
-
-    private var displayedModelBuckets: [ModelBucket] {
-        if let key = selectedModelKey {
-            return allModelBucketsInRange.filter { $0.id == key }
-        }
-        return allModelBucketsInRange
-    }
-
-    private var roomBuckets: [RoomBucket] {
-        let grouped = Dictionary(grouping: timeFilteredEntries, by: \.roomId)
+    private func buildRoomBuckets(from entries: [UsageLedgerEntry], titles: [UUID: String]) -> [RoomBucket] {
+        let grouped = Dictionary(grouping: entries, by: \.roomId)
         return grouped.compactMap { (roomId, list) -> RoomBucket? in
             guard let latest = list.max(by: { $0.timestamp < $1.timestamp }) else { return nil }
-            let liveRoom = store.rooms.first(where: { $0.id == roomId })
-            let m = AggregateMetrics(entries: list)
             return RoomBucket(
                 id: roomId,
-                title: liveRoom?.title ?? latest.roomTitle,
-                roomExists: liveRoom != nil,
+                title: titles[roomId] ?? latest.roomTitle,
+                roomExists: titles[roomId] != nil,
                 lastActiveAt: latest.timestamp,
-                metrics: m
+                metrics: AggregateMetrics(entries: list)
             )
         }
         .sorted { $0.metrics.totalTokens > $1.metrics.totalTokens }
     }
 
-    /// Pre-populated full X-axis slots so even 1 single hour/day renders with crisp proportional bar width!
-    private var timelineData: (slots: [String], points: [TimelineSeriesPoint], barWidth: CGFloat, axisStride: Int) {
-        let cal = Calendar.current
-        let now = Date()
+    private static let dayFormatter = makeFormatter("M/d")
+    private static let monthFormatter = makeFormatter("M月")
+    private static let fullDateFormatter = makeFormatter("yyyy-MM-dd")
 
-        if timeRange == .today {
-            let startOfDay = cal.startOfDay(for: now)
-            let grouped = Dictionary(grouping: scopedEntries) { entry -> Int in
+    private static func makeFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    /// Pre-populated full X-axis slots so even 1 single hour/day renders with crisp proportional bar width!
+    private func makeTimelineData(entries: [UsageLedgerEntry], key: DashboardRefreshKey) -> UsageTimeline {
+        let cal = key.calendar
+        let todayStart = key.today
+
+        if key.range == .today {
+            let grouped = Dictionary(grouping: entries) { entry -> Int in
                 cal.component(.hour, from: entry.timestamp)
             }
             var slots: [String] = []
@@ -203,7 +201,7 @@ struct UsageDashboardView: View {
             for h in 0..<24 {
                 let label = String(format: "%02d", h)
                 slots.append(label)
-                let dt = cal.date(byAdding: .hour, value: h, to: startOfDay) ?? startOfDay
+                let dt = cal.date(byAdding: .hour, value: h, to: todayStart) ?? todayStart
                 let m = AggregateMetrics(entries: grouped[h] ?? [])
                 points.append(TimelineSeriesPoint(date: dt, label: label, category: "缓存命中", tokens: m.cacheReadTokens))
                 points.append(TimelineSeriesPoint(date: dt, label: label, category: "常规输入", tokens: m.uncachedInputTokens))
@@ -212,23 +210,22 @@ struct UsageDashboardView: View {
             return (slots, points, 12, 3)
         }
 
-        let todayStart = cal.startOfDay(for: now)
         let startDay: Date
-        if timeRange == .last7Days {
+        if key.range == .last7Days {
             startDay = cal.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
         } else {
-            let earliest = scopedEntries.map { cal.startOfDay(for: $0.timestamp) }.min() ?? todayStart
+            let earliest = entries.map { cal.startOfDay(for: $0.timestamp) }.min() ?? todayStart
             let minSpanStart = cal.date(byAdding: .day, value: -13, to: todayStart) ?? todayStart
             let maxLookbackStart = cal.date(byAdding: .day, value: -89, to: todayStart) ?? todayStart
             startDay = max(maxLookbackStart, min(earliest, minSpanStart))
         }
 
-        let grouped = Dictionary(grouping: scopedEntries) { entry in
+        let grouped = Dictionary(grouping: entries) { entry in
             cal.startOfDay(for: entry.timestamp)
         }
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "M/d"
+        let formatter = Self.dayFormatter
+        formatter.timeZone = cal.timeZone
 
         var slots: [String] = []
         var points: [TimelineSeriesPoint] = []
@@ -252,9 +249,9 @@ struct UsageDashboardView: View {
     }
 
     /// 52-week (full 1-year) GitHub / QuotaView-style daily Token Activity Heatmap matrix.
-    private var heatmapMatrix: HeatmapData {
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: Date())
+    private func makeHeatmap(entries: [UsageLedgerEntry], key: DashboardRefreshKey) -> HeatmapData {
+        let cal = key.calendar
+        let today = key.today
         let weeksCount = 52
 
         // Align end of grid to the Sunday of the current week (Monday = 0 .. Sunday = 6)
@@ -263,7 +260,7 @@ struct UsageDashboardView: View {
         let currentMonday = cal.date(byAdding: .day, value: -monBasedIndex, to: today) ?? today
         let firstMonday = cal.date(byAdding: .day, value: -(weeksCount - 1) * 7, to: currentMonday) ?? currentMonday
 
-        let groupedByDay = Dictionary(grouping: heatmapEntries) { entry in
+        let groupedByDay = Dictionary(grouping: entries) { entry in
             cal.startOfDay(for: entry.timestamp)
         }
 
@@ -279,10 +276,10 @@ struct UsageDashboardView: View {
 
         var columns: [[HeatmapDayCell]] = []
         var monthLabels: [(col: Int, title: String)] = []
-        let monthFmt = DateFormatter()
-        monthFmt.dateFormat = "M月"
-        let fullFmt = DateFormatter()
-        fullFmt.dateFormat = "yyyy-MM-dd"
+        let monthFmt = Self.monthFormatter
+        let fullFmt = Self.fullDateFormatter
+        monthFmt.timeZone = cal.timeZone
+        fullFmt.timeZone = cal.timeZone
         var lastMonth = -1
         var lastLabelCol = -10
 
@@ -329,12 +326,12 @@ struct UsageDashboardView: View {
         return HeatmapData(columns: columns, monthLabels: monthLabels, activeDays: activeDays, totalWeeks: weeksCount)
     }
 
-    private func buildModelBuckets(from entries: [UsageLedgerEntry]) -> [ModelBucket] {
+    private func buildModelBuckets(from entries: [UsageLedgerEntry], agents: [String: AgentConfig]) -> [ModelBucket] {
         let grouped = Dictionary(grouping: entries) { Self.modelKey(for: $0) }
         return grouped.values.compactMap { list -> ModelBucket? in
             guard let first = list.first else { return nil }
             let m = AggregateMetrics(entries: list)
-            let agent = store.agents.first(where: { $0.id == first.agentId })
+            let agent = agents[first.agentId]
             let friendlyModel = store.friendlyModelLabel(for: first.modelId, driver: first.driver)
             return ModelBucket(
                 id: Self.modelKey(for: first),
@@ -357,7 +354,8 @@ struct UsageDashboardView: View {
     // MARK: - Body
 
     var body: some View {
-        ZStack(alignment: .top) {
+        let key = refreshKey
+        return ZStack(alignment: .top) {
             GlassTheme.detailCanvasBackground(scheme)
                 .ignoresSafeArea()
 
@@ -366,24 +364,25 @@ struct UsageDashboardView: View {
                     if store.usageEntries.isEmpty {
                         emptyStateCard
                             .padding(.top, 56)
-                    } else {
-                        if activeTab == .byModel && !allModelBucketsEver.isEmpty {
-                            modelScopeFilterBar
+                    } else if let snapshot, snapshot.key.tab == key.tab,
+                              snapshot.key.range == key.range, snapshot.key.modelKey == key.modelKey {
+                        if activeTab == .byModel && !snapshot.allModels.isEmpty {
+                            modelScopeFilterBar(snapshot.allModels)
                         }
 
-                        if scopedEntries.isEmpty {
-                            filteredEmptyBanner
-                        } else {
-                            kpiSummaryGrid
+                        if snapshot.hasScopedEntries {
+                            kpiSummaryGrid(snapshot.summary)
 
-                            if activeTab == .byModel {
-                                trendChartCard
-                                activityHeatmapCard
-                                modelComparisonCard
-                            } else {
-                                roomRankingChartCard
-                                roomBreakdownListCard
+                            if let timeline = snapshot.timeline, let heatmap = snapshot.heatmap {
+                                trendChartCard(timeline, allModels: snapshot.allModels)
+                                UsageActivityHeatmapCard(matrix: heatmap)
+                                modelComparisonCard(snapshot.shownModels)
+                            } else if activeTab == .byRoom {
+                                roomRankingChartCard(snapshot.rooms)
+                                roomBreakdownListCard(snapshot.rooms)
                             }
+                        } else {
+                            filteredEmptyBanner
                         }
                     }
                 }
@@ -397,6 +396,9 @@ struct UsageDashboardView: View {
             topUsageHUD
                 .padding(.horizontal, 18)
                 .padding(.top, 11)
+        }
+        .task(id: key) {
+            snapshot = makeSnapshot(for: key)
         }
         .alert("清空全部用量记录？", isPresented: $showClearConfirm) {
             Button("取消", role: .cancel) {}
@@ -501,7 +503,7 @@ struct UsageDashboardView: View {
 
     // MARK: - Model Filter Bar (Compact Dropdown Menu Picker — Scales Cleanly to Many Models)
 
-    private var modelScopeFilterBar: some View {
+    private func modelScopeFilterBar(_ allModelBucketsEver: [ModelBucket]) -> some View {
         let activeBucket = selectedModelKey.flatMap { key in
             allModelBucketsEver.first(where: { $0.id == key })
         }
@@ -613,8 +615,7 @@ struct UsageDashboardView: View {
 
     // MARK: - 4 QuotaView-Style KPI Summary Cards (Including Cache Hit Rate & Estimated Cost)
 
-    private var kpiSummaryGrid: some View {
-        let summary = self.summary
+    private func kpiSummaryGrid(_ summary: AggregateMetrics) -> some View {
         let hitPct = summary.cacheHitRate * 100.0
         let cacheTint = cacheRateColor(summary.cacheHitRate)
         let allFree = summary.callCount > 0 && summary.freeCallCount == summary.callCount
@@ -737,10 +738,9 @@ struct UsageDashboardView: View {
 
     // MARK: - Chart 1: Full-Axis Proportional Token & Cache Bar Chart (Never Stretched!)
 
-    private var trendChartCard: some View {
-        let data = timelineData
+    private func trendChartCard(_ data: UsageTimeline, allModels: [ModelBucket]) -> some View {
         let selectedLabel = selectedModelKey.flatMap { key in
-            allModelBucketsEver.first(where: { $0.id == key })?.agentName
+            allModels.first(where: { $0.id == key })?.agentName
         }
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -819,140 +819,9 @@ struct UsageDashboardView: View {
         return out
     }
 
-    // MARK: - Chart 2: Full-Year (52-Week) Adaptive Edge-to-Edge Activity Heatmap Matrix
-
-    private var activityHeatmapCard: some View {
-        let matrix = heatmapMatrix
-
-        return VStack(alignment: .leading, spacing: 11) {
-            HStack(alignment: .center) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("全年 Token 活动点阵图（近 \(matrix.totalWeeks) 周）")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(GlassTheme.textPrimary)
-                    if let hovered = hoveredHeatmapDay {
-                        Text("\(hovered.dateString) · 消耗 \(formatCompactTokens(hovered.metrics.totalTokens))（\(hovered.metrics.callCount) 轮 · 缓存 \(String(format: "%.0f%%", hovered.metrics.cacheHitRate * 100)) · 估 \(ModelPricingEstimator.formatUSD(hovered.metrics.estimatedCostUSD))）")
-                            .font(.system(size: 11).monospacedDigit())
-                            .foregroundColor(GlassTheme.appleBlue)
-                    } else {
-                        Text("过去一年活跃 \(matrix.activeDays) 天 · 悬停任意方格查看当日精确 Token、缓存率与估算费用")
-                            .font(.system(size: 11))
-                            .foregroundColor(GlassTheme.textSecondary)
-                    }
-                }
-
-                Spacer()
-
-                // Intensity Legend: 少 □□□□□ 多
-                HStack(spacing: 4) {
-                    Text("少")
-                        .font(.system(size: 10))
-                        .foregroundColor(GlassTheme.textTertiary)
-                    ForEach(0...4, id: \.self) { lvl in
-                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                            .fill(heatmapCellColor(level: lvl, isFuture: false))
-                            .frame(width: 10, height: 10)
-                    }
-                    Text("多")
-                        .font(.system(size: 10))
-                        .foregroundColor(GlassTheme.textTertiary)
-                }
-            }
-
-            // Full-width adaptive 52-week matrix (fills 100% of card width with zero awkward right void!)
-            GeometryReader { geo in
-                let weekCols = max(1, matrix.columns.count)
-                let axisW: CGFloat = 18
-                let axisGap: CGFloat = 6
-                let cellGap: CGFloat = 3.0
-                let usableW = max(200, geo.size.width - axisW - axisGap)
-                let cellSize = max(7.0, min(14.0, (usableW - CGFloat(weekCols - 1) * cellGap) / CGFloat(weekCols)))
-                let cornerR = max(2.0, cellSize * 0.24)
-                let gridW = CGFloat(weekCols) * cellSize + CGFloat(weekCols - 1) * cellGap
-
-                VStack(alignment: .leading, spacing: 5) {
-                    // Month headers aligned cleanly above their week columns
-                    ZStack(alignment: .leading) {
-                        Color.clear.frame(width: axisW + axisGap + gridW, height: 13)
-                        ForEach(matrix.monthLabels, id: \.col) { item in
-                            Text(item.title)
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundColor(GlassTheme.textTertiary)
-                                .offset(x: axisW + axisGap + CGFloat(item.col) * (cellSize + cellGap))
-                        }
-                    }
-
-                    HStack(alignment: .top, spacing: axisGap) {
-                        // Weekday axis (一 / 三 / 五 / 日)
-                        VStack(alignment: .trailing, spacing: cellGap) {
-                            ForEach(0..<7, id: \.self) { row in
-                                let lbl = row == 0 ? "一" : (row == 2 ? "三" : (row == 4 ? "五" : (row == 6 ? "日" : "")))
-                                Text(lbl)
-                                    .font(.system(size: 9))
-                                    .foregroundColor(GlassTheme.textTertiary)
-                                    .frame(width: axisW, height: cellSize, alignment: .trailing)
-                            }
-                        }
-
-                        // 52 Week columns × 7 days filling the entire horizontal width seamlessly
-                        HStack(spacing: cellGap) {
-                            ForEach(matrix.columns.indices, id: \.self) { colIdx in
-                                VStack(spacing: cellGap) {
-                                    ForEach(matrix.columns[colIdx]) { cell in
-                                        let isHovered = hoveredHeatmapDay?.id == cell.id
-                                        RoundedRectangle(cornerRadius: cornerR, style: .continuous)
-                                            .fill(heatmapCellColor(level: cell.level, isFuture: cell.isFuture))
-                                            .frame(width: cellSize, height: cellSize)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
-                                                    .strokeBorder(
-                                                        isHovered ? GlassTheme.textPrimary.opacity(0.65) : Color.clear,
-                                                        lineWidth: 1.0
-                                                    )
-                                            )
-                                            .onHover { inside in
-                                                if inside && !cell.isFuture {
-                                                    hoveredHeatmapDay = cell
-                                                } else if !inside && hoveredHeatmapDay?.id == cell.id {
-                                                    hoveredHeatmapDay = nil
-                                                }
-                                            }
-                                            .help(cell.isFuture ? "" : "\(cell.dateString)：\(formatCompactTokens(cell.metrics.totalTokens)) tokens")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(height: 122)
-        }
-        .padding(16)
-        .adaptiveChatSurface(cornerRadius: 16)
-    }
-
-    private func heatmapCellColor(level: Int, isFuture: Bool) -> Color {
-        if isFuture {
-            return scheme == .dark ? Color(white: 1.0, opacity: 0.025) : Color(white: 0.0, opacity: 0.025)
-        }
-        switch level {
-        case 0:
-            return scheme == .dark ? Color(white: 1.0, opacity: 0.07) : Color(white: 0.0, opacity: 0.06)
-        case 1:
-            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.30 : 0.28)
-        case 2:
-            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.52 : 0.50)
-        case 3:
-            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.76 : 0.74)
-        default:
-            return GlassTheme.appleGreen
-        }
-    }
-
     // MARK: - Chart 3 & Breakdown: Per-Model Token, Cost & Cache Hit Rate
 
-    private var modelComparisonCard: some View {
-        let buckets = displayedModelBuckets
+    private func modelComparisonCard(_ buckets: [ModelBucket]) -> some View {
         let topModels = Array(buckets.prefix(8))
         let maxTokens = max(1, topModels.map(\.metrics.totalTokens).max() ?? 1)
 
@@ -1179,7 +1048,7 @@ struct UsageDashboardView: View {
 
     // MARK: - By-Room Charts & Breakdown
 
-    private var roomRankingChartCard: some View {
+    private func roomRankingChartCard(_ roomBuckets: [RoomBucket]) -> some View {
         let topRooms = Array(roomBuckets.prefix(7))
         let maxTokens = max(1, topRooms.map(\.metrics.totalTokens).max() ?? 1)
 
@@ -1295,7 +1164,7 @@ struct UsageDashboardView: View {
         .disabled(!bucket.roomExists)
     }
 
-    private var roomBreakdownListCard: some View {
+    private func roomBreakdownListCard(_ roomBuckets: [RoomBucket]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("各对话明细（\(roomBuckets.count) 个任务群）")
@@ -1477,7 +1346,170 @@ struct UsageDashboardView: View {
     }
 }
 
+// MARK: - Full-Year Activity Heatmap
+
+private struct UsageActivityHeatmapCard: View {
+    let matrix: HeatmapData
+
+    @Environment(\.colorScheme) private var scheme
+    @State private var hoveredDay: Date?
+
+    var body: some View {
+        let hovered = hoveredDay.flatMap { date in
+            matrix.columns.lazy.joined().first { $0.date == date && !$0.isFuture }
+        }
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("全年 Token 活动点阵图（近 \(matrix.totalWeeks) 周）")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(GlassTheme.textPrimary)
+                    if let hovered {
+                        Text("\(hovered.dateString) · 消耗 \(UsageDashboardView.formatCompactTokens(hovered.metrics.totalTokens))（\(hovered.metrics.callCount) 轮 · 缓存 \(String(format: "%.0f%%", hovered.metrics.cacheHitRate * 100)) · 估 \(ModelPricingEstimator.formatUSD(hovered.metrics.estimatedCostUSD))）")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundColor(GlassTheme.appleBlue)
+                    } else {
+                        Text("过去一年活跃 \(matrix.activeDays) 天 · 悬停任意方格查看当日精确 Token、缓存率与估算费用")
+                            .font(.system(size: 11))
+                            .foregroundColor(GlassTheme.textSecondary)
+                    }
+                }
+
+                Spacer()
+
+                // Intensity Legend: 少 □□□□□ 多
+                HStack(spacing: 4) {
+                    Text("少")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassTheme.textTertiary)
+                    ForEach(0...4, id: \.self) { lvl in
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(heatmapCellColor(level: lvl, isFuture: false))
+                            .frame(width: 10, height: 10)
+                    }
+                    Text("多")
+                        .font(.system(size: 10))
+                        .foregroundColor(GlassTheme.textTertiary)
+                }
+            }
+
+            // Full-width adaptive 52-week matrix (fills 100% of card width with zero awkward right void!)
+            GeometryReader { geo in
+                let weekCols = max(1, matrix.columns.count)
+                let axisW: CGFloat = 18
+                let axisGap: CGFloat = 6
+                let cellGap: CGFloat = 3.0
+                let usableW = max(200, geo.size.width - axisW - axisGap)
+                let cellSize = max(7.0, min(14.0, (usableW - CGFloat(weekCols - 1) * cellGap) / CGFloat(weekCols)))
+                let cornerR = max(2.0, cellSize * 0.24)
+                let gridW = CGFloat(weekCols) * cellSize + CGFloat(weekCols - 1) * cellGap
+
+                VStack(alignment: .leading, spacing: 5) {
+                    // Month headers aligned cleanly above their week columns
+                    ZStack(alignment: .leading) {
+                        Color.clear.frame(width: axisW + axisGap + gridW, height: 13)
+                        ForEach(matrix.monthLabels, id: \.col) { item in
+                            Text(item.title)
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundColor(GlassTheme.textTertiary)
+                                .offset(x: axisW + axisGap + CGFloat(item.col) * (cellSize + cellGap))
+                        }
+                    }
+
+                    HStack(alignment: .top, spacing: axisGap) {
+                        // Weekday axis (一 / 三 / 五 / 日)
+                        VStack(alignment: .trailing, spacing: cellGap) {
+                            ForEach(0..<7, id: \.self) { row in
+                                let lbl = row == 0 ? "一" : (row == 2 ? "三" : (row == 4 ? "五" : (row == 6 ? "日" : "")))
+                                Text(lbl)
+                                    .font(.system(size: 9))
+                                    .foregroundColor(GlassTheme.textTertiary)
+                                    .frame(width: axisW, height: cellSize, alignment: .trailing)
+                            }
+                        }
+
+                        // 52 Week columns × 7 days filling the entire horizontal width seamlessly
+                        HStack(spacing: cellGap) {
+                            ForEach(matrix.columns.indices, id: \.self) { colIdx in
+                                VStack(spacing: cellGap) {
+                                    ForEach(matrix.columns[colIdx]) { cell in
+                                        let isHovered = hoveredDay == cell.id
+                                        RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                                            .fill(heatmapCellColor(level: cell.level, isFuture: cell.isFuture))
+                                            .frame(width: cellSize, height: cellSize)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: cornerR, style: .continuous)
+                                                    .strokeBorder(
+                                                        isHovered ? GlassTheme.textPrimary.opacity(0.65) : Color.clear,
+                                                        lineWidth: 1.0
+                                                    )
+                                            )
+                                            .onHover { inside in
+                                                if inside && !cell.isFuture {
+                                                    hoveredDay = cell.id
+                                                } else if !inside && hoveredDay == cell.id {
+                                                    hoveredDay = nil
+                                                }
+                                            }
+                                            .help(cell.isFuture ? "" : "\(cell.dateString)：\(UsageDashboardView.formatCompactTokens(cell.metrics.totalTokens)) tokens")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(height: 122)
+        }
+        .padding(16)
+        .adaptiveChatSurface(cornerRadius: 16)
+    }
+
+    private func heatmapCellColor(level: Int, isFuture: Bool) -> Color {
+        if isFuture {
+            return scheme == .dark ? Color(white: 1.0, opacity: 0.025) : Color(white: 0.0, opacity: 0.025)
+        }
+        switch level {
+        case 0:
+            return scheme == .dark ? Color(white: 1.0, opacity: 0.07) : Color(white: 0.0, opacity: 0.06)
+        case 1:
+            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.30 : 0.28)
+        case 2:
+            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.52 : 0.50)
+        case 3:
+            return GlassTheme.appleGreen.opacity(scheme == .dark ? 0.76 : 0.74)
+        default:
+            return GlassTheme.appleGreen
+        }
+    }
+}
+
 // MARK: - Helper Analytics Structs
+
+private typealias UsageTimeline = (slots: [String], points: [TimelineSeriesPoint], barWidth: CGFloat, axisStride: Int)
+
+private struct DashboardRefreshKey: Equatable {
+    let entries: [UsageLedgerEntry]
+    let tab: UsageDashboardTab
+    let range: UsageTimeRange
+    let modelKey: String?
+    let agents: [AgentConfig]
+    let modelOptions: [[ModelOption]]
+    let roomTitles: [UUID: String]
+    let calendar: Calendar
+    let today: Date
+}
+
+private struct DashboardSnapshot {
+    let key: DashboardRefreshKey
+    let hasScopedEntries: Bool
+    let summary: AggregateMetrics
+    let allModels: [ModelBucket]
+    let shownModels: [ModelBucket]
+    let timeline: UsageTimeline?
+    let heatmap: HeatmapData?
+    let rooms: [RoomBucket]
+}
 
 private struct AggregateMetrics {
     var totalTokens: Int = 0
