@@ -3,7 +3,7 @@ import Synchronization
 import Testing
 @testable import GlassCrewCore
 
-@Suite
+@Suite(.serialized)
 struct OpenCodeHeadlessChecks {
     @Test func headlessDefaultsHaveOrderedScopeAndNoAsks() throws {
         let root = try testDirectory()
@@ -89,16 +89,17 @@ struct OpenCodeHeadlessChecks {
     func onlyValidFirstEventSuppressesSilenceNotice(_ firstEvent: Bool) async throws {
         let root = try testDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
+        // Leave time for the fixture process to start under CI load before counting a late event.
         let startup = firstEvent ? #"{"type":"step_start"}"# : #"{"log":"not an event"}"#
         let agent = try fixtureAgent(in: root, script: """
             printf '%s\\n' '\(startup)'
-            /bin/sleep 1.2
+            /bin/sleep 4.5
             printf '%s\\n' '{"type":"text","part":{"type":"text","text":"hello"}}'
             printf '%s\\n' '{"type":"step_finish","part":{"reason":"stop"}}'
             """)
         let handle = ActiveRunHandle(agentId: agent.id, roomId: UUID())
         let activities = Mutex<[String]>([])
-        let result = await CLIRunner(openCodeFirstEventDelay: .milliseconds(400)).run(
+        let result = await CLIRunner(openCodeFirstEventDelay: .seconds(3)).run(
             agent: agent, prompt: "fixture", workingDirectory: root, sessionId: nil, permissionMode: .turbo,
             handle: handle, onStreamDelta: { _ in }, onActivity: { activity in activities.withLock { $0.append(activity) } }
         )
