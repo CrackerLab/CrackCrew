@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>CrackCrew</AssemblyName>
+    <RootNamespace>CrackCrew.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets/CrackCrew.ico</ApplicationIcon>
+    <Platforms>AnyCPU</Platforms>
+    <Prefer32Bit>false</Prefer32Bit>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Brand icons are shared with the macOS app (MIT-licensed @lobehub/icons-static-png). -->
+    <Resource Include="..\..\Resources\ModelIcons\*.png" Link="Assets\ModelIcons\%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Community feedback QR cards and the app emblem, shared with the macOS app bundle. -->
+    <Resource Include="..\..\Resources\Community\*.png" Link="Assets\Community\%(Filename)%(Extension)" />
+    <Resource Include="Assets\CrackCrew.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CrackCrew.Core\CrackCrew.Core.csproj" />
+    <!-- ApplicationSettingsBase ships in the Windows desktop runtime; the .NET Framework-style
+         reference only produced MSB3245 (unresolved) and MSB3243 (version clash) warnings. -->
+  </ItemGroup>
+</Project>

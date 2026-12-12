@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <AssemblyName>CrackCrew.Checks</AssemblyName>
+    <RootNamespace>CrackCrew.Checks</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CrackCrew.Core\CrackCrew.Core.csproj" />
+  </ItemGroup>
+</Project>
