@@ -20,10 +20,11 @@ permissions:
 jobs:
   regression:
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
-    timeout-minutes: 12
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
       - name: Run Swift Testing regressions
-        run: bash scripts/run-regression-checks.sh
+        # Avoid contention across workspace fixtures. Each scenario still tests its own concurrency.
+        run: bash scripts/run-regression-checks.sh --no-parallel
       - name: Build app
         run: swift build -c release
