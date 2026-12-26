@@ -76,6 +76,7 @@ struct RoomOrchestratorChecks {
         let a = store.createNewRoom(title: "Room A", customMemberIds: [neon.id, deepseek.id])
         let b = store.createNewRoom(title: "Room B", customMemberIds: [neon.id, gpt.id])
         let c = store.createNewRoom(title: "Room C", customMemberIds: [neon.id])
+        let d = store.createNewRoom(title: "Room D", customMemberIds: [neon.id, deepseek.id])
         store.selectOrchestrator(gpt.id, in: b.id)
         store.removeMember(neon.id, from: a.id)
         #expect(roomLead(a.id, store) == deepseek.id)
@@ -86,11 +87,17 @@ struct RoomOrchestratorChecks {
         var unavailable = neon
         unavailable.isEnabled = false
         store.saveAgent(unavailable)
-        #expect(roomLead(c.id, store) == gpt.id)
+        // Fail closed for an explicit roster. No member of B may be silently added to C.
+        #expect(roomLead(c.id, store) == nil)
+        store.selectRoom(c.id)
+        #expect(store.currentRoom?.memberIds == [neon.id])
+        #expect(!store.sendUserMessage("这条草稿不能发往其他群"))
         #expect(roomLead(a.id, store) == deepseek.id)
+        #expect(roomLead(d.id, store) == deepseek.id)
         unavailable.isEnabled = true
         store.saveAgent(unavailable)
-        #expect(roomLead(c.id, store) == gpt.id)
+        #expect(roomLead(c.id, store) == neon.id)
+        #expect(roomLead(d.id, store) == deepseek.id)
         store.deleteAgent(gpt.id)
         #expect(roomLead(b.id, store) == neon.id)
         #expect(roomLead(c.id, store) == neon.id)
@@ -223,7 +230,7 @@ private actor RoomRoleFixtureRunner: AgentTurnRunning {
         readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         calls.append(Call(agentID: agent.id, sessionID: sessionId, prompt: prompt, readOnly: readOnly))

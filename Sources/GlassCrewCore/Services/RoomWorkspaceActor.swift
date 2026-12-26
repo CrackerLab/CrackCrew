@@ -3,7 +3,7 @@ import Foundation
 
 /// Serializes room files and caches independently of SQLite and Git subprocesses.
 actor RoomWorkspaceActor {
-    private let executor = DispatchSerialQueue(label: "app.glasscrew.workspace.files", qos: .utility)
+    private let executor = WorkspaceSerialExecutor(label: "app.glasscrew.workspace.files")
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
 
     private let rootURL: URL
@@ -93,16 +93,19 @@ actor RoomWorkspaceActor {
     }
 
     private func initializeRoomInBackground(at dir: URL, agents: [AgentConfig]) {
+        executor.checkIsolated()
         prepareRoom(at: dir, agents: agents)
         guard pendingRoomInits[dir] == nil else { return }
 
         pendingRoomInits[dir] = Task(priority: .utility) {
             _ = try? await history.perform(at: dir) { try $0.initializeIfNeeded() }
+            executor.checkIsolated()
             pendingRoomInits.removeValue(forKey: dir)
         }
     }
 
     func ensureRoomReady(at dir: URL, agents: [AgentConfig]) async {
+        executor.checkIsolated()
         if let pending = pendingRoomInits[dir] {
             await pending.value
         }
@@ -173,13 +176,12 @@ actor RoomWorkspaceActor {
            每次最多派给一位同事；**如果你是最后一步、任务已达成或需要用户拍板，直接向用户汇报收尾，严禁再写 `[[NEXT]]` 回传总控报备**。
         4. **多步任务进度板（仅拆解 ≥2 步复杂任务时使用，普通闲聊/单步问答不要输出）**：
            当你在规划或推进多步协作任务时，可在回复末尾附一块极简任务清单（系统会自动同步到右上角悬浮进度板与 `notes/TODO.md`，并从正文中剥离）：
-           ```
+           仅执行时使用独立标记行，不要放入代码围栏。语法示例应放入代码围栏，系统只展示示例。
            [[TODO]]
            [done] 已完成步骤简述 | @handle
            [doing] 当前进行中步骤 | @handle
            [todo] 下一步待办与预分配 | @handle
            [[/TODO]]
-           ```
         \(skillsSection)
 
         ## 全局长期记忆
@@ -249,8 +251,16 @@ actor RoomWorkspaceActor {
 
     func copyAttachment(_ sourceURL: URL, at dir: URL) -> FileCardItem? {
         let fm = FileManager.default
+        // Drag and drop accepts the same plain files as the Open panel.
+        // A directory copy would recursively share its entire contents.
+        guard sourceURL.isFileURL, sourceURL.host.map({ $0.isEmpty || $0 == "localhost" }) ?? true,
+              let values = try? sourceURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .isAliasFileKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true, values.isAliasFile != true
+        else { return nil }
         let attachmentsDir = dir.appendingPathComponent("attachments", isDirectory: true)
         try? fm.createDirectory(at: attachmentsDir, withIntermediateDirectories: true)
+        guard let target = try? attachmentsDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              target.isDirectory == true, target.isSymbolicLink != true else { return nil }
 
         var targetName = sourceURL.lastPathComponent
         var destURL = attachmentsDir.appendingPathComponent(targetName)

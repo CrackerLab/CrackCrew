@@ -147,7 +147,7 @@ actor GalaxyPreparer {
             let briefText = (try? String(contentsOf: briefURL, encoding: .utf8)) ?? ""
             // Counts above 17 already reach the maximum conversation importance.
             let recentMessages = Array(room.messages.reversed().lazy
-                .filter { $0.senderType.isConversationContent && !$0.isStreaming }
+                .filter { $0.canIncludeInContext }
                 .prefix(17))
             let msgDigest = recentMessages.prefix(8).reversed()
                 .map { "\($0.senderName): \(String($0.content.prefix(280)))" }

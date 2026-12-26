@@ -5,6 +5,7 @@ public struct WorkspaceHistory: Sendable {
     struct Round: Sendable {
         let id: UUID
         let before: String
+        let beforeTree: String
         let previous: String?
     }
 
@@ -87,33 +88,35 @@ public struct WorkspaceHistory: Sendable {
     func begin() throws -> Round {
         try initializeIfNeeded()
         try ensureNoPendingUndo()
-        try importLegacyRoundsIfNeeded()
         let id = UUID()
-        let previous = try reference(latest)
+        let previous = try latestRoundImportingLegacyIfNeeded()
         let seed = try previous ?? reference("HEAD")
         let tree = try workingTree(seededBy: seed)
         let commit = try makeCommit(tree: tree, parents: [], label: "CrackCrew before \(id.uuidString)")
         try git(["update-ref", pending(id), commit])
-        return Round(id: id, before: commit, previous: previous)
+        return Round(id: id, before: commit, beforeTree: tree, previous: previous)
     }
 
     func finish(_ round: Round) throws -> [Change] {
         try ensureNoPendingUndo()
         let tree = try workingTree(seededBy: round.before)
-        let changes = try changedPaths(from: round.before, to: tree)
+        // Both trees were built from disk with independent indexes. Equal Git object IDs
+        // mean a text-only turn needs no diff and must keep the last meaningful undo.
+        let changes = tree == round.beforeTree ? [] : try changedPaths(from: round.before, to: tree)
         if !changes.isEmpty {
             let parents = [round.before] + (round.previous.map { [$0] } ?? [])
             let commit = try makeCommit(tree: tree, parents: parents, label: "CrackCrew after \(round.id.uuidString)")
-            try git(["update-ref", latest, commit, round.previous ?? String(repeating: "0", count: commit.count)])
+            let expected = round.previous ?? String(repeating: "0", count: commit.count)
+            // Publish the new undo and close this exact round together, or do neither.
+            try updateRefs("update \(latest) \(commit) \(expected)\ndelete \(pending(round.id)) \(round.before)\n")
+        } else {
+            try git(["update-ref", "-d", pending(round.id), round.before])
         }
-        try git(["update-ref", "-d", pending(round.id), round.before])
         return changes
     }
 
     func hasUndo() -> Bool {
-        guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) else { return false }
-        try? importLegacyRoundsIfNeeded()
-        return (try? undoPreview()) != nil
+        (try? undoPreview()) != nil
     }
 
     func previewUndo() throws -> [Change] {
@@ -123,8 +126,8 @@ public struct WorkspaceHistory: Sendable {
     func undoPreview() throws -> UndoPreview? {
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(".git").path) else { return nil }
         try ensureNoPendingUndo()
-        try? importLegacyRoundsIfNeeded()
-        guard let after = try reference(latest), let before = try reference(after + "^1") else { return nil }
+        guard let after = try latestRoundImportingLegacyIfNeeded(),
+              let before = try reference(after + "^1") else { return nil }
         let changes = try changedPaths(from: before, to: after)
         guard !changes.isEmpty else { return nil }
         let subject = try string(["show", "-s", "--format=%s", after])
@@ -394,10 +397,13 @@ public struct WorkspaceHistory: Sendable {
         }
     }
 
-    private func importLegacyRoundsIfNeeded() throws {
-        guard try reference(latest) == nil, try reference(legacyImported) == nil, let head = try reference("HEAD"),
-              try string(["config", "--local", "--get", "user.email"], missingIsEmpty: true) == "local@glasscrew.app",
-              try string(["config", "--local", "--get", "user.name"], missingIsEmpty: true) == "GlassCrew" else { return }
+    private func latestRoundImportingLegacyIfNeeded() throws -> String? {
+        if let previous = try reference(latest) { return previous }
+        // Most repositories have no legacy identity. Avoid resolving the marker and HEAD
+        // unless they actually qualify, and reuse the result in begin() and undoPreview().
+        guard try string(["config", "--local", "--get", "user.email"], missingIsEmpty: true) == "local@glasscrew.app",
+              try string(["config", "--local", "--get", "user.name"], missingIsEmpty: true) == "GlassCrew",
+              try reference(legacyImported) == nil, let head = try reference("HEAD") else { return nil }
         let records = try string(["log", "--first-parent", "--format=%H%x09%P%x09%an%x09%ae%x09%s", head])
             .split(separator: "\n").reversed()
         var previous: String?
@@ -405,16 +411,16 @@ public struct WorkspaceHistory: Sendable {
         for record in records {
             let fields = record.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
             guard fields.count == 5, fields[1] == sourceParent, fields[2] == "GlassCrew",
-                  fields[3] == "local@glasscrew.app" else { return }
+                  fields[3] == "local@glasscrew.app" else { return nil }
             defer { sourceParent = String(fields[0]) }
             let label = fields[4]
             if sourceParent.isEmpty {
-                guard label == "init" else { return }
+                guard label == "init" else { return nil }
                 continue
             }
             if label.hasPrefix("before-"), label.count > 7 { continue }
             guard (label.hasPrefix("after-") && label.count > 6) ||
-                    ["attach files", "compress-context", "watchdog-pre-kill"].contains(label) else { return }
+                    ["attach files", "compress-context", "watchdog-pre-kill"].contains(label) else { return nil }
             let tree = try string(["rev-parse", String(fields[0]) + "^{tree}"])
             guard try !changedPaths(from: sourceParent, to: tree).isEmpty else { continue }
             let parents = [sourceParent] + (previous.map { [$0] } ?? [])
@@ -425,6 +431,7 @@ public struct WorkspaceHistory: Sendable {
             updates += "create \(latest) \(previous)\n"
         }
         try git(["update-ref", "--stdin"], input: Data(updates.utf8))
+        return previous
     }
 
     func preserveRecoveryPoint(label: String) throws {

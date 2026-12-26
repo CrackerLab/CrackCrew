@@ -4,7 +4,7 @@ import Darwin
 
 /// Owns the profile lock, SQLite connection and queued database writes.
 actor CrewPersistenceActor {
-    private let executor = DispatchSerialQueue(label: "app.glasscrew.workspace.persistence", qos: .utility)
+    private let executor = WorkspaceSerialExecutor(label: "app.glasscrew.workspace.persistence")
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
 
     private let rootURL: URL
@@ -102,6 +102,7 @@ actor CrewPersistenceActor {
     }
 
     private func commitPendingWrites() {
+        executor.checkIsolated()
         guard let repository, profileLock != nil else { return }
         let oldStateError = stateSaveError
         let oldUsageError = usageSaveError
@@ -151,5 +152,17 @@ actor CrewPersistenceActor {
         guard let repository, profileLock != nil else { throw LocalSQLite.Failure(message: "存储不可用") }
         try repository.saveState(state)
         pendingState = nil
+    }
+
+    func credentialPreview() throws -> CredentialPreview {
+        guard let repository else { throw LocalSQLite.Failure(message: "尚未打开存储。") }
+        return try repository.credentialPreview()
+    }
+
+    func updateLegacyCredentials(_ preview: CredentialPreview, restore: Bool) throws {
+        guard let repository, profileLock != nil, stateSaveError == nil, pendingState == nil else {
+            throw LocalSQLite.Failure(message: "当前配置尚未完成保存，无法继续。")
+        }
+        try repository.updateLegacyCredentials(preview, restore: restore)
     }
 }

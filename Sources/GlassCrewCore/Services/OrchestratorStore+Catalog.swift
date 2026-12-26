@@ -28,9 +28,11 @@ extension OrchestratorStore {
         }
         if modelCatalogs != loading { modelCatalogs = loading }
 
+        let codexPaths = agents.compactMap { $0.driver == .codexCLI ? $0.binaryPath : nil }
         for (driver, override) in overrides {
             Task { [weak self] in
-                let catalog = await service.fetchCatalog(for: driver, binaryOverride: override, forceRefresh: forceRefresh)
+                let catalog = await service.fetchCatalog(for: driver, binaryOverride: override,
+                                                         forceRefresh: forceRefresh, codexPaths: codexPaths)
                 self?.stageModelCatalog(catalog, for: driver, request: request)
             }
         }
@@ -62,17 +64,20 @@ extension OrchestratorStore {
     /// Dynamically aligns built-in free members with live `opencode models` output (zero backend server needed!).
     func syncDynamicOpenCodeFreeAgents(from catalog: DriverModelCatalog) {
         guard canModifyData else { return }
-        let liveFreeOptions = catalog.options.filter { $0.id.lowercased().hasPrefix("opencode/") }
-        guard !liveFreeOptions.isEmpty else { return }
+        // No output, errors or other providers alone cannot retire the whole pool.
+        // A valid OpenCode catalog containing only ordinary models can.
+        guard catalog.options.contains(where: { $0.id.hasPrefix("opencode/") && $0.id.count > 9 }) else { return }
+        let liveFreeOptions = catalog.options.filter { AgentConfig.isOpenCodeFreeModel($0.id) }
 
         let liveIds = Set(liveFreeOptions.map(\.id))
         var changed = false
         var retired: [AgentConfig] = []
 
         // 1. Auto-enable live built-in free models; disable retired ones that OpenCode removed
-        for idx in agents.indices where agents[idx].isFreeBuiltin == true {
-            let shouldBeEnabled = liveIds.contains(agents[idx].modelId) && agents[idx].userDisabled != true
+        for idx in agents.indices where agents[idx].isFreeBuiltin == true && agents[idx].driver == .opencodeCLI {
+            let shouldBeEnabled = agents[idx].isFreePoolAgent && liveIds.contains(agents[idx].modelId) && agents[idx].userDisabled != true
             if agents[idx].isEnabled != shouldBeEnabled {
+                configurationRevisions[agents[idx].id, default: 0] += 1
                 agents[idx].isEnabled = shouldBeEnabled
                 if !shouldBeEnabled {
                     retired.append(agents[idx])
@@ -83,34 +88,31 @@ extension OrchestratorStore {
 
         // 2. Auto-add any newly launched OpenCode free models
         let accents: [AgentAccent] = [.indigo, .cyan, .emerald, .amber, .purple, .rose]
+        var reserved = Set(agents.flatMap { [$0.handle.lowercased(), $0.id.lowercased(),
+                                                $0.name.lowercased().replacingOccurrences(of: " ", with: "")] })
+        reserved.insert("all")
+        func unique(_ stem: String) -> String {
+            var key = stem, i = 2
+            while !reserved.insert(key).inserted { key = stem + String(i); i += 1 }
+            return key
+        }
         for (offset, opt) in liveFreeOptions.enumerated() {
             if agents.contains(where: { $0.driver == .opencodeCLI && $0.modelId == opt.id }) {
                 continue
             }
             let slug = opt.id.split(separator: "/", maxSplits: 1).last.map(String.init) ?? opt.id
-            let cleanSlug = slug
-                .replacingOccurrences(of: "-free", with: "", options: .caseInsensitive)
+            let cleanSlug = (slug.hasSuffix("-free") ? String(slug.dropLast(5)) : slug)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "-_ "))
-            let prettyName = cleanSlug
-                .split(separator: "-")
-                .map { token -> String in
-                    let s = String(token)
-                    return s.count <= 3 ? s.uppercased() : s.prefix(1).uppercased() + s.dropFirst()
-                }
-                .joined(separator: " ") + " Free"
-            let rawHandle = cleanSlug
-                .lowercased()
-                .replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
-            var handle = rawHandle.isEmpty ? "free\(offset + 1)" : String(rawHandle.prefix(14))
-            if agents.contains(where: { $0.handle.lowercased() == handle }) {
-                handle += "free"
-            }
-
+            let prettyName = AgentConfig.freeDisplayName(cleanSlug)
+            let rawHandle = cleanSlug.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            let id = unique("free-\(slug.lowercased())")
+            reserved.insert(prettyName.lowercased().replacingOccurrences(of: " ", with: ""))
+            let handle = unique(rawHandle.isEmpty ? "free\(offset + 1)" : String(rawHandle.prefix(14)))
             let newAgent = AgentConfig(
-                id: "free-\(slug.lowercased())",
+                id: id,
                 name: prettyName,
                 handle: handle,
-                roleSummary: "OpenCode 实时同步免费模型 · 零费用",
+                roleSummary: AgentConfig.catalogRole,
                 driver: .opencodeCLI,
                 binaryPath: "",
                 modelId: opt.id,
@@ -137,6 +139,110 @@ extension OrchestratorStore {
         }
     }
 
+    public func codexReadiness(for agent: AgentConfig) -> CodexReadiness? {
+        guard agent.driver == .codexCLI, let catalog = modelCatalogs[.codexCLI],
+              let runtime = catalog.codexInventory else { return nil }
+        return runtime.readiness(for: agent, choices: catalog.options)
+    }
+
+    /// Recognize the user's last failed turn, including messages written by 0.8.2.
+    /// Model selection and draft retrieval are separate from sending a request.
+    public var latestCodexRejection: CodexRejection? {
+        guard let room = currentRoom, let reply = room.messages.last,
+              reply.isError, reply.senderType == .agent, reply.wasStopped != true,
+              let id = reply.agentId,
+              let agent = members(in: room).first(where: { $0.id == id && $0.driver == .codexCLI }),
+              !isRoomBusy(room.id) else { return nil }
+        let localFailure = reply.content.hasPrefix("未发送。") && reply.content.contains("Codex CLI")
+        guard let rejected = CodexRejection.model(in: reply.content) ?? (localFailure ? "" : nil) else { return nil }
+        let status = codexReadiness(for: agent)
+        let model = rejected.isEmpty ? (reply.resolvedModel ?? "") : rejected
+        let canRestore = recoverableCodexQuestion(in: room, reply: reply, agent: agent) != nil
+        var alternatives: [ModelOption] = []
+        if let catalog = modelCatalogs[.codexCLI], let runtime = catalog.codexInventory {
+            alternatives = catalog.options.filter { choice in
+                guard !choice.id.isEmpty, choice.id != model, choice.id != status?.model else { return false }
+                var other = agent
+                other.modelId = choice.id
+                return runtime.readiness(for: other).issue == nil
+            }
+        }
+        return CodexRejection(id: reply.id, roomID: room.id, agentID: id, handle: agent.handle,
+                              rejectedModel: model, current: status, alternatives: alternatives,
+                              canRestore: canRestore)
+    }
+
+    private func recoverableCodexQuestion(in room: TaskRoom, reply: ChatMessage, agent: AgentConfig) -> String? {
+        guard let requestID = reply.sourceUserMessageID,
+              let source = room.messages.dropLast().last,
+              source.id == requestID, source.senderType == .user, source.decisionReplyTo == nil,
+              source.awaitingDispatch != true, let receipts = source.deliveries, receipts.count == 1,
+              let receipt = receipts.first, receipt.agentID == agent.id, receipt.handle == agent.handle,
+              receipt.phase == .failed || receipt.phase == .unsent,
+              !source.content.isEmpty, !MessageSyntax.requestsBroadcast(source.content) else { return nil }
+        return source.content
+    }
+
+    public func questionToRestore(_ expected: CodexRejection) -> String? {
+        guard canModifyData, currentRoom?.id == expected.roomID, latestCodexRejection == expected,
+              let room = currentRoom, let reply = room.messages.last,
+              let agent = members(in: room).first(where: { $0.id == expected.agentID }) else { return nil }
+        return recoverableCodexQuestion(in: room, reply: reply, agent: agent)
+    }
+
+    public func chooseCodexAlternative(_ model: String, after expected: CodexRejection) {
+        guard latestCodexRejection == expected, expected.alternatives.contains(where: { $0.id == model }) else { return }
+        switchAgentModel(agentId: expected.agentID, to: model)
+    }
+
+    public var isCheckingCodex: Bool { modelCatalogs[.codexCLI]?.isLoading == true }
+
+    public func modelMenuLabel(_ option: ModelOption, for agent: AgentConfig) -> String {
+        guard agent.driver == .codexCLI, let inventory = modelCatalogs[.codexCLI]?.codexInventory,
+              !inventory.customProvider, let minimum = CodexVersion.minimum(for: option.id) else { return option.displayName }
+        var candidate = agent
+        candidate.modelId = option.id
+        let status = inventory.readiness(for: candidate)
+        guard status.issue != nil, status.version != nil else { return option.displayName }
+        return "\(option.displayName) · 需 CLI \(minimum)+"
+    }
+
+    public var blockedCodexMember: AgentConfig? {
+        guard !codexBlockedTargets.isEmpty, let room = currentRoom, let id = codexBlockedTargets[room.id],
+              let agent = members(in: room).first(where: { $0.id == id }),
+              codexReadiness(for: agent)?.issue != nil else { return nil }
+        return agent
+    }
+
+    public func dismissCodexWarning() {
+        if let room = currentRoom { codexBlockedTargets.removeValue(forKey: room.id) }
+    }
+
+    public func recheckCodex(including path: String = "") {
+        guard !isCheckingCodex else { return }
+        refreshModelCatalog(for: .codexCLI, binaryOverride: path, forceRefresh: true)
+    }
+
+    public func useAutomaticCodex(for agent: AgentConfig) {
+        guard canModifyData, agents.contains(agent), agent.driver == .codexCLI,
+              codexReadiness(for: agent)?.canUseAutomatic == true else { return }
+        var updated = agent
+        updated.binaryPath = ""
+        saveAgent(updated)
+        showToast("已改用自动探测。请核对后再发送。")
+    }
+
+    func checkCodexRecipients(_ recipients: [AgentConfig], in roomID: UUID) -> Bool {
+        for member in recipients where member.driver == .codexCLI {
+            if let status = codexReadiness(for: member), status.issue != nil {
+                codexBlockedTargets[roomID] = member.id
+                return false
+            }
+        }
+        if codexBlockedTargets[roomID] != nil { codexBlockedTargets.removeValue(forKey: roomID) }
+        return true
+    }
+
     public func modelOptions(for driver: DriverType) -> [ModelOption] {
         if let cat = modelCatalogs[driver], !cat.options.isEmpty {
             return cat.options
@@ -159,16 +265,11 @@ extension OrchestratorStore {
             return def
         }
         return ModelCatalogService.shared.cachedCatalog(for: driver).defaultModelId
-            ?? (driver == .codexCLI ? ModelCatalogService.shared.readCodexDefaultModelFromConfig() : nil)
     }
 
     public func defaultModelId(for agent: AgentConfig) -> String? {
-        if agent.driver == .opencodeCLI {
-            let scoped = modelOptions(for: agent)
-            if let def = defaultModelId(for: .opencodeCLI), scoped.contains(where: { $0.id == def }) {
-                return def
-            }
-            return scoped.first?.id
+        if agent.driver == .opencodeCLI, let catalog = modelCatalogs[.opencodeCLI] {
+            return catalog.defaultModelId
         }
         return defaultModelId(for: agent.driver)
     }
@@ -202,6 +303,10 @@ extension OrchestratorStore {
         guard let idx = agents.firstIndex(where: { $0.id == agentId }) else { return }
         let cleaned = newModelId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard agents[idx].modelId != cleaned else { return }
+        if agents[idx].driver == .opencodeCLI && agents[idx].isFreeBuiltin == true {
+            showToast("请在成员编辑中核对模型和计费方式。")
+            return
+        }
 
         configurationRevisions[agentId, default: 0] += 1
         agents[idx].modelId = cleaned

@@ -45,7 +45,7 @@ public final class WorkspaceManager: Sendable {
         sharedSkillsURL = rootURL.appendingPathComponent("Skills", isDirectory: true)
         globalMemoryURL = rootURL.appendingPathComponent("MEMORY.md")
         persistence = CrewPersistenceActor(rootURL: rootURL)
-        history = WorkspaceHistoryActor()
+        history = .shared
         roomWorkspace = RoomWorkspaceActor(
             rootURL: rootURL, tasksRootURL: tasksRootURL, sharedSkillsURL: sharedSkillsURL,
             globalMemoryURL: globalMemoryURL, history: history
@@ -80,6 +80,14 @@ public final class WorkspaceManager: Sendable {
             }
         }
         return data
+    }
+
+    func credentialPreview() async throws -> CredentialPreview {
+        try await persistence.credentialPreview()
+    }
+
+    func updateLegacyCredentials(_ preview: CredentialPreview, restore: Bool) async throws {
+        try await persistence.updateLegacyCredentials(preview, restore: restore)
     }
 
     func saveStateAsync(_ state: PersistedAppState) {
@@ -261,7 +269,11 @@ public final class WorkspaceManager: Sendable {
     }
 
     func previewLastRoundUndoAsync(in room: TaskRoom) async throws -> WorkspaceHistory.UndoPreview? {
-        try await history.perform(at: roomDirectory(for: room)) { try $0.undoPreview() }
+        try await history.perform(at: roomDirectory(for: room)) { current in
+            // A newer room may have been selected while this preview waited for a worker.
+            try Task.checkCancellation()
+            return try current.undoPreview()
+        }
     }
 
     func applyCheckpointUndo(in room: TaskRoom, expectedAfter: String) async throws -> WorkspaceHistory.PendingUndo {

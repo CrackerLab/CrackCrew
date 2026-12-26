@@ -212,7 +212,7 @@ private actor BindingRecordingRunner: AgentTurnRunning {
         agent: AgentConfig, prompt: String, workingDirectory: URL, sessionId: String?,
         readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void, onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void, onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void, onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         requestedSessions.append(sessionId)
         if hold {

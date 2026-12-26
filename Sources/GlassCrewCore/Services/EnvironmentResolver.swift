@@ -19,6 +19,10 @@ final class EnvironmentResolver: Sendable {
         warmupQueue.async { [self] in _ = environmentOnQueue() }
     }
 
+    var cachedCodexHome: String? {
+        cachedEnv.withLock { $0?["CODEX_HOME"] } ?? ProcessInfo.processInfo.environment["CODEX_HOME"]
+    }
+
     /// Cold callers share a single bounded login-shell probe.
     func resolvedEnvironment() -> [String: String] {
         if let cached = cachedEnv.withLock({ $0 }) { return cached }
@@ -109,8 +113,9 @@ final class EnvironmentResolver: Sendable {
         case .agyCLI:
             candidates = ["\(home)/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
         case .codexCLI:
-            candidates = ["\(home)/.local/bin/codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex",
-                          "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"]
+            // Automatic Codex resolution requires version checks. The runner
+            // uses CodexRuntime rather than the synchronous first-path fallback.
+            return nil
         case .opencodeCLI:
             candidates = ["\(home)/.opencode/bin/opencode", "\(home)/.local/bin/opencode", "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode"]
         case .customCLI, .openAIAPI:

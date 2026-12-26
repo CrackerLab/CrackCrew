@@ -149,7 +149,7 @@ struct GroupMembersPopover: View {
                                         .font(.system(size: 10.5).monospacedDigit())
                                         .foregroundColor(GlassTheme.textTertiary)
                                     Spacer()
-                                    Text(showFreeInvitableMembers ? "收起" : "0 费用")
+                                    Text(showFreeInvitableMembers ? "收起" : "展开")
                                         .font(.system(size: 9.5, weight: .medium))
                                         .foregroundColor(showFreeInvitableMembers ? GlassTheme.textSecondary : GlassTheme.appleGreen)
                                         .padding(.horizontal, 6)
@@ -175,7 +175,7 @@ struct GroupMembersPopover: View {
 
                             if showFreeInvitableMembers {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("实时同步自本机 OpenCode 免费池 · 限流与数据政策以官方当时为准，涉密内容请用主力模型")
+                                    Text("按模型标识分组，免费期与计费请以 OpenCode 为准。请勿发送敏感信息。")
                                         .font(.system(size: 9.5))
                                         .foregroundColor(GlassTheme.textTertiary)
                                         .padding(.horizontal, 8)
@@ -366,9 +366,9 @@ struct GroupMembersPopover: View {
                             store.switchAgentModel(agentId: member.id, to: opt.id)
                         } label: {
                             if member.modelId == opt.id {
-                                Label(opt.displayName, systemImage: "checkmark")
+                                Label(store.modelMenuLabel(opt, for: member), systemImage: "checkmark")
                             } else {
-                                Text(opt.displayName)
+                                Text(store.modelMenuLabel(opt, for: member))
                             }
                         }
                     }

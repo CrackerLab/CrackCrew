@@ -128,6 +128,7 @@ final class StabilityTests {
         checkEqual(store.modelCatalogs[.agyCLI]?.isLoading, true)
         try Data().write(to: marker)
         try await waitUntil { store.modelCatalogs[.agyCLI]?.options.first?.id == "agy-catalog-fixture" }
+        await store.prepareToQuit()
     }
 
     @Test func testRoomWorkflow() async throws {
@@ -298,7 +299,7 @@ final class StabilityTests {
         checkEqual(pwdRun.status, 0)
         checkEqual(String(decoding: pwdOutput, as: UTF8.self), "\(canonicalRoot.path)|unset|unset|unset")
 
-        // Verify OpenCode reasoning stream populates thinkingText
+        // Non-display reasoning events still drive the typing state
         let thinkExec = root.appendingPathComponent("opencode-thinking")
         let thinkEvents = """
             {"type":"step_start","sessionID":"think-session"}
@@ -315,7 +316,7 @@ final class StabilityTests {
                                                   permissionMode: .turbo, handle: ActiveRunHandle(agentId: thinkAgent.id, roomId: UUID()),
                                                   onStreamDelta: { _ in }, onActivity: { _ in })
         checkEqual(thinkRes.finalText, "all clear")
-        checkEqual(thinkRes.thinkingText, "checking files first")
+        checkEqual(thinkRes.receivedThinkingSignal, true)
         checkEqual(thinkRes.usage?.thinkingTokens, 6)
 
         // Verify OpenCode permission-denied tool error with exit code 0 & empty text is NOT swallowed as success

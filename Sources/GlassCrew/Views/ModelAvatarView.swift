@@ -63,13 +63,20 @@ private final class BrandIconCache {
 
 // MARK: - Official Model Brand Avatar (Falls Back to Crisp Initial Letter When Unavailable)
 
-struct ModelBrandAvatarView: View {
+struct ModelBrandAvatarView: View, Equatable {
     let agent: AgentConfig?
     let fallbackName: String
     var size: CGFloat = 24
     var isBusy: Bool = false
 
     @Environment(\.colorScheme) private var scheme
+
+    nonisolated static func == (lhs: ModelBrandAvatarView, rhs: ModelBrandAvatarView) -> Bool {
+        lhs.agent == rhs.agent
+            && lhs.fallbackName == rhs.fallbackName
+            && lhs.size == rhs.size
+            && lhs.isBusy == rhs.isBusy
+    }
 
     private var brand: ModelBrand {
         ModelBrand.detect(for: agent)

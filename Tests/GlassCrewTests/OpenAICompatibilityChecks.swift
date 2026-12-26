@@ -128,7 +128,7 @@ struct OpenAICompatibilityChecks {
         #expect(result.errorKind == .none)
         #expect(result.finalText == "streamed reply")
         #expect(deltas == ["streamed reply"])
-        #expect(result.thinkingText == "thinking")
+        #expect(result.receivedThinkingSignal)
         #expect(result.usage?.totalTokens == 5)
         #expect(result.resolvedModel == "fixture-v2")
         let requests = server.requests
@@ -171,7 +171,7 @@ struct OpenAICompatibilityChecks {
         #expect(result.errorKind == .none)
         #expect(result.finalText == "JSON reply")
         #expect(deltas == ["JSON reply"])
-        #expect(result.thinkingText == "JSON thought")
+        #expect(result.receivedThinkingSignal)
         #expect(result.resolvedModel == "fixture-json")
         #expect(result.usage?.totalTokens == 5)
         #expect(server.requests.count == 1)

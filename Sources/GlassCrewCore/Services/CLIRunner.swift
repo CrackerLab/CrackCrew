@@ -54,23 +54,42 @@ final class ActiveRunHandle: Sendable {
         }
     }
 
+    // Trim in chunks by UTF-8 byte count rather than recounting every grapheme on
+    // every token. Keep a hard bound even for arbitrarily long combining sequences.
+    private static func appendTail(_ chunk: String, to buffer: inout String, budget: Int) {
+        buffer += chunk
+        if buffer.utf8.count > budget * 2 {
+            let suffix = buffer.utf8.suffix(budget).drop(while: { ($0 & 0xc0) == 0x80 })
+            buffer = String(decoding: suffix, as: UTF8.self)
+        }
+    }
+
     func appendOutput(_ chunk: String) {
         state.withLock {
             $0.markProgress()
-            $0.outputTail += chunk
-            if $0.outputTail.count > 4000 {
-                $0.outputTail = String($0.outputTail.suffix(4000))
+            Self.appendTail(chunk, to: &$0.outputTail, budget: 128 * 1024)
+        }
+    }
+
+    func recordProgress(_ event: ReplyProgressEvent) {
+        state.withLock { value in
+            value.markProgress()
+            // A former draft may now be a separate progress bubble. Keep the watchdog's
+            // preview aligned with the actual answer, including corrections and retractions.
+            switch event {
+            case .step(_, clearsDraft: true):
+                value.outputTail = ""
+            case let .replaceDraft(text):
+                value.outputTail = ""
+                Self.appendTail(text, to: &value.outputTail, budget: 128 * 1024)
+            default:
+                break
             }
         }
     }
 
     func appendStderr(_ chunk: String) {
-        state.withLock {
-            $0.stderrTail += chunk
-            if $0.stderrTail.count > 2000 {
-                $0.stderrTail = String($0.stderrTail.suffix(2000))
-            }
-        }
+        state.withLock { Self.appendTail(chunk, to: &$0.stderrTail, budget: 64 * 1024) }
     }
 
     func setStderrSummary(_ summary: String) {
@@ -113,8 +132,8 @@ final class ActiveRunHandle: Sendable {
                 Int(startedInstant.duration(to: now).components.seconds),
                 Int($0.lastProgressAt.duration(to: now).components.seconds),
                 $0.recentActivities,
-                $0.outputTail,
-                $0.stderrTail
+                String($0.outputTail.suffix(4000)),
+                String($0.stderrTail.suffix(2000))
             )
         }
     }
@@ -126,11 +145,14 @@ final class CLIRunner: Sendable {
 
     private let openCodeFirstEventDelay: Duration
     private let apiSession: URLSession
+    private let codexRuntime: CodexRuntime
 
-    init(openCodeFirstEventDelay: Duration = .seconds(30)) {
+    init(openCodeFirstEventDelay: Duration = .seconds(30), apiConfiguration: URLSessionConfiguration = .ephemeral,
+         codexRuntime: CodexRuntime = .shared) {
+        self.codexRuntime = codexRuntime
         self.openCodeFirstEventDelay = openCodeFirstEventDelay
 
-        let configuration = URLSessionConfiguration.ephemeral
+        let configuration = apiConfiguration.copy() as? URLSessionConfiguration ?? .ephemeral
         configuration.timeoutIntervalForRequest = 120
         configuration.timeoutIntervalForResource = 600
         configuration.waitsForConnectivity = false
@@ -147,7 +169,7 @@ final class CLIRunner: Sendable {
         handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void = { _ in },
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void = { _ in },
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void = { _ in }
     ) async -> RunnerResult {
         guard !handle.isCancelled, !Task.isCancelled else {
@@ -159,7 +181,7 @@ final class CLIRunner: Sendable {
             let task = Task {
                 await runOpenAIAPI(agent: agent, prompt: prompt, handle: handle,
                                    onStreamDelta: onStreamDelta, onActivity: onActivity,
-                                   onThinkingDelta: onThinkingDelta, onUsageUpdate: onUsageUpdate)
+                                   onProgress: onProgress, onUsageUpdate: onUsageUpdate)
             }
             handle.attachNetwork { task.cancel() }
             defer { handle.detachNetwork() }
@@ -179,7 +201,7 @@ final class CLIRunner: Sendable {
                 handle: handle,
                 onStreamDelta: onStreamDelta,
                 onActivity: onActivity,
-                onThinkingDelta: onThinkingDelta,
+                onProgress: onProgress,
                 onUsageUpdate: onUsageUpdate
             )
         }
@@ -197,7 +219,7 @@ final class CLIRunner: Sendable {
         handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         let start = Date()
@@ -205,6 +227,7 @@ final class CLIRunner: Sendable {
         let effectiveMode: ExecutionPermissionMode = readOnly ? .safe : permissionMode
 
         let executablePath: String
+        var codexInfo: CodexReadiness?
         var arguments: [String] = []
         var stdinPrompt: Data?
         var customPrompt: String?
@@ -251,9 +274,19 @@ final class CLIRunner: Sendable {
             }
 
         case .codexCLI:
-            guard let bin = EnvironmentResolver.shared.resolveBinary(for: .codexCLI, overridePath: agent.binaryPath) else {
-                return missingBinaryResult("未找到本机 codex CLI，请先安装或检查路径。", start: start)
+            let inventory = await codexRuntime.inventory(pinnedPaths: [agent.binaryPath])
+            guard !handle.isCancelled, !Task.isCancelled else {
+                return RunnerResult(finalText: "", sessionId: sessionId, activities: [], errorKind: .cancelled,
+                                    errorMessage: "已停止", durationSeconds: Date().timeIntervalSince(start), blockedBeforeLaunch: true)
             }
+            let info = inventory.readiness(for: agent)
+            guard let bin = info.path, info.issue == nil else {
+                let why = info.issue ?? "未找到 Codex CLI。"
+                return RunnerResult(finalText: "", sessionId: sessionId, activities: [], errorKind: .generic,
+                                    errorMessage: "未发送。\(why) 在「设置 → AI 成员」检查路径、重新检测或切换模型。",
+                                    durationSeconds: Date().timeIntervalSince(start), resolvedModel: info.model, blockedBeforeLaunch: true)
+            }
+            codexInfo = info
             executablePath = bin
             let tmpFile = FileManager.default.temporaryDirectory.appendingPathComponent("gc-codex-\(UUID().uuidString).txt")
             codexLastMsgURL = tmpFile
@@ -275,7 +308,7 @@ final class CLIRunner: Sendable {
                 if !trimmedEffort.isEmpty {
                     arguments += ["-c", "model_reasoning_effort=\"\(trimmedEffort)\""]
                 }
-                arguments += ["--skip-git-repo-check", "--trust", "-o", tmpFile.path]
+                arguments += ["--skip-git-repo-check", "-o", tmpFile.path]
                 if !trimmedModel.isEmpty {
                     arguments += ["-m", trimmedModel]
                 }
@@ -291,7 +324,7 @@ final class CLIRunner: Sendable {
                 if !trimmedEffort.isEmpty {
                     arguments += ["-c", "model_reasoning_effort=\"\(trimmedEffort)\""]
                 }
-                arguments += ["--skip-git-repo-check", "--trust", "--color", "never", "-o", tmpFile.path]
+                arguments += ["--skip-git-repo-check", "--color", "never", "-o", tmpFile.path]
                 if !trimmedModel.isEmpty {
                     arguments += ["-m", trimmedModel]
                 }
@@ -300,14 +333,16 @@ final class CLIRunner: Sendable {
             }
 
         case .opencodeCLI:
+            guard !agent.needsOpenCodeReview else {
+                return missingBinaryResult("未发送。此 OpenCode 成员的免费标记需要核对，请在成员设置中确认模型和计费方式。", start: start)
+            }
             guard let bin = EnvironmentResolver.shared.resolveBinary(for: .opencodeCLI, overridePath: agent.binaryPath) else {
                 return missingBinaryResult("未找到本机 opencode CLI，请先安装或检查路径。", start: start)
             }
             executablePath = bin
             // Verified against opencode 1.19.6:
             // --pure skips per-folder `.opencode/node_modules` & `.gitignore` bootstrap (10x faster & safe in read-only sandbox)
-            // --thinking streams reasoning parts; --dir pins instance root to canonicalWorkingDir
-            arguments = ["run", "--format", "json", "--thinking", "--dir", canonicalWorkingDir.path]
+            arguments = ["run", "--format", "json", "--dir", canonicalWorkingDir.path]
             if !trimmedModel.isEmpty {
                 arguments += ["--model", trimmedModel]
             }
@@ -339,7 +374,7 @@ final class CLIRunner: Sendable {
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async { [arguments, stdinPrompt, codexLastMsgURL, customPrompt] in
+                DispatchQueue.global(qos: .userInitiated).async { [arguments, stdinPrompt, codexLastMsgURL, customPrompt, codexInfo] in
                     defer {
                         if let codexLastMsgURL { try? FileManager.default.removeItem(at: codexLastMsgURL) }
                     }
@@ -371,7 +406,8 @@ final class CLIRunner: Sendable {
                         launchArguments = ["-p", profile, executablePath] + launchArguments
                     }
 
-                    let parser = StreamEventParser(driver: agent.driver)
+                    let verbatim = agent.driver == .customCLI && agent.customJSONEvents != true
+                    let parser = StreamEventParser(driver: agent.driver, customJSONEvents: agent.customJSONEvents == true)
                     var capturedActivities: [ToolActivity] = []
                     var rawStderr = Data()
                     var stdoutLineBuffer = Data()
@@ -379,26 +415,29 @@ final class CLIRunner: Sendable {
                     var waitingForOpenCodeEvent = agent.driver == .opencodeCLI
                     var firstEventDeadline: ContinuousClock.Instant?
                     var stderrSummary: String?
+                    func publish(_ delta: String?) {
+                        guard let delta, !delta.isEmpty else { return }
+                        handle.appendOutput(delta)
+                        onStreamDelta(delta)
+                    }
                     func consume(_ line: String) {
                         let parsed = parser.consume(line: line)
                         if parsed.observedEvent { waitingForOpenCodeEvent = false }
-                        if let thinking = parsed.thinkingDelta, !thinking.isEmpty {
-                            handle.recordProgress()
-                            onThinkingDelta(thinking)
+                        if let progress = parsed.progress {
+                            handle.recordProgress(progress)
+                            onProgress(progress)
                         }
-                        if let delta = parsed.textDelta, !delta.isEmpty {
-                            handle.appendOutput(delta)
-                            onStreamDelta(delta)
-                        }
+                        publish(parsed.textDelta)
                         if let activity = parsed.activity, !activity.isEmpty {
                             handle.recordActivity(activity)
-                            capturedActivities.append(ToolActivity(label: activity))
+                            capturedActivities.record(ToolActivity(label: ToolActivity.shortLabel(activity)))
                             onActivity(activity)
                         }
                         if parsed.usageUpdated, let snap = parser.capturedUsage {
                             handle.recordProgress()
                             onUsageUpdate(snap)
                         }
+                        if parsed.outputEnded { onProgress(.outputEnded) }
                     }
 
                     let execution: Subprocess.Result
@@ -425,8 +464,12 @@ final class CLIRunner: Sendable {
                                 }
                             },
                             stdout: { data in
-                                stdoutLineBuffer.append(data)
-                                for line in Self.drainLines(from: &stdoutLineBuffer, scanned: &stdoutScannedBytes) { consume(line) }
+                                if verbatim {
+                                    publish(parser.consumePlainBytes(data))
+                                } else {
+                                    stdoutLineBuffer.append(data)
+                                    for line in Self.drainLines(from: &stdoutLineBuffer, scanned: &stdoutScannedBytes) { consume(line) }
+                                }
                             },
                             stderr: { data in
                                 rawStderr.append(data)
@@ -439,7 +482,9 @@ final class CLIRunner: Sendable {
                                 }
                             }
                         )
-                        if !stdoutLineBuffer.isEmpty {
+                        if verbatim {
+                            publish(parser.consumePlainBytes(Data(), final: true))
+                        } else if !stdoutLineBuffer.isEmpty {
                             consume(String(decoding: stdoutLineBuffer, as: UTF8.self))
                         }
                     } catch {
@@ -450,7 +495,7 @@ final class CLIRunner: Sendable {
                             finalText: parser.finalAccumulatedText(), sessionId: parser.capturedSessionId ?? sessionId,
                             activities: capturedActivities, errorKind: .generic,
                             errorMessage: failure, durationSeconds: Date().timeIntervalSince(start),
-                            usage: parser.capturedUsage, thinkingText: parser.accumulatedThinkingText()
+                            usage: parser.capturedUsage, receivedThinkingSignal: parser.receivedThinkingSignal
                         ))
                         return
                     }
@@ -472,6 +517,7 @@ final class CLIRunner: Sendable {
                         if !trimmedModel.isEmpty {
                             return trimmedModel
                         }
+                        if let info = codexInfo, !info.model.isEmpty { return info.model }
                         let eff = ModelCatalogService.shared.effectiveModelId(for: agent).modelId
                         return eff.isEmpty ? nil : eff
                     }()
@@ -482,7 +528,7 @@ final class CLIRunner: Sendable {
                     }()
 
                     let capturedUsage = parser.capturedUsage
-                    let capturedThinking = parser.accumulatedThinkingText()
+                    let capturedThinking = parser.receivedThinkingSignal
 
                     if handle.isCancelled {
                         let cancellation = handle.killedByWatchdog ? "已被定时监工切断" : "已手动停止"
@@ -496,15 +542,17 @@ final class CLIRunner: Sendable {
                             resolvedModel: resolvedModelId,
                             resolvedReasoningEffort: resolvedEffort,
                             usage: capturedUsage,
-                            thinkingText: capturedThinking
+                            receivedThinkingSignal: capturedThinking
                         ))
                         return
                     }
 
-                    let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedFinal = verbatim ? finalText : finalText.trimmingCharacters(in: .whitespacesAndNewlines)
                     let protocolComplete = agent.driver != .customCLI && parser.confirmedCompletion
                     let terminalMissing = agent.driver != .customCLI && !protocolComplete
+                    let endedDuringReconnect = parser.endedDuringReconnect
                     let parserErr = parser.capturedError
+                        ?? (endedDuringReconnect ? "Codex 重连后未收到完成事件，已保留收到的内容。" : nil)
                         ?? ((trimmedFinal.isEmpty || terminalMissing) ? parser.capturedToolError : nil)
                         ?? (terminalMissing ? "CLI 未返回本轮完成事件，已保留收到的内容。" : nil)
                     let fatalTruncation = execution.outputTruncated && !protocolComplete
@@ -515,19 +563,21 @@ final class CLIRunner: Sendable {
                             .compactMap { $0 }
                             .filter { !$0.isEmpty }
                             .joined(separator: "\n")
-                        let kind = Self.classifyError(combinedErr)
+                        let classified = Self.classifyError(combinedErr)
+                        let kind = endedDuringReconnect && classified == .generic ? RunnerErrorKind.network : classified
                         continuation.resume(returning: RunnerResult(
                             finalText: trimmedFinal,
                             sessionId: parser.capturedSessionId ?? sessionId,
                             activities: capturedActivities,
                             errorKind: kind,
                             errorMessage: Self.humanReadableError(kind: kind, raw: combinedErr, exitCode: exitCode,
-                                                                  driver: exitCode != 0 ? agent.driver : nil),
+                                                                  driver: (exitCode != 0 || agent.driver == .codexCLI) ? agent.driver : nil,
+                                                                  codexInfo: codexInfo),
                             durationSeconds: elapsed,
                             resolvedModel: resolvedModelId,
                             resolvedReasoningEffort: resolvedEffort,
                             usage: capturedUsage,
-                            thinkingText: capturedThinking
+                            receivedThinkingSignal: capturedThinking
                         ))
                         return
                     }
@@ -542,7 +592,7 @@ final class CLIRunner: Sendable {
                         resolvedModel: resolvedModelId,
                         resolvedReasoningEffort: resolvedEffort,
                         usage: capturedUsage,
-                        thinkingText: capturedThinking
+                        receivedThinkingSignal: capturedThinking
                     ))
                 }
             }
@@ -559,7 +609,7 @@ final class CLIRunner: Sendable {
         handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         let start = Date()
@@ -598,14 +648,13 @@ final class CLIRunner: Sendable {
             return missingBinaryResult("构建 API 请求失败。", start: start)
         }
         request.httpBody = body
-        onActivity("正在连接 API...")
 
         var accumulated = ""
-        var accumulatedThinking = ""
+        var receivedThinkingSignal = false
         var reportedModel: String?
         var apiUsage: TokenUsageSnapshot?
         var finished = false
-        var receivedCompletionEvent = false
+        var sawChoice = false
         var terminalIssue: String?
 
         func result(_ kind: RunnerErrorKind, _ message: String? = nil, activities: [ToolActivity] = []) -> RunnerResult {
@@ -618,7 +667,7 @@ final class CLIRunner: Sendable {
                 durationSeconds: Date().timeIntervalSince(start),
                 resolvedModel: reportedModel ?? requestedModel,
                 usage: apiUsage,
-                thinkingText: accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+                receivedThinkingSignal: receivedThinkingSignal
             )
         }
 
@@ -653,20 +702,22 @@ final class CLIRunner: Sendable {
             guard let choices = json["choices"] as? [[String: Any]], let choice = choices.first else { return }
             let message = choice[nonStreaming ? "message" : "delta"] as? [String: Any]
             if !nonStreaming {
-                receivedCompletionEvent = true
+                sawChoice = true
             }
+            let wasFinished = finished
+            defer { if !wasFinished && finished { onProgress(.outputEnded) } }
             if let reason = choice["finish_reason"] as? String, !reason.isEmpty {
                 if !nonStreaming { finished = true }
-                if ["length", "content_filter", "tool_calls", "function_call", "error"].contains(reason.lowercased()) {
+                if !["stop", "completed", "end_turn"].contains(reason.lowercased()) {
                     terminalIssue = "API 提前结束本轮（\(reason)），已保留收到的内容。"
                 }
             }
             guard let message else { return }
             if let reasoning = (message["reasoning_content"] as? String) ?? (message["reasoning"] as? String),
                !reasoning.isEmpty {
-                accumulatedThinking += reasoning
+                receivedThinkingSignal = true
                 handle.recordProgress()
-                onThinkingDelta(reasoning)
+                onProgress(.thinking)
             }
             if let content = message["content"] as? String {
                 if nonStreaming { finished = true }
@@ -679,8 +730,11 @@ final class CLIRunner: Sendable {
         }
 
         func apiError(_ error: Any) -> RunnerResult {
-            let message = (error as? [String: Any])?["message"] as? String ?? String(describing: error)
-            let kind = Self.classifyError(message)
+            let details = error as? [String: Any]
+            let message = details?["message"] as? String ?? String(describing: error)
+            let code = details?["code"].map { String(describing: $0) } ?? ""
+            let kind: RunnerErrorKind = ["429", "rate_limit_exceeded", "insufficient_quota"].contains(code.lowercased())
+                ? .rateLimited : Self.classifyError(message)
             return result(kind, Self.humanReadableError(kind: kind, raw: message, exitCode: 0))
         }
 
@@ -759,10 +813,15 @@ final class CLIRunner: Sendable {
                     guard line.hasPrefix("data:") else { continue }
                     let event = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                     if event == "[DONE]" {
-                        finished = receivedCompletionEvent
+                        if sawChoice && !finished && terminalIssue == nil {
+                            terminalIssue = "收到 [DONE]，但未确认结束原因。已保留正文，请核对完整性。"
+                        }
                         break
                     }
-                    guard let json = try? JSONSerialization.jsonObject(with: Data(event.utf8)) as? [String: Any] else { continue }
+                    guard let json = try? JSONSerialization.jsonObject(with: Data(event.utf8)) as? [String: Any] else {
+                        if !event.isEmpty { terminalIssue = "API 返回无法解析的数据帧，已保留可读部分，请核对正文。" }
+                        continue
+                    }
                     if let error = json["error"] { return apiError(error) }
                     consume(json, nonStreaming: false)
                 }
@@ -872,7 +931,7 @@ final class CLIRunner: Sendable {
 
     /// Splits complete lines off `buffer`. `scanned` remembers how many pending bytes are already known to
     /// contain no newline, so a huge single line (large tool output) is scanned once instead of once per chunk.
-    static func drainLines(from buffer: inout Data, scanned: inout Int) -> [String] {
+    static func drainLines(from buffer: inout Data, scanned: inout Int, verbatim: Bool = false) -> [String] {
         var result: [String] = []
         var consumed = 0
         buffer.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
@@ -880,9 +939,14 @@ final class CLIRunner: Sendable {
             var cursor = max(0, min(scanned, raw.count))
             while cursor < raw.count, let hit = memchr(base + cursor, 0x0A, raw.count - cursor) {
                 let end = base.distance(to: hit)
-                let line = String(decoding: UnsafeRawBufferPointer(rebasing: raw[consumed..<end]), as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !line.isEmpty { result.append(line) }
+                let contentEnd = end > consumed && raw[end - 1] == 0x0D ? end - 1 : end
+                let rawLine = String(decoding: UnsafeRawBufferPointer(rebasing: raw[consumed..<contentEnd]), as: UTF8.self)
+                if verbatim {
+                    result.append(rawLine)
+                } else {
+                    let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !line.isEmpty { result.append(line) }
+                }
                 consumed = end + 1
                 cursor = consumed
             }
@@ -894,7 +958,8 @@ final class CLIRunner: Sendable {
 
     static func classifyError(_ raw: String) -> RunnerErrorKind {
         let lower = raw.lowercased()
-        if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("quota") || lower.contains("exhausted") {
+        let rate = #"\b(?:http(?:/\d(?:\.\d)?)?\s+429|(?:error|status|code)["':=\s]+429|429\s+too many requests|rate[ _-]?limit(?:ed|ing)?|too many requests|insufficient_quota|resource_exhausted|(?:api|token|request|usage|model|daily|account) quota (?:exceeded|exhausted))\b"#
+        if lower == "429" || lower.range(of: rate, options: .regularExpression) != nil {
             return .rateLimited
         }
         if lower.range(of: #"\b(?:401|403|unauthori[sz]ed|not logged in|invalid api key|authentication|expired token|token (?:has )?expired|invalid (?:access )?token|login required|please (?:log|sign) in)\b"#,
@@ -907,7 +972,16 @@ final class CLIRunner: Sendable {
         return .generic
     }
 
-    static func humanReadableError(kind: RunnerErrorKind, raw: String, exitCode: Int32, driver: DriverType? = nil) -> String {
+    static func humanReadableError(kind: RunnerErrorKind, raw: String, exitCode: Int32, driver: DriverType? = nil,
+                                   codexInfo: CodexReadiness? = nil) -> String {
+        if driver == .codexCLI, let rejected = CodexRejection.model(in: raw) {
+            let model = rejected.isEmpty ? (codexInfo?.model ?? "") : rejected
+            let title = model.isEmpty ? "所选模型" : model
+            let version = codexInfo?.summary ?? "Codex CLI"
+            let minimum = CodexVersion.minimum(for: model)
+            let hint = minimum.map { "该模型使用 ChatGPT 账户时要求 CLI \($0) 或以上。" } ?? ""
+            return "ChatGPT 账户当前不能使用 \(title)（\(version)）。\(hint)请在「设置 → AI 成员」重新检测 CLI，或选择此账户已开放的模型。没有自动重试。"
+        }
         let snippet = String(raw.prefix(280))
         switch kind {
         case .rateLimited:

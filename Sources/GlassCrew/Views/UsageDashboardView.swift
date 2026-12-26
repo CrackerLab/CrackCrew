@@ -43,76 +43,6 @@ enum UsageTimeRange: String, CaseIterable, Identifiable {
     }
 }
 
-/// Transparent per-1M-token USD reference rates (used only when CLI doesn't report exact cost; free models always $0).
-enum ModelPricingEstimator {
-    struct Rates {
-        let inputPer1M: Double
-        let cacheReadPer1M: Double
-        let outputPer1M: Double
-    }
-
-    static func rates(for modelId: String, driver: DriverType, isFreePool: Bool) -> Rates {
-        if isFreePool || modelId.lowercased().hasPrefix("opencode/") || modelId.lowercased().contains("-free") {
-            return Rates(inputPer1M: 0, cacheReadPer1M: 0, outputPer1M: 0)
-        }
-        let lower = modelId.lowercased()
-        if lower.contains("deepseek") {
-            // DeepSeek V3/V4 reference API pricing (~$0.28 in / $0.028 cache / $0.42–1.10 out)
-            return lower.contains("pro") || lower.contains("reasoner")
-                ? Rates(inputPer1M: 0.55, cacheReadPer1M: 0.07, outputPer1M: 2.19)
-                : Rates(inputPer1M: 0.27, cacheReadPer1M: 0.03, outputPer1M: 1.10)
-        }
-        if lower.contains("claude-opus") {
-            return Rates(inputPer1M: 15.0, cacheReadPer1M: 1.50, outputPer1M: 75.0)
-        }
-        if lower.contains("claude-sonnet") || lower.contains("claude") {
-            return Rates(inputPer1M: 3.0, cacheReadPer1M: 0.30, outputPer1M: 15.0)
-        }
-        if lower.contains("hydrogen") || lower.contains("flash") || lower.contains("mini") || lower.contains("luna") {
-            return Rates(inputPer1M: 0.30, cacheReadPer1M: 0.075, outputPer1M: 1.20)
-        }
-        if lower.contains("carbon") || lower.contains("astra") || lower.contains("terra") {
-            return Rates(inputPer1M: 1.25, cacheReadPer1M: 0.31, outputPer1M: 5.0)
-        }
-        if lower.contains("neon") || lower.contains("gemini") {
-            return Rates(inputPer1M: 2.00, cacheReadPer1M: 0.20, outputPer1M: 12.0)
-        }
-        if lower.contains("gpt") || driver == .codexCLI {
-            return Rates(inputPer1M: 2.50, cacheReadPer1M: 0.25, outputPer1M: 10.0)
-        }
-        if lower.contains("minimax") {
-            return Rates(inputPer1M: 0.30, cacheReadPer1M: 0.03, outputPer1M: 1.20)
-        }
-        return Rates(inputPer1M: 1.00, cacheReadPer1M: 0.10, outputPer1M: 4.00)
-    }
-
-    static func estimateCostUSD(for entry: UsageLedgerEntry) -> (actualUSD: Double, savedByCacheUSD: Double) {
-        if entry.isFreePool || entry.modelId.lowercased().hasPrefix("opencode/") {
-            return (0, 0)
-        }
-        let r = rates(for: entry.modelId, driver: entry.driver, isFreePool: entry.isFreePool)
-        let uncached = Double(entry.usage.uncachedInputTokens) / 1_000_000.0
-        let cached = Double(entry.usage.cacheReadTokens) / 1_000_000.0
-        let out = Double(entry.usage.outputTokens) / 1_000_000.0
-
-        let estActual: Double
-        if let reported = entry.usage.costUSD, reported > 0 {
-            estActual = reported
-        } else {
-            estActual = uncached * r.inputPer1M + cached * r.cacheReadPer1M + out * r.outputPer1M
-        }
-        let saved = max(0, cached * (r.inputPer1M - r.cacheReadPer1M))
-        return (estActual, saved)
-    }
-
-    static func formatUSD(_ amount: Double, isFreeOnly: Bool = false) -> String {
-        if isFreeOnly || amount <= 0.00001 { return "$0.00" }
-        if amount < 0.01 { return String(format: "$%.4f", amount) }
-        if amount < 10.0 { return String(format: "$%.3f", amount) }
-        return String(format: "$%.2f", amount)
-    }
-}
-
 /// QuotaView-inspired native Apple Charts Token, Cost, Cache Hit Rate & Activity Heatmap Dashboard.
 struct UsageDashboardView: View {
     @ObservedObject var store: OrchestratorStore
@@ -154,7 +84,7 @@ struct UsageDashboardView: View {
         let heatmapEntries = key.modelKey.map { model in key.entries.filter { Self.modelKey(for: $0) == model } } ?? key.entries
 
         return DashboardSnapshot(
-            key: key, hasScopedEntries: !scoped.isEmpty, summary: AggregateMetrics(entries: scoped),
+            key: key, hasScopedEntries: !scoped.isEmpty, summary: UsageMetrics(entries: scoped),
             allModels: allModels, shownModels: shownModels,
             timeline: byModel && !scoped.isEmpty ? makeTimelineData(entries: scoped, key: key) : nil,
             heatmap: byModel && !scoped.isEmpty ? makeHeatmap(entries: heatmapEntries, key: key) : nil,
@@ -171,7 +101,7 @@ struct UsageDashboardView: View {
                 title: titles[roomId] ?? latest.roomTitle,
                 roomExists: titles[roomId] != nil,
                 lastActiveAt: latest.timestamp,
-                metrics: AggregateMetrics(entries: list)
+                metrics: UsageMetrics(entries: list)
             )
         }
         .sorted { $0.metrics.totalTokens > $1.metrics.totalTokens }
@@ -202,7 +132,7 @@ struct UsageDashboardView: View {
                 let label = String(format: "%02d", h)
                 slots.append(label)
                 let dt = cal.date(byAdding: .hour, value: h, to: todayStart) ?? todayStart
-                let m = AggregateMetrics(entries: grouped[h] ?? [])
+                let m = UsageMetrics(entries: grouped[h] ?? [])
                 points.append(TimelineSeriesPoint(date: dt, label: label, category: "缓存命中", tokens: m.cacheReadTokens))
                 points.append(TimelineSeriesPoint(date: dt, label: label, category: "常规输入", tokens: m.uncachedInputTokens))
                 points.append(TimelineSeriesPoint(date: dt, label: label, category: "输出与思考", tokens: m.outputTokens))
@@ -234,7 +164,7 @@ struct UsageDashboardView: View {
         while cursor <= todayStart && guardCount < 90 {
             let label = formatter.string(from: cursor)
             slots.append(label)
-            let m = AggregateMetrics(entries: grouped[cursor] ?? [])
+            let m = UsageMetrics(entries: grouped[cursor] ?? [])
             points.append(TimelineSeriesPoint(date: cursor, label: label, category: "缓存命中", tokens: m.cacheReadTokens))
             points.append(TimelineSeriesPoint(date: cursor, label: label, category: "常规输入", tokens: m.uncachedInputTokens))
             points.append(TimelineSeriesPoint(date: cursor, label: label, category: "输出与思考", tokens: m.outputTokens))
@@ -264,11 +194,11 @@ struct UsageDashboardView: View {
             cal.startOfDay(for: entry.timestamp)
         }
 
-        var dayTotals: [Date: AggregateMetrics] = [:]
+        var dayTotals: [Date: UsageMetrics] = [:]
         var maxTokens = 0
         var activeDays = 0
         for (dt, list) in groupedByDay {
-            let m = AggregateMetrics(entries: list)
+            let m = UsageMetrics(entries: list)
             dayTotals[dt] = m
             if m.totalTokens > maxTokens { maxTokens = m.totalTokens }
             if m.totalTokens > 0 && dt >= firstMonday && dt <= today { activeDays += 1 }
@@ -299,7 +229,7 @@ struct UsageDashboardView: View {
             for d in 0..<7 {
                 guard let day = cal.date(byAdding: .day, value: d, to: weekStart) else { continue }
                 let isFuture = day > today
-                let metrics = dayTotals[day] ?? AggregateMetrics(entries: [])
+                let metrics = dayTotals[day] ?? UsageMetrics(entries: [])
                 let level: Int
                 if isFuture || metrics.totalTokens == 0 {
                     level = 0
@@ -330,7 +260,7 @@ struct UsageDashboardView: View {
         let grouped = Dictionary(grouping: entries) { Self.modelKey(for: $0) }
         return grouped.values.compactMap { list -> ModelBucket? in
             guard let first = list.first else { return nil }
-            let m = AggregateMetrics(entries: list)
+            let m = UsageMetrics(entries: list)
             let agent = agents[first.agentId]
             let friendlyModel = store.friendlyModelLabel(for: first.modelId, driver: first.driver)
             return ModelBucket(
@@ -340,7 +270,7 @@ struct UsageDashboardView: View {
                 modelId: first.modelId,
                 modelDisplayName: friendlyModel,
                 driver: first.driver,
-                isFreePool: first.isFreePool,
+                allZeroReported: m.allZeroReported,
                 metrics: m
             )
         }
@@ -535,7 +465,7 @@ struct UsageDashboardView: View {
                                 selectedModelKey = bucket.id
                             }
                         } label: {
-                            let tag = bucket.isFreePool ? "免费池" : bucket.shortModelTag
+                            let tag = bucket.shortModelTag
                             let title = "\(bucket.agentName) · \(tag)（\(formatCompactTokens(bucket.metrics.totalTokens))）"
                             if selectedModelKey == bucket.id {
                                 Label(title, systemImage: "checkmark")
@@ -553,7 +483,7 @@ struct UsageDashboardView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(GlassTheme.textPrimary)
                             .lineLimit(1)
-                        Text(bucket.isFreePool ? "免费" : bucket.shortModelTag)
+                        Text(bucket.shortModelTag)
                             .font(.system(size: 10.5))
                             .foregroundColor(GlassTheme.textSecondary)
                             .lineLimit(1)
@@ -615,10 +545,10 @@ struct UsageDashboardView: View {
 
     // MARK: - 4 QuotaView-Style KPI Summary Cards (Including Cache Hit Rate & Estimated Cost)
 
-    private func kpiSummaryGrid(_ summary: AggregateMetrics) -> some View {
+    private func kpiSummaryGrid(_ summary: UsageMetrics) -> some View {
         let hitPct = summary.cacheHitRate * 100.0
         let cacheTint = cacheRateColor(summary.cacheHitRate)
-        let allFree = summary.callCount > 0 && summary.freeCallCount == summary.callCount
+        let allZero = summary.allZeroReported
 
         return LazyVGrid(
             columns: [
@@ -631,12 +561,13 @@ struct UsageDashboardView: View {
         ) {
             // Card 1: Total Tokens
             kpiCard(
-                title: summary.unreportedCallCount > 0 ? "已报告 Token" : "总 Token 消耗",
+                title: "处理量 (Token)",
                 icon: "chart.bar.fill",
                 iconColor: GlassTheme.appleBlue,
                 value: formatCompactTokens(summary.totalTokens),
                 footnote: "输入 \(formatCompactTokens(summary.inputTokens)) · 输出 \(formatCompactTokens(summary.outputTokens))"
             )
+            .help("处理量按含缓存的输入加输出计算，缺少明细时采用记录总量。账本原总量 \(summary.ledgerTokens)，缓存读取 \(summary.cacheReadTokens)。不同驱动的总量口径可能不同。")
 
             // Card 2: Prompt Cache Hit Rate (with QuotaView-style circular gauge ring!)
             VStack(alignment: .leading, spacing: 10) {
@@ -666,7 +597,7 @@ struct UsageDashboardView: View {
 
                 Text(
                     summary.savedByCacheUSD > 0.0001
-                        ? "命中 \(formatCompactTokens(summary.cacheReadTokens)) · 省 \(ModelPricingEstimator.formatUSD(summary.savedByCacheUSD))"
+                        ? "命中 \(formatCompactTokens(summary.cacheReadTokens)) · 估省 \(UsageMetrics.formatUSD(summary.savedByCacheUSD))"
                         : "已命中 \(formatCompactTokens(summary.cacheReadTokens)) · 减少重复输入"
                 )
                 .font(.system(size: 10.5))
@@ -677,18 +608,14 @@ struct UsageDashboardView: View {
             .frame(maxWidth: .infinity, minHeight: 108, maxHeight: 108, alignment: .leading)
             .adaptiveChatSurface(cornerRadius: 16)
 
-            // Card 3: Estimated Cost (Reference Pricing, $0 for Free Pool)
             kpiCard(
-                title: "估算费用 (USD)",
+                title: "费用 (USD) · \(summary.costLabel)",
                 icon: "dollarsign.circle.fill",
-                iconColor: allFree ? GlassTheme.appleGreen : GlassTheme.appleOrange,
-                value: ModelPricingEstimator.formatUSD(summary.estimatedCostUSD, isFreeOnly: allFree),
-                footnote: allFree
-                    ? "当前全部为 OpenCode 免费池 · 零成本"
-                    : (summary.savedByCacheUSD > 0.0001
-                        ? "按官方参考价 · 缓存约省 \(ModelPricingEstimator.formatUSD(summary.savedByCacheUSD))"
-                        : "按各模型官方公开单价估算 · 仅供参考")
+                iconColor: allZero ? GlassTheme.appleGreen : GlassTheme.appleOrange,
+                value: summary.costDisplay,
+                footnote: "上报 \(summary.reportedCostCount) · 估算 \(summary.estimatedCostCount) · 未知 \(summary.unknownCostCount)"
             )
+            .help("上报费用优先。估算采用内置参考单价，星号表示小计未包含费用未知的调用。实际费用请核对服务商账单。")
 
             // Card 4: Calls & Thinking Breakdown
             kpiCard(
@@ -700,7 +627,7 @@ struct UsageDashboardView: View {
                     ? "其中 \(summary.unreportedCallCount) 次用量未知"
                     : summary.thinkingTokens > 0
                     ? String(format: "均耗 %.1fs · 思考 %@", summary.avgDurationSeconds, formatCompactTokens(summary.thinkingTokens))
-                    : String(format: "均耗 %.1fs · 免费分担 %d 次", summary.avgDurationSeconds, summary.freeCallCount)
+                    : String(format: "均耗 %.1fs · 上报零费用 %d 次", summary.avgDurationSeconds, summary.zeroCostCount)
             )
         }
     }
@@ -828,7 +755,7 @@ struct UsageDashboardView: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(selectedModelKey == nil ? "各模型用量、估算费用与缓存命中率" : "单模型详细账单")
+                    Text(selectedModelKey == nil ? "各模型用量、费用参考与缓存命中率" : "单模型用量明细")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(GlassTheme.textPrimary)
                     Text(selectedModelKey == nil ? "悬停左侧模型头像查看全称 · 点击任意柱条或明细行可单独透视" : "再次点击顶部「全部模型」可返回总览")
@@ -975,8 +902,8 @@ struct UsageDashboardView: View {
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(GlassTheme.textSecondary)
                             .lineLimit(1)
-                        if bucket.isFreePool {
-                            Text("免费")
+                        if bucket.allZeroReported {
+                            Text("上报 $0")
                                 .font(.system(size: 9.5, weight: .medium))
                                 .foregroundColor(GlassTheme.appleGreen)
                                 .padding(.horizontal, 5)
@@ -1016,14 +943,14 @@ struct UsageDashboardView: View {
 
                 // Estimated Cost Column
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text(ModelPricingEstimator.formatUSD(bucket.metrics.estimatedCostUSD, isFreeOnly: bucket.isFreePool))
+                    Text(bucket.metrics.costDisplay)
                         .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                        .foregroundColor(bucket.isFreePool ? GlassTheme.appleGreen : GlassTheme.textPrimary)
-                    Text(bucket.isFreePool ? "免费池" : "估算")
+                        .foregroundColor(bucket.allZeroReported ? GlassTheme.appleGreen : GlassTheme.textPrimary)
+                    Text(bucket.metrics.costLabel)
                         .font(.system(size: 9.5))
                         .foregroundColor(GlassTheme.textTertiary)
                 }
-                .frame(width: 58, alignment: .trailing)
+                .frame(width: 78, alignment: .trailing)
 
                 VStack(alignment: .trailing, spacing: 1) {
                     Text(formatCompactTokens(bucket.metrics.totalTokens))
@@ -1217,10 +1144,11 @@ struct UsageDashboardView: View {
                             .frame(width: 68, height: 5)
                         }
 
-                        Text(ModelPricingEstimator.formatUSD(bucket.metrics.estimatedCostUSD, isFreeOnly: bucket.metrics.freeCallCount == bucket.metrics.callCount))
+                        Text(bucket.metrics.costDisplay)
                             .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                             .foregroundColor(GlassTheme.textSecondary)
-                            .frame(width: 54, alignment: .trailing)
+                            .frame(width: 76, alignment: .trailing)
+                            .help(bucket.metrics.costLabel)
 
                         Text(formatCompactTokens(bucket.metrics.totalTokens))
                             .font(.system(size: 13.5, weight: .bold, design: .rounded).monospacedDigit())
@@ -1286,7 +1214,7 @@ struct UsageDashboardView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(GlassTheme.textPrimary)
 
-            Text("发送任意对话后，CrackCrew 会自动采集 Neon、GPT 6.2、DeepSeek 及免费池的真实 Token 消耗、估算费用与前缀缓存命中率。")
+            Text("发送对话后，可在这里查看驱动上报的用量、缓存命中率和费用参考。")
                 .font(.system(size: 12.5))
                 .foregroundColor(GlassTheme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -1365,11 +1293,11 @@ private struct UsageActivityHeatmapCard: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(GlassTheme.textPrimary)
                     if let hovered {
-                        Text("\(hovered.dateString) · 消耗 \(UsageDashboardView.formatCompactTokens(hovered.metrics.totalTokens))（\(hovered.metrics.callCount) 轮 · 缓存 \(String(format: "%.0f%%", hovered.metrics.cacheHitRate * 100)) · 估 \(ModelPricingEstimator.formatUSD(hovered.metrics.estimatedCostUSD))）")
+                        Text("\(hovered.dateString) · 消耗 \(UsageDashboardView.formatCompactTokens(hovered.metrics.totalTokens))（\(hovered.metrics.callCount) 轮 · 缓存 \(String(format: "%.0f%%", hovered.metrics.cacheHitRate * 100)) · \(hovered.metrics.costLabel) \(hovered.metrics.costDisplay)）")
                             .font(.system(size: 11).monospacedDigit())
                             .foregroundColor(GlassTheme.appleBlue)
                     } else {
-                        Text("过去一年活跃 \(matrix.activeDays) 天 · 悬停任意方格查看当日精确 Token、缓存率与估算费用")
+                        Text("过去一年活跃 \(matrix.activeDays) 天 · 悬停任意方格查看当日精确 Token、缓存率与费用参考")
                             .font(.system(size: 11))
                             .foregroundColor(GlassTheme.textSecondary)
                     }
@@ -1503,52 +1431,12 @@ private struct DashboardRefreshKey: Equatable {
 private struct DashboardSnapshot {
     let key: DashboardRefreshKey
     let hasScopedEntries: Bool
-    let summary: AggregateMetrics
+    let summary: UsageMetrics
     let allModels: [ModelBucket]
     let shownModels: [ModelBucket]
     let timeline: UsageTimeline?
     let heatmap: HeatmapData?
     let rooms: [RoomBucket]
-}
-
-private struct AggregateMetrics {
-    var totalTokens: Int = 0
-    var inputTokens: Int = 0
-    var outputTokens: Int = 0
-    var thinkingTokens: Int = 0
-    var cacheReadTokens: Int = 0
-    var uncachedInputTokens: Int = 0
-    var callCount: Int = 0
-    var unreportedCallCount: Int = 0
-    var freeCallCount: Int = 0
-    var avgDurationSeconds: Double = 0
-    var estimatedCostUSD: Double = 0
-    var savedByCacheUSD: Double = 0
-
-    var cacheHitRate: Double {
-        guard inputTokens > 0 else { return 0 }
-        return min(1.0, max(0.0, Double(cacheReadTokens) / Double(inputTokens)))
-    }
-
-    init(entries: [UsageLedgerEntry]) {
-        self.callCount = entries.count
-        var durSum: Double = 0
-        for e in entries {
-            if e.usageReported == false { unreportedCallCount += 1 }
-            totalTokens += e.usage.effectiveTotalTokens
-            inputTokens += e.usage.inputTokens
-            outputTokens += e.usage.outputTokens
-            thinkingTokens += e.usage.thinkingTokens
-            cacheReadTokens += e.usage.cacheReadTokens
-            uncachedInputTokens += e.usage.uncachedInputTokens
-            durSum += e.durationSeconds
-            if e.isFreePool { freeCallCount += 1 }
-            let cost = ModelPricingEstimator.estimateCostUSD(for: e)
-            estimatedCostUSD += cost.actualUSD
-            savedByCacheUSD += cost.savedByCacheUSD
-        }
-        self.avgDurationSeconds = entries.isEmpty ? 0 : (durSum / Double(entries.count))
-    }
 }
 
 private struct ModelBucket: Identifiable {
@@ -1558,8 +1446,8 @@ private struct ModelBucket: Identifiable {
     let modelId: String
     let modelDisplayName: String
     let driver: DriverType
-    let isFreePool: Bool
-    let metrics: AggregateMetrics
+    let allZeroReported: Bool
+    let metrics: UsageMetrics
 
     var shortModelTag: String {
         let base = modelDisplayName.replacingOccurrences(of: " (opencode)", with: "")
@@ -1577,7 +1465,7 @@ private struct RoomBucket: Identifiable {
     let title: String
     let roomExists: Bool
     let lastActiveAt: Date
-    let metrics: AggregateMetrics
+    let metrics: UsageMetrics
 }
 
 private struct TimelineSeriesPoint: Identifiable {
@@ -1601,7 +1489,7 @@ private struct HeatmapDayCell: Identifiable, Equatable {
     let dateString: String
     let isFuture: Bool
     let level: Int
-    let metrics: AggregateMetrics
+    let metrics: UsageMetrics
 
     static func == (lhs: HeatmapDayCell, rhs: HeatmapDayCell) -> Bool {
         lhs.date == rhs.date && lhs.level == rhs.level

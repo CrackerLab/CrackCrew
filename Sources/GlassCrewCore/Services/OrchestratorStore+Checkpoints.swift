@@ -11,7 +11,7 @@ extension OrchestratorStore {
         isLoadingCheckpointPreview = true
         let targetRoomId = room.id
         undoCheckTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.currentRoom?.id == targetRoomId else { return }
             let files = try? await self.workspace.previewLastRoundUndoAsync(in: room)
             guard !Task.isCancelled, self.currentRoom?.id == targetRoomId else { return }
             self.checkpointPreview = files.map { CheckpointPreview(roomID: targetRoomId, files: $0) }
@@ -29,51 +29,15 @@ extension OrchestratorStore {
         preview.roundID.flatMap { room.checkpointTurns?[$0] }
     }
 
-    // MARK: - File Drag & Drop + Async Undo Snapshot
-
-    public func attachFiles(_ urls: [URL], roomId: UUID? = nil) {
-        guard canModifyData, !urls.isEmpty else { return }
-        let target = roomId ?? currentRoom?.id
-        guard let room = rooms.first(where: { $0.id == target }) else { return }
-        let roomId = room.id
-        let agentsSnapshot = agents
-
-        enqueueRoomJob(room.id, canStop: false) { [self] _ in
-            _ = await workspace.ensureRoomReady(for: room, agents: agentsSnapshot)
-            var cards: [FileCardItem] = []
-            for url in urls {
-                if let card = await workspace.copyAttachmentAsync(url, into: room) {
-                    cards.append(card)
-                }
-            }
-            guard !cards.isEmpty else { return }
-
-            await MainActor.run {
-                guard let idx = self.rooms.firstIndex(where: { $0.id == roomId }) else { return }
-                let names = cards.map(\.fileName).joined(separator: "、")
-                let msg = ChatMessage(
-                    senderType: .system,
-                    agentId: nil,
-                    senderName: "共享文件",
-                    content: "已放入当前任务共享区：\(names)",
-                    fileCards: cards
-                )
-                self.rooms[idx].messages.append(msg)
-                self.rooms[idx].updatedAt = Date()
-                self.persistImmediatelyAsync()
-                self.refreshGalaxyIndexInBackground(roomId: roomId)
-            }
-
-            _ = await workspace.createSilentSnapshotAsync(in: room, label: "attach files")
-            await MainActor.run {
-                self.refreshCanUndoForCurrentRoom()
-            }
-        }
-    }
+    // MARK: - Async Undo Snapshot
 
     public func undoLastRoundInCurrentRoom(preview: CheckpointPreview? = nil, includeChatTurn: Bool = false) {
         guard canModifyData, let room = currentRoom, undoStates.isEmpty,
               let preview = preview ?? currentCheckpointPreview, preview.roomID == room.id else { return }
+        guard !hasPendingAttachments(in: room.id) else {
+            showToast("请等附件导入结束，再重新预览文件改动。")
+            return
+        }
         if includeChatTurn, undoAttributionName(for: preview) == nil {
             showToast("这个检查点只能恢复文件。")
             return
@@ -190,6 +154,7 @@ extension OrchestratorStore {
         room.compressedUpToCount = nil
         room.verifiedCompressionThrough = nil
         room.verifiedCompressionBrief = nil
+        room.compressionResume = nil
         room.clearAllSessions()
     }
 

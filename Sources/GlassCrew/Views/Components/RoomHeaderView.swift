@@ -3,6 +3,7 @@ import GlassCrewCore
 
 struct RoomHeaderView: View {
     @ObservedObject var store: OrchestratorStore
+    let compact: Bool
     @Binding var sidebarVisible: Bool
     @Binding var showOrchestratorPicker: Bool
     @Binding var showGroupMembersPopover: Bool
@@ -12,7 +13,14 @@ struct RoomHeaderView: View {
     let activeOrchestratorName: String
     let onAddAgent: () -> Void
     let onEditAgent: (AgentConfig) -> Void
+    @State private var searchRoom: TaskRoom?
+    @State private var preparingPreview = false
     @Environment(\.colorScheme) private var scheme
+
+    // Dynamic vibrancy can invert a system label on glass. Resolve the
+    // foreground against the actual canvas, as for the composer controls.
+    private var controlInk: Color { Color(white: scheme == .dark ? 0.87 : 0.24) }
+    private var secondaryInk: Color { Color(white: scheme == .dark ? 0.71 : 0.37) }
 
     var body: some View {
         let currentOrch = store.activeOrchestrator
@@ -21,8 +29,9 @@ struct RoomHeaderView: View {
         let satellites = roomCrew.filter { $0.id != currentOrch?.id }
         let busyIds = Set(roomCrew.filter { store.runtimeStates[$0.id]?.isBusy == true }.map(\.id))
 
-        return GlassGroup(spacing: 10) {
-            HStack(spacing: 8) {
+        let clusterLayout = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 3))
+
+        return HStack(spacing: 8) {
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                         sidebarVisible.toggle()
@@ -41,11 +50,11 @@ struct RoomHeaderView: View {
                 }
                 .buttonStyle(.plain)
                 .help(sidebarVisible ? "收起任务栏" : "展开任务栏")
-                .frame(width: 96, alignment: .leading)
+                .frame(width: 126, alignment: sidebarVisible ? .leading : .trailing)
 
                 windowDragArea
 
-                VStack(spacing: 3) {
+                clusterLayout {
                     IMessageGroupHeaderCluster(
                         orchestrator: currentOrch,
                         orchestratorName: activeOrchestratorName,
@@ -55,6 +64,8 @@ struct RoomHeaderView: View {
                         onTapOrchestrator: { showOrchestratorPicker.toggle() },
                         onTapMembers: { showGroupMembersPopover.toggle() }
                     )
+                    .scaleEffect(compact ? 0.72 : 1)
+                    .frame(width: compact ? 54 : nil, height: compact ? 32 : nil)
                     .popover(isPresented: $showOrchestratorPicker, arrowEdge: .bottom) {
                         orchestratorDropdownList
                     }
@@ -67,12 +78,12 @@ struct RoomHeaderView: View {
                             HStack(spacing: 3) {
                                 Text(activeOrchestratorName)
                                     .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(GlassTheme.textPrimary)
+                                    .foregroundStyle(controlInk)
                                     .lineLimit(1)
-                                .frame(maxWidth: 140, alignment: .leading)
+                                    .frame(maxWidth: compact ? 90 : 140, alignment: .leading)
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.system(size: 8, weight: .semibold))
-                                    .foregroundColor(GlassTheme.textTertiary)
+                                    .foregroundStyle(secondaryInk)
                             }
                             .contentShape(Rectangle())
                         }
@@ -81,7 +92,7 @@ struct RoomHeaderView: View {
 
                         Text("·")
                             .font(.system(size: 11))
-                            .foregroundColor(GlassTheme.textTertiary)
+                            .foregroundStyle(secondaryInk)
 
                         Button {
                             showGroupMembersPopover.toggle()
@@ -89,11 +100,12 @@ struct RoomHeaderView: View {
                             HStack(spacing: 3) {
                                 Text("\(roomCrew.count) 位成员")
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(GlassTheme.textSecondary)
+                                    .foregroundStyle(controlInk)
                                     .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                 Image(systemName: "plus.circle.fill")
                                     .font(.system(size: 10.5))
-                                    .foregroundColor(GlassTheme.textTertiary)
+                                    .foregroundStyle(secondaryInk)
                             }
                             .contentShape(Rectangle())
                         }
@@ -123,10 +135,39 @@ struct RoomHeaderView: View {
                 windowDragArea
 
                 topUtilityControls
-                    .frame(width: 96, alignment: .trailing)
+                    .frame(width: 126, alignment: .trailing)
             }
-        }
         .allowsWindowActivationEvents()
+        .focusedSceneValue(\.roomMenu, menuActions)
+        .modifier(CompressionConfirmation(store: store, preparing: $preparingPreview))
+        .sheet(item: $searchRoom) { room in
+            RoomHistorySheet(room: room)
+        }
+        .onChange(of: store.selectedRoomId) { _, _ in
+            searchRoom = nil
+            preparingPreview = false
+        }
+    }
+
+    private var menuActions: RoomMenuActions {
+        RoomMenuActions(find: canFind ? openSearch : nil, preview: canPreview ? requestPreview : nil)
+    }
+
+    private var canFind: Bool {
+        searchRoom == nil && store.currentRoom?.messages.isEmpty == false
+    }
+
+    private var canPreview: Bool {
+        canFind && !preparingPreview && store.canModifyData && !store.anyAgentBusyInCurrentRoom
+            && !store.isCompressingContext
+    }
+
+    private func openSearch() {
+        if canFind { searchRoom = store.currentRoom }
+    }
+
+    private func requestPreview() {
+        if canPreview { preparingPreview = true }
     }
 
     private var windowDragArea: some View {
@@ -151,7 +192,7 @@ struct RoomHeaderView: View {
                         } else {
                             Image(systemName: "arrow.uturn.backward")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(showUndoCheckpointPopover ? GlassTheme.appleBlue : GlassTheme.textSecondary)
+                                .foregroundColor(showUndoCheckpointPopover ? GlassTheme.appleBlue : controlInk)
                         }
                     }
                     .frame(width: 28, height: 28)
@@ -169,6 +210,18 @@ struct RoomHeaderView: View {
                 .transition(.scale(scale: 0.8).combined(with: .opacity))
             }
 
+            Button(action: openSearch) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(controlInk)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canFind)
+            .accessibilityLabel("在当前群中查找")
+            .help("在当前群中查找（⌘F）")
+
             Button {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                     showOverviewInspector.toggle()
@@ -176,7 +229,7 @@ struct RoomHeaderView: View {
             } label: {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(showOverviewInspector ? GlassTheme.appleBlue : GlassTheme.textSecondary)
+                    .foregroundColor(showOverviewInspector ? GlassTheme.appleBlue : controlInk)
                     .frame(width: 28, height: 28)
                     .background(
                         Circle().fill(showOverviewInspector ? GlassTheme.appleBlue.opacity(0.14) : Color.clear)
@@ -191,7 +244,7 @@ struct RoomHeaderView: View {
             } label: {
                 Image(systemName: "folder")
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(GlassTheme.textSecondary)
+                    .foregroundStyle(controlInk)
                     .frame(width: 28, height: 28)
                     .contentShape(Circle())
             }
@@ -282,6 +335,8 @@ private struct OrchestratorPickerRow: View {
     let onSelect: () -> Void
     let onEdit: () -> Void
 
+    @State private var searchRoom: TaskRoom?
+    @State private var preparingPreview = false
     @Environment(\.colorScheme) private var scheme
     @State private var isHovered = false
 

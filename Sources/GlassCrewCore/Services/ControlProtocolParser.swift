@@ -1,29 +1,17 @@
 import Foundation
 
 enum ControlProtocolParser {
-    static func mentionedAgents(in text: String, candidates: [AgentConfig], broadcast: [AgentConfig]) -> [AgentConfig] {
-        var found: [AgentConfig] = []
-        let nsText = text as NSString
-        guard let regex = try? NSRegularExpression(pattern: #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#) else { return [] }
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-        for m in matches {
-            let token = nsText.substring(with: m.range(at: 1)).lowercased()
-            if token == "all" || token == "全体" || token == "所有人" {
-                return broadcast
-            }
-            if let agent = findAgent(byHandle: token, in: candidates), !found.contains(where: { $0.id == agent.id }) {
-                found.append(agent)
-            }
-        }
-        return found
+    static func mentionedAgents(in text: String, candidates: [AgentConfig], broadcast: [AgentConfig],
+                                includeDisabled: Bool = false) -> [AgentConfig] {
+        MessageSyntax.route(text, candidates: candidates, broadcast: broadcast, includeDisabled: includeDisabled).agents
     }
 
-    static func findAgent(byHandle raw: String, in candidates: [AgentConfig]) -> AgentConfig? {
+    static func findAgent(byHandle raw: String, in candidates: [AgentConfig], includeDisabled: Bool = false) -> AgentConfig? {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "@", with: "")
             .lowercased()
         return candidates.first(where: {
-            $0.isEnabled && (
+            (includeDisabled || $0.isEnabled) && (
                 $0.handle.lowercased() == clean ||
                 $0.id.lowercased() == clean ||
                 $0.name.lowercased().replacingOccurrences(of: " ", with: "") == clean
@@ -32,28 +20,49 @@ enum ControlProtocolParser {
     }
 
     static func parseTodoBlock(from text: String) -> (String, [TaskTodoItem]?) {
-        let pattern = #"(?:```[a-zA-Z]*\s*\n)?\[\[TODO\]\](.*?)\[\[/TODO\]\](?:\s*\n```)?"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else {
-            return (text, nil)
+        guard text.localizedCaseInsensitiveContains("[[TODO]]") else { return (text, nil) }
+        var markdown = MessageSyntax.Markdown()
+        var opening: String.Index?
+        var rows: [String] = []
+        var block: Range<String.Index>?
+        var items: [TaskTodoItem]?
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            guard let prose = markdown.prose(line), prose == line else {
+                opening = nil
+                if !line.trimmingCharacters(in: .whitespaces).isEmpty { block = nil }
+                continue
+            }
+            let value = prose.trimmingCharacters(in: .whitespaces)
+            if value.isEmpty { continue }
+            if value.uppercased() == "[[TODO]]" {
+                opening = line.startIndex
+                block = nil
+                rows = []
+            } else if let start = opening, value.uppercased() == "[[/TODO]]" {
+                let parsed = parseTodoLines(from: rows.joined(separator: "\n"))
+                if !parsed.isEmpty, parsed.count == rows.count {
+                    block = start..<line.endIndex
+                    items = parsed
+                }
+                opening = nil
+            } else if opening != nil {
+                rows.append(prose)
+            } else if block != nil, matchRelayDirective(in: value) == nil, ReplyDecision.structured(value) == nil,
+                      value.range(of: #"^\[\[TODO-DONE\s*[:：]\s*[0-9A-Fa-f-]{36}\]\]$"#, options: .regularExpression) == nil {
+                block = nil
+            }
         }
-        let nsText = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-        guard let last = matches.last else {
-            return (text, nil)
-        }
-        let inner = nsText.substring(with: last.range(at: 1))
-        let parsed = parseTodoLines(from: inner)
-        var stripped = text
-        for m in matches.reversed() {
-            stripped = (stripped as NSString).replacingCharacters(in: m.range, with: "")
-        }
-        return (stripped, parsed.isEmpty ? nil : parsed)
+        guard let block, let items else { return (text, nil) }
+        var body = text
+        body.removeSubrange(block)
+        return (body, items)
     }
 
     struct TrailingControls: Sendable {
         let cleanedText: String
         let relayDirective: RelayDirective?
         let explicitlyCompleted: Bool
+        let decision: ReplyDecision?
     }
 
     static func parseRelayDirective(from text: String) -> (String, RelayDirective?) {
@@ -71,9 +80,15 @@ enum ControlProtocolParser {
         var remaining = text
         var relayDirective: RelayDirective?
         var explicitlyCompleted = false
+        var decision: ReplyDecision?
 
         while let control = trailingControlLine(in: remaining) {
             let lineText = control.text
+            if decision == nil, let question = ReplyDecision.structured(lineText) {
+                decision = question
+                remaining = String(remaining[..<control.start])
+                continue
+            }
             if let todoItemID, !explicitlyCompleted, matchesTodoCompletion(lineText, expectedID: todoItemID) {
                 explicitlyCompleted = true
                 remaining = String(remaining[..<control.start])
@@ -94,10 +109,17 @@ enum ControlProtocolParser {
             break
         }
 
+        // A question takes precedence over conflicting automatic actions in either order.
+        let pending = decision ?? ReplyDecision.infer(from: remaining)
+        var clean = remaining.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let decision {
+            clean += (clean.isEmpty ? "" : "\n\n") + decision.summary
+        }
         return TrailingControls(
-            cleanedText: remaining.trimmingCharacters(in: .whitespacesAndNewlines),
-            relayDirective: relayDirective,
-            explicitlyCompleted: explicitlyCompleted
+            cleanedText: clean,
+            relayDirective: pending == nil ? relayDirective : nil,
+            explicitlyCompleted: pending == nil && explicitlyCompleted,
+            decision: pending
         )
     }
 
@@ -160,21 +182,11 @@ enum ControlProtocolParser {
         let indent = line.prefix(while: { $0 == " " || $0 == "\t" })
         guard indent.count < 4, !indent.contains("\t"), line.dropFirst(indent.count).hasPrefix("[[") else { return nil }
 
-        var openFence: (marker: Character, count: Int)?
-        for row in text[..<start].split(whereSeparator: \.isNewline) {
-            let trimmed = row.drop(while: { $0 == " " })
-            guard let marker = trimmed.first, marker == "\u{0060}" || marker == "~" else { continue }
-            let count = trimmed.prefix(while: { $0 == marker }).count
-            guard count >= 3 else { continue }
-            if let fence = openFence {
-                if marker == fence.marker, count >= fence.count, trimmed.dropFirst(count).allSatisfy(\.isWhitespace) {
-                    openFence = nil
-                }
-            } else if row.count - trimmed.count < 4 {
-                openFence = (marker, count)
-            }
+        var markdown = MessageSyntax.Markdown()
+        for row in text[..<start].split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).dropLast() {
+            _ = markdown.prose(row)
         }
-        guard openFence == nil else { return nil }
+        guard let prose = markdown.prose(line), prose.dropFirst(indent.count).hasPrefix("[[") else { return nil }
         return (String(line.dropFirst(indent.count)), start)
     }
 
@@ -255,15 +267,18 @@ enum ControlProtocolParser {
     static func extractNaturalNumberedPlan(from text: String, knownHandles: Set<String>) -> [TaskTodoItem] {
         guard !knownHandles.isEmpty else { return [] }
         let linePattern = #"^\s*(?:\*{0,2})?(?:第?[1-9][0-9]?[步、\.．\):：]|\([1-9]\))\s*(.+)$"#
-        let handlePattern = #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#
-        guard let lineRegex = try? NSRegularExpression(pattern: linePattern),
-              let handleRegex = try? NSRegularExpression(pattern: handlePattern) else { return [] }
+        guard let lineRegex = try? NSRegularExpression(pattern: linePattern) else { return [] }
 
         var candidates: [TaskTodoItem] = []
         var assignedCount = 0
 
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+        var markdown = MessageSyntax.Markdown()
+        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            guard let prose = markdown.prose(rawLine) else { continue }
+            // Mask literals for control recognition but keep filenames and snippets in titles.
+            let clean = prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard lineRegex.firstMatch(in: clean, range: NSRange(clean.startIndex..., in: clean)) != nil else { continue }
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
             let nsLine = line as NSString
             guard let m = lineRegex.firstMatch(in: line, range: NSRange(location: 0, length: nsLine.length)) else { continue }
@@ -271,16 +286,7 @@ enum ControlProtocolParser {
             guard !body.isEmpty else { continue }
 
             // Extract first known @handle mentioned on this numbered step
-            let nsBody = body as NSString
-            let hMatches = handleRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
-            var matchedHandle: String? = nil
-            for hm in hMatches {
-                let tok = nsBody.substring(with: hm.range(at: 1)).lowercased()
-                if knownHandles.contains(tok) {
-                    matchedHandle = tok
-                    break
-                }
-            }
+            let matchedHandle = MessageSyntax.planAssignee(in: body, handles: knownHandles)
             if matchedHandle != nil { assignedCount += 1 }
 
             // Strip markdown bold markers & tidy into a crisp 1-line step title

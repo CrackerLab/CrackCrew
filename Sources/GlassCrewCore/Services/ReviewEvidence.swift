@@ -58,7 +58,7 @@ struct ReviewEvidence {
                                   namedPaths: Self.explicitPaths(in: instruction))
         receipt = scope
         let requestedFollowUp = instruction.range(
-            of: #"再(?:次|复核|审查|审阅|检查|看)|第二轮|二轮复核|复审|复核上次|(?i:\bfollow[- ]up\b|\bsecond\s+review\b|\bre[- ]review\b)"#,
+            of: #"再(?:次|复核|审核|审查|审阅|检查|看)|第二轮|二轮复核|复审|复核上次|(?i:\bfollow[- ]up\b|\bsecond\s+review\b|\bre[- ]review\b)"#,
             options: .regularExpression
         ) != nil
         isFollowUp = room.messages.reversed().contains { message in

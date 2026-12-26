@@ -2,14 +2,63 @@ import AppKit
 import SwiftUI
 import GlassCrewCore
 
+struct RoomDeletionReview: Identifiable {
+    let id: UUID
+    let message: String
+    private let title: String
+    private let lastMessage: UUID?
+    private let count: Int
+    private let work: RoomWorkStatus
+    private let wasBusy: Bool
+    private let watchdog: Bool
+    private let hadDraft: Bool
+    private let review: WindowDraftReview
+
+    @MainActor init(room: TaskRoom, store: OrchestratorStore, review: WindowDraftReview) {
+        id = room.id
+        self.review = review
+        title = room.title
+        count = room.messages.count
+        lastMessage = room.messages.last?.id
+        work = store.workStatus(in: id)
+        wasBusy = store.isRoomBusy(id)
+        watchdog = room.watchdog?.isEnabled == true
+        hadDraft = review.hasDraft(in: id)
+        var warning = "将从应用中删除「\(room.title)」和 \(room.messages.count) 条消息。任务文件夹会保留。"
+        if hadDraft { warning += "\n这个任务还有未发送的草稿，删除后将一并丢弃。" }
+        if wasBusy || watchdog {
+            warning += "\n此任务的运行和定时监工会停止。"
+        }
+        message = warning
+    }
+
+    @MainActor func commit(in store: OrchestratorStore) {
+        guard let current = store.rooms.first(where: { $0.id == id }) else { return }
+        guard current.title == title, current.messages.count == count,
+              current.messages.last?.id == lastMessage, store.workStatus(in: id) == work,
+              wasBusy || !store.isRoomBusy(id), watchdog || current.watchdog?.isEnabled != true,
+              hadDraft || !review.hasDraft(in: id) else {
+            store.showToast("任务或草稿已变化，没有删除。请重新核对。")
+            return
+        }
+        store.deleteRoom(current)
+    }
+}
+
 struct RoomSidebarView: View {
     @ObservedObject var store: OrchestratorStore
+    let drafts: ComposerDrafts
+    let decisionDrafts: DecisionDrafts
+    let draftReview: WindowDraftReview
+    @State private var deletion: RoomDeletionReview?
     @Binding var showGalaxyView: Bool
     @Binding var showUsageView: Bool
     @Binding var showNewTaskCrewPopover: Bool
     @Binding var customNewTaskIds: Set<String>
     @Binding var showFreeNewTaskMembers: Bool
     let onOpenSettings: () -> Void
+    let onSwitchRoom: () -> Void
+    let onRename: (TaskRoom) -> Void
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -17,11 +66,9 @@ struct RoomSidebarView: View {
             // Split New Task Capsule: Left = instant default crew (<1ms); Right chevron = pick preset or custom crew!
             HStack(spacing: 0) {
                 Button {
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                        showGalaxyView = false
-                        showUsageView = false
-                        _ = store.createNewRoom(title: "新任务", seedWelcome: false)
-                    }
+                    showGalaxyView = false
+                    showUsageView = false
+                    _ = store.createNewRoom(title: "新任务", seedWelcome: false)
                 } label: {
                     HStack(spacing: 7) {
                         CrackerMiniGlyph()
@@ -30,7 +77,7 @@ struct RoomSidebarView: View {
                             .font(.system(size: 12.5, weight: .semibold))
                         Spacer()
                     }
-                    .foregroundColor(GlassTheme.textPrimary)
+                    .foregroundStyle(Color(white: scheme == .dark ? 0.91 : 0.18))
                     .padding(.leading, 11)
                     .padding(.trailing, 6)
                     .frame(height: 34)
@@ -38,6 +85,17 @@ struct RoomSidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .help("使用默认班底立即新建任务群")
+
+                Button(action: onSwitchRoom) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(Color(white: scheme == .dark ? 0.83 : 0.28))
+                        .frame(width: 31, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换任务")
+                .help("搜索任务、成员和草稿（⌘K）")
 
                 Rectangle()
                     .fill(GlassTheme.hairline(scheme))
@@ -50,7 +108,7 @@ struct RoomSidebarView: View {
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(GlassTheme.textSecondary)
+                        .foregroundStyle(Color(white: scheme == .dark ? 0.80 : 0.30))
                         .frame(width: 28, height: 34)
                         .contentShape(Rectangle())
                 }
@@ -75,33 +133,38 @@ struct RoomSidebarView: View {
             .padding(.horizontal, 12)
             .padding(.top, 48)
 
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(store.rooms) { room in
-                        SidebarRoomRow(
-                            room: room,
-                            isSelected: !showGalaxyView && !showUsageView && room.id == store.selectedRoomId,
-                            isRunning: store.isRoomBusy(room.id),
-                            hasWatchdog: room.watchdog?.isEnabled == true,
-                            timeLabel: shortDate(room.updatedAt),
-                            onSelect: {
-                                showGalaxyView = false
-                                showUsageView = false
-                                store.selectRoom(room.id)
-                            },
-                            onOpenFolder: {
-                                NSWorkspace.shared.open(WorkspaceManager.shared.roomDirectory(for: room))
-                            },
-                            onDelete: {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    store.deleteRoom(room)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(store.rooms) { room in
+                            SidebarRoomRow(
+                                room: room,
+                                isSelected: !showGalaxyView && !showUsageView && room.id == store.selectedRoomId,
+                                isRunning: store.isRoomBusy(room.id),
+                                hasDraft: room.id != store.selectedRoomId &&
+                                    (drafts.hasDraft(in: room.id) || decisionDrafts.hasDraft(in: room)),
+                                hasWatchdog: room.watchdog?.isEnabled == true,
+                                timeLabel: shortDate(room.updatedAt),
+                                onSelect: {
+                                    showGalaxyView = false
+                                    showUsageView = false
+                                    store.selectRoom(room.id)
+                                },
+                                onOpenFolder: { store.openRoomFolder(room.id) },
+                                onRename: { onRename(room) },
+                                onDelete: {
+                                    deletion = RoomDeletionReview(room: room, store: store, review: draftReview)
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 2)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 2)
+                .disableNativeScrollEdgeEffect()
+                .onChange(of: store.selectedRoomId, initial: true) { _, selected in
+                    if let selected { proxy.scrollTo(selected) }
+                }
             }
 
             Spacer(minLength: 4)
@@ -128,8 +191,9 @@ struct RoomSidebarView: View {
                             .font(.system(size: 12.5, weight: showUsageView ? .semibold : .regular))
                             .foregroundColor(showUsageView ? GlassTheme.textPrimary : GlassTheme.textSecondary)
                         Spacer()
-                        if store.todayTotalTokens > 0 {
-                            Text(UsageDashboardView.formatCompactTokens(store.todayTotalTokens))
+                        let total = store.todayTotalTokens
+                        if total > 0 {
+                            Text(UsageDashboardView.formatCompactTokens(total))
                                 .font(.system(size: 10.5).monospacedDigit())
                                 .foregroundColor(GlassTheme.textTertiary)
                         }
@@ -201,6 +265,15 @@ struct RoomSidebarView: View {
             }
         }
         .frame(width: 222)
+        .alert("删除任务群？", isPresented: Binding(
+            get: { deletion != nil },
+            set: { if !$0 { deletion = nil } }
+        ), presenting: deletion) { request in
+            Button("取消", role: .cancel) { deletion = nil }
+            Button("删除任务群", role: .destructive) { request.commit(in: store) }
+        } message: { request in
+            Text(request.message)
+        }
         .allowsWindowActivationEvents()
         .background(AdaptiveSidebarBackdrop(material: .sidebar).ignoresSafeArea())
         .overlay(
@@ -211,10 +284,21 @@ struct RoomSidebarView: View {
         )
     }
 
-    private func shortDate(_ date: Date) -> String {
+    @MainActor private static let todayTimeFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "MM/dd"
-        return f.string(from: date)
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    @MainActor private static let monthDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM/dd"
+        return f
+    }()
+
+    private func shortDate(_ date: Date) -> String {
+        let formatter = Calendar.current.isDateInToday(date) ? Self.todayTimeFormatter : Self.monthDayFormatter
+        return formatter.string(from: date)
     }
 }
 
@@ -222,10 +306,12 @@ private struct SidebarRoomRow: View {
     let room: TaskRoom
     let isSelected: Bool
     let isRunning: Bool
+    let hasDraft: Bool
     let hasWatchdog: Bool
     let timeLabel: String
     let onSelect: () -> Void
     let onOpenFolder: () -> Void
+    let onRename: () -> Void
     let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var scheme
@@ -246,9 +332,24 @@ private struct SidebarRoomRow: View {
                         .foregroundColor(isSelected ? GlassTheme.textPrimary : GlassTheme.textSecondary)
                         .lineLimit(1)
 
-                    Text(timeLabel)
-                        .font(.system(size: 10).monospacedDigit())
-                        .foregroundColor(GlassTheme.textTertiary)
+                    HStack(spacing: 6) {
+                        Text(timeLabel)
+                            .font(.system(size: 10.5).monospacedDigit())
+                            .foregroundColor(GlassTheme.detailText(scheme))
+                        if !isSelected && hasDraft {
+                            Text("草稿")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(GlassTheme.textSecondary)
+                                .help("这个窗口里有未发送的文字")
+                                .lineLimit(1)
+                        }
+                        if !isRunning, !room.openDecisionIDs.isEmpty {
+                            Text("等你决定")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(GlassTheme.actionText(scheme))
+                                .lineLimit(1)
+                        }
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -295,7 +396,9 @@ private struct SidebarRoomRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .help(room.title)
         .contextMenu {
+            Button("重命名任务…", action: onRename)
             Button("在访达中打开文件夹") {
                 onOpenFolder()
             }
@@ -326,29 +429,14 @@ private struct CrackerMiniGlyph: View {
 }
 
 private struct SidebarRunningSpinner: View {
-    @State private var angle: Double = 0
-
     var body: some View {
         ZStack {
             Circle()
                 .stroke(GlassTheme.textTertiary.opacity(0.28), lineWidth: 1.6)
-            Circle()
-                .trim(from: 0, to: 0.34)
-                .stroke(
-                    GlassTheme.appleBlue,
-                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
-                )
-                .rotationEffect(.degrees(angle))
+            ActivityIndicator(style: .running, color: GlassTheme.appleBlue)
         }
         .frame(width: 12, height: 12)
-        .onAppear {
-            angle = 0
-            withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
-                angle = 360
-            }
-        }
-        .onDisappear {
-            angle = 0
-        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("任务进行中")
     }
 }

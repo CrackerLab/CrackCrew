@@ -80,12 +80,11 @@ struct WatchdogBannerView: View {
 
             Text(elapsedText(since: review.startedAt, now: now))
                 .font(.system(size: 11).monospacedDigit())
-                .foregroundColor(GlassTheme.textTertiary)
+                .foregroundColor(GlassTheme.textSecondary)
                 .padding(.leading, 2)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 7)
-        .overlay(AppleShimmerOverlay())
         .liquidGlassCapsule(interactive: false, tint: review.accent.color)
     }
 
@@ -140,10 +139,11 @@ struct WatchdogBannerView: View {
         let targetName = store.agents.first(where: { $0.id == wd.targetAgentId })?.name ?? wd.targetAgentId
         let supName = store.agents.first(where: { $0.id == wd.supervisorAgentId })?.name ?? wd.supervisorAgentId
 
+        let waiting = !room.openDecisionIDs.isEmpty
         return HStack(spacing: 8) {
             AppleStatusDot(color: GlassTheme.appleOrange, isActive: true, size: 6)
 
-            Text("监工中")
+            Text(waiting ? "等你决定，巡检暂停" : "监工中")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(GlassTheme.textPrimary)
 
@@ -151,7 +151,7 @@ struct WatchdogBannerView: View {
                 .font(.system(size: 11.5))
                 .foregroundColor(GlassTheme.textSecondary)
 
-            if let next = wd.nextCheckAt {
+            if !waiting, let next = wd.nextCheckAt {
                 Text("·")
                     .foregroundColor(GlassTheme.textTertiary)
                 Text("下次 \(countdownText(to: next, now: now))")
@@ -181,6 +181,7 @@ struct WatchdogBannerView: View {
                     .background(Capsule().fill(GlassTheme.subtlePillFill(scheme)))
             }
             .buttonStyle(.plain)
+            .disabled(waiting)
 
             Button {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {

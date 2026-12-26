@@ -2,53 +2,153 @@ import AppKit
 import SwiftUI
 import GlassCrewCore
 
+@MainActor
+final class ComposerDrafts {
+    @MainActor final class Draft: ObservableObject, ComposerTextSource {
+        weak var coordinator: ComposerTextView.Coordinator?
+        // The native editor already draws the glyphs. Keep the actual string current
+        // synchronously, but only rebuild the controls when something visible changes.
+        private var buffer = ""
+        private(set) var hasInput = false
+        private(set) var query: String?
+        private(set) var caret = ComposerCaret.end
+        private var maxCandidateLength: Int?
+        @Published var mentionIndex = 0
+        @Published var dismissedAt: String?
+        @Published var dismissedRejection: UUID?
+
+        var text: String {
+            get { buffer }
+            set {
+                guard !ComposerTextView.identical(newValue, buffer) else { return }
+                let attached = coordinator
+                let resize = attached?.needsResize(from: buffer, to: newValue, external: true) ?? true
+                receive(newValue, needsLayout: resize)
+                // Programmatic changes and native edits must agree even inside
+                // the same event cycle, before SwiftUI's next update.
+                attached?.applyExternalText(measured: true)
+            }
+        }
+
+        func setCandidateLimit(_ limit: Int) {
+            guard limit != maxCandidateLength else { return }
+            maxCandidateLength = limit
+            let updated = caret.query(in: buffer, limit: limit)
+            if updated != query {
+                objectWillChange.send()
+                query = updated
+            }
+        }
+
+        func moveCaret(to position: ComposerCaret) {
+            guard position != caret else { return }
+            caret = position
+            let next = position.query(in: buffer, limit: maxCandidateLength)
+            if next != query {
+                objectWillChange.send()
+                query = next
+            }
+            if dismissedAt != nil { dismissedAt = nil }
+            if mentionIndex != 0 { mentionIndex = 0 }
+        }
+
+        func receive(_ value: String, needsLayout: Bool, caret: ComposerCaret = .end) {
+            let enabled = value.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+            let completion = caret.query(in: value, limit: maxCandidateLength)
+            let resetSelection = completion != query && mentionIndex != 0
+            if needsLayout || value.isEmpty != buffer.isEmpty || enabled != hasInput
+                || completion != query {
+                objectWillChange.send()
+            }
+            self.caret = caret
+            buffer = value
+            hasInput = enabled
+            query = completion
+            if dismissedAt != nil { dismissedAt = nil }
+            if resetSelection { mentionIndex = 0 }
+        }
+    }
+
+    private var values: [UUID: Draft] = [:]
+
+    func draft(for roomID: UUID) -> Draft {
+        if let current = values[roomID] { return current }
+        let created = Draft()
+        values[roomID] = created
+        return created
+    }
+
+    // Fetch when leaving the room, without observing every keystroke in the sidebar.
+    func hasDraft(in roomID: UUID) -> Bool { values[roomID]?.hasInput == true }
+
+    var unsentRooms: Set<UUID> {
+        Set(values.compactMap { id, draft in
+            draft.hasInput || draft.coordinator?.editor?.hasMarkedText() == true ? id : nil
+        })
+    }
+
+    func keep(_ ids: Set<UUID>) {
+        values = values.filter { ids.contains($0.key) }
+    }
+}
+
 struct MessageComposerView: View {
     @ObservedObject var store: OrchestratorStore
-    @Binding var inputText: String
-    @Binding var mentionSelectedIndex: Int
-    @Binding var mentionDismissedAtText: String?
+    let roomID: UUID
+    @State private var confirmation: ComposerSendReview?
+    // Late IME commits keep the original room's draft, even after a switch.
+    @ObservedObject var draft: ComposerDrafts.Draft
+    private var inputText: String {
+        get { draft.text }
+        nonmutating set { draft.text = newValue }
+    }
     @Binding var showPermissionPopover: Bool
     let activeOrchestratorName: String
     @Environment(\.colorScheme) private var scheme
 
-    private var trimmedInput: String {
-        inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Resolve the tone before the glass material applies its own vibrancy.
+    // Semantic secondary ink can otherwise disappear in the opposite appearance.
+    private var controlInk: Color { Color(white: scheme == .dark ? 0.83 : 0.28) }
+    private var hasInput: Bool { draft.hasInput }
+
+    private var candidateLimit: Int {
+        // The number of bytes is a conservative upper bound for the scalar count.
+        // Keep headroom for canonical equivalence and very long custom names.
+        store.currentRoomMembers.reduce(64) {
+            max($0, $1.handle.lowercased().utf8.count, $1.name.lowercased().utf8.count)
+        }
     }
 
     private var activeMentionQuery: String? {
-        if mentionDismissedAtText == inputText { return nil }
-        guard let atIdx = inputText.lastIndex(of: "@") else { return nil }
-        let after = String(inputText[inputText.index(after: atIdx)...])
-        if after.contains(" ") || after.contains("\n") { return nil }
-        if atIdx > inputText.startIndex {
-            let prev = inputText[inputText.index(before: atIdx)]
-            // Only ignore ASCII alphanumeric prefixes (e.g. email@domain.com); allow CJK characters like "让@"
-            if prev.isASCII && (prev.isLetter || prev.isNumber) { return nil }
-        }
-        return after.lowercased()
+        if draft.dismissedAt == inputText { return nil }
+        return draft.query
     }
 
     private var mentionCandidates: [AgentConfig] {
         guard let q = activeMentionQuery else { return [] }
-        let roomCrew = store.currentRoomMembers
-        if q.isEmpty { return roomCrew }
-        return roomCrew.filter {
-            $0.handle.lowercased().contains(q) || $0.name.lowercased().contains(q)
-        }
+        return ComposerMentions.candidates(in: store.currentRoomMembers, matching: q)
     }
 
     var body: some View {
+        let mentionCandidates = self.mentionCandidates
+        let hasInput = self.hasInput
+        let work = store.workStatus(in: roomID)
+        let hold = store.inputHoldReason(in: roomID)
+        let needsMember = store.currentRoomMembers.isEmpty
+        let canSend = hasInput && hold == nil && store.canModifyData && !needsMember
         let contextMetrics = store.currentRoomContextMetrics
         let showContextPill = contextMetrics.shouldSurfaceHint || store.isCompressingContext
 
         return VStack(alignment: .leading, spacing: 8) {
+            if let rejection = store.latestCodexRejection, rejection.roomID == roomID,
+               rejection.id != draft.dismissedRejection, store.blockedCodexMember == nil {
+                CodexRecoveryView(store: store, failure: rejection, draft: draft)
+            }
             // Implicit Context Compression Micro-Pill: 0px hidden on short chats; surfaces only when context grows heavy
             if showContextPill && mentionCandidates.isEmpty {
                 HStack {
                     Spacer()
-                    Button {
-                        store.compressCurrentRoomContext()
-                    } label: {
+                    CompressionButton(store: store) {
                         HStack(spacing: 6) {
                             if store.isCompressingContext {
                                 ProgressView()
@@ -66,7 +166,7 @@ struct MessageComposerView: View {
                                     .foregroundColor(GlassTheme.textSecondary)
                                 Text("·")
                                     .foregroundColor(GlassTheme.textTertiary)
-                                Text("一键压缩")
+                                Text("预览压缩")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundColor(GlassTheme.appleBlue)
                             }
@@ -83,41 +183,22 @@ struct MessageComposerView: View {
             }
 
             if !mentionCandidates.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(mentionCandidates.enumerated()), id: \.element.id) { idx, agent in
-                        let isHighlighted = idx == min(mentionSelectedIndex, mentionCandidates.count - 1)
-                        Button {
-                            insertMention(agent)
-                        } label: {
-                            HStack(spacing: 9) {
-                                ModelBrandAvatarView(agent: agent, fallbackName: agent.name, size: 20)
-
-                                Text(agent.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundColor(GlassTheme.textPrimary)
-
-                                Text("@\(agent.handle)")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(GlassTheme.textTertiary)
-
-                                Spacer(minLength: 10)
-
-                                Text(agent.roleSummary)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(GlassTheme.textTertiary)
-                                    .lineLimit(1)
+                Group {
+                    if mentionCandidates.count <= 4 {
+                        mentionRows(mentionCandidates)
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                mentionRows(mentionCandidates)
+                                    .padding(.trailing, 6)
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isHighlighted ? GlassTheme.sidebarRowSelectedFill(scheme) : Color.clear)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { hovering in
-                            if hovering { mentionSelectedIndex = idx }
+                            .frame(height: 142)
+                            .onChange(of: draft.mentionIndex, initial: true) { _, index in
+                                proxy.scrollTo(index)
+                            }
+                            .onChange(of: draft.query) { _, _ in
+                                proxy.scrollTo(0, anchor: .top)
+                            }
                         }
                     }
                 }
@@ -133,78 +214,34 @@ struct MessageComposerView: View {
                 } label: {
                     Image(systemName: "paperclip")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(GlassTheme.textSecondary)
+                        .foregroundStyle(controlInk)
                         .frame(width: 32, height: 32)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("添加参考文件")
                 .help("添加参考文件到当前任务共享区")
 
-                TextField(
-                    "给总控 \(activeOrchestratorName) 发消息，或键入 @ 指定协作",
-                    text: $inputText,
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 13.5))
-                .foregroundColor(GlassTheme.textPrimary)
-                .lineLimit(1...6)
-                .padding(.vertical, 7)
-                .onKeyPress(.upArrow) {
-                    guard !mentionCandidates.isEmpty else { return .ignored }
-                    mentionSelectedIndex = (mentionSelectedIndex - 1 + mentionCandidates.count) % mentionCandidates.count
-                    return .handled
-                }
-                .onKeyPress(.downArrow) {
-                    guard !mentionCandidates.isEmpty else { return .ignored }
-                    mentionSelectedIndex = (mentionSelectedIndex + 1) % mentionCandidates.count
-                    return .handled
-                }
-                .onKeyPress(.tab) {
-                    guard !mentionCandidates.isEmpty else { return .ignored }
-                    let safeIdx = min(max(0, mentionSelectedIndex), mentionCandidates.count - 1)
-                    insertMention(mentionCandidates[safeIdx])
-                    return .handled
-                }
-                .onKeyPress(.escape) {
-                    guard !mentionCandidates.isEmpty else { return .ignored }
-                    mentionDismissedAtText = inputText
-                    return .handled
-                }
-                .onSubmit {
-                    if !mentionCandidates.isEmpty {
-                        let safeIdx = min(max(0, mentionSelectedIndex), mentionCandidates.count - 1)
-                        insertMention(mentionCandidates[safeIdx])
-                    } else {
-                        submitInput()
-                    }
-                }
-
-                if store.anyAgentBusyInCurrentRoom {
-                    Button {
-                        store.stopCurrentRoomRuns()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 9))
-                            Text("停止")
-                                .font(.system(size: 11.5, weight: .medium))
+                let prompt = needsMember ? "可以先写草稿，添加成员后再发送" : "发给「\(activeOrchestratorName)」，或用 @ 指定成员"
+                ComposerTextView(text: $draft.text, placeholder: prompt,
+                                 source: draft,
+                                 command: handleEditorCommand)
+                    .overlay(alignment: .topLeading) {
+                        if inputText.isEmpty {
+                            Text(prompt)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Color(white: scheme == .dark ? 0.68 : 0.42))
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
                         }
-                        .foregroundColor(GlassTheme.appleRed)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule()
-                                .fill(GlassTheme.appleRed.opacity(0.14))
-                                .overlay {
-                                    Capsule().strokeBorder(GlassTheme.appleRed.opacity(0.26), lineWidth: 0.5)
-                                        .allowsHitTesting(false)
-                                }
-                        )
-                        .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .transition(.scale(scale: 0.9).combined(with: .opacity))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+
+                if work.isActive {
+                    StopWorkButton(store: store, roomID: roomID, work: work)
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
                 }
 
                 // Subtle 3-Tier Sandbox & Permission Mode Pill (Safe / Auto / Turbo)
@@ -220,7 +257,7 @@ struct MessageComposerView: View {
                             .font(.system(size: 8, weight: .semibold))
                             .opacity(0.65)
                     }
-                    .foregroundColor(PermissionModePopover.tint(for: store.permissionMode))
+                    .foregroundStyle(store.permissionMode == .safe ? controlInk : PermissionModePopover.tint(for: store.permissionMode))
                     .padding(.horizontal, 9)
                     .frame(height: 28)
                     .background(
@@ -234,6 +271,7 @@ struct MessageComposerView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, 2)
+                .accessibilityLabel("当前权限为\(store.permissionMode.shortTitle)，更改权限")
                 .help("切换执行权限与安全沙盒（\(store.permissionMode.badgeSubtitle)）")
                 .popover(isPresented: $showPermissionPopover, arrowEdge: .top) {
                     PermissionModePopover(selectedMode: store.permissionMode) { mode in
@@ -247,11 +285,11 @@ struct MessageComposerView: View {
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(trimmedInput.isEmpty ? GlassTheme.textTertiary : .white)
+                        .foregroundStyle(!canSend ? controlInk.opacity(0.6) : .white)
                         .frame(width: 30, height: 30)
                         .background(
                             Circle().fill(
-                                trimmedInput.isEmpty
+                                !canSend
                                     ? GlassTheme.subtlePillFill(scheme)
                                     : GlassTheme.userBubbleBlue(scheme)
                             )
@@ -259,7 +297,9 @@ struct MessageComposerView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(trimmedInput.isEmpty)
+                .accessibilityLabel(work.isActive ? "加入队列" : "发送消息")
+                .help(hold ?? (needsMember ? "请先添加或启用一位成员" : (work.isActive ? "加入队列，当前请求结束后按顺序发送" : "发送消息")))
+                .disabled(!canSend)
                 .padding(.bottom, 1)
             }
             .padding(.horizontal, 12)
@@ -267,35 +307,116 @@ struct MessageComposerView: View {
             .liquidGlassCard(cornerRadius: 24, interactive: false)
             .allowsWindowActivationEvents()
         }
+        .frame(maxWidth: 920)
         .frame(maxWidth: .infinity)
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: mentionCandidates.count)
-        .onChange(of: inputText) { _, newValue in
-            if mentionDismissedAtText != newValue {
-                mentionDismissedAtText = nil
+        .alert(confirmation?.title ?? "确认发送", isPresented: Binding(
+            get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+        ), presenting: confirmation) { request in
+            Button("返回", role: .cancel) {}
+            Button(request.action) {
+                guard request.isCurrent(in: store, draft: draft) else {
+                    store.showToast("问题、草稿或发送设置已变化，请重新核对。")
+                    return
+                }
+                sendDraft()
             }
-            if mentionSelectedIndex >= mentionCandidates.count {
-                mentionSelectedIndex = 0
+        } message: { request in
+            Text(request.detail)
+        }
+        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: mentionCandidates.count)
+        .onChange(of: candidateLimit, initial: true) { _, limit in
+            draft.setCandidateLimit(limit)
+        }
+        .onChange(of: mentionCandidates.count) { _, count in
+            if draft.mentionIndex != 0 && draft.mentionIndex >= count { draft.mentionIndex = 0 }
+        }
+    }
+
+    private func mentionRows(_ candidates: [AgentConfig]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(candidates.enumerated()), id: \.element.id) { idx, agent in
+                let isHighlighted = idx == min(draft.mentionIndex, candidates.count - 1)
+                Button {
+                    insertMention(agent)
+                } label: {
+                    HStack(spacing: 9) {
+                        ModelBrandAvatarView(agent: agent, fallbackName: agent.name, size: 20)
+
+                        Text(agent.name)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(GlassTheme.textPrimary)
+
+                        Text("@\(agent.handle)")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(GlassTheme.detailText(scheme))
+
+                        Spacer(minLength: 10)
+
+                        Text(agent.roleSummary)
+                            .font(.system(size: 11))
+                            .foregroundColor(GlassTheme.detailText(scheme))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isHighlighted ? GlassTheme.sidebarRowSelectedFill(scheme) : Color.clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+                .id(idx)
+                .onHover { hovering in
+                    if hovering && candidates.count <= 4 { draft.mentionIndex = idx }
+                }
             }
         }
+    }
+
+    private func handleEditorCommand(_ command: ComposerTextView.Command) -> Bool {
+        guard store.currentRoom?.id == roomID else { return false }
+        let candidates = mentionCandidates
+        if candidates.isEmpty {
+            guard command == .submit else { return false }
+            submitInput()
+            return true
+        }
+        switch command {
+        case .up: draft.mentionIndex = (draft.mentionIndex - 1 + candidates.count) % candidates.count
+        case .down: draft.mentionIndex = (draft.mentionIndex + 1) % candidates.count
+        case .dismiss: draft.dismissedAt = inputText
+        case .submit, .acceptMention:
+            insertMention(candidates[min(max(0, draft.mentionIndex), candidates.count - 1)])
+        }
+        return true
     }
 
     private func submitInput() {
-        let text = trimmedInput
-        guard store.canModifyData, !text.isEmpty else { return }
+        guard store.currentRoom?.id == roomID, hasInput, draft.coordinator?.editor?.hasMarkedText() != true else { return }
+        if let hold = store.inputHoldReason(in: roomID) {
+            store.showToast(hold + "。草稿已保留。")
+            return
+        }
+        if let review = ComposerSendReview(store: store, text: inputText) {
+            confirmation = review
+            return
+        }
+        sendDraft()
+    }
+
+    private func sendDraft() {
+        guard store.currentRoom?.id == roomID, draft.coordinator?.editor?.hasMarkedText() != true,
+              store.sendUserMessage(inputText) else { return }
         inputText = ""
-        mentionDismissedAtText = nil
-        mentionSelectedIndex = 0
-        store.sendUserMessage(text)
+        draft.dismissedAt = nil
+        draft.mentionIndex = 0
     }
 
     private func insertMention(_ agent: AgentConfig) {
-        if let atIdx = inputText.lastIndex(of: "@") {
-            inputText = String(inputText[..<atIdx]) + "@\(agent.handle) "
-        } else {
-            inputText += "@\(agent.handle) "
-        }
-        mentionSelectedIndex = 0
-        mentionDismissedAtText = nil
+        guard store.currentRoom?.id == roomID, mentionCandidates.contains(agent) else { return }
+        draft.completeMention(with: agent.handle)
     }
 
     private func pickFilesToAttach() {
@@ -305,7 +426,57 @@ struct MessageComposerView: View {
         panel.canChooseFiles = true
         panel.prompt = "共享给群内 AI"
         if panel.runModal() == .OK {
-            store.attachFiles(panel.urls)
+            store.attachFiles(panel.urls, roomId: roomID)
         }
+    }
+}
+
+/// One confirmation for both fan-out and replacing unanswered questions.
+/// Re-read the roster and permission at the click, since a sheet can outlive a turn.
+@MainActor
+struct ComposerSendReview {
+    private let roomID: UUID
+    private let text: String
+    private let recipients: [AgentConfig]
+    private let leader: AgentConfig?
+    private let permission: ExecutionPermissionMode
+    private let pending: Set<UUID>
+    private let broadcast: Bool
+
+    init?(store: OrchestratorStore, text: String) {
+        guard let room = store.currentRoom else { return nil }
+        let crew = store.currentRoomMembers
+        let all = crew.count > 1 && MessageSyntax.requestsBroadcast(text)
+        let ids = room.openDecisionIDs
+        guard all || !ids.isEmpty else { return nil }
+        roomID = room.id
+        self.text = text
+        recipients = crew
+        leader = store.activeOrchestrator
+        permission = store.permissionMode
+        pending = ids
+        broadcast = all
+    }
+
+    var title: String { pending.isEmpty ? "确认发送给本群全体成员？" : "还有 \(pending.count) 个问题等你决定" }
+    var action: String { broadcast ? "发送给 \(recipients.count) 位成员" : "继续发送" }
+    var detail: String {
+        var parts: [String] = []
+        if !pending.isEmpty {
+            parts.append("收到首位成员的成功回复后，之前的待答问题会关闭，未发送的选项和备注会清除。返回可先处理这些问题。")
+        }
+        if broadcast {
+            let names = recipients.map { "@\($0.handle)" }.joined(separator: "、")
+            parts.append("收件人共 \(recipients.count) 位，\(names)。每位成员都可能消耗模型额度。")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    func isCurrent(in store: OrchestratorStore, draft: ComposerDrafts.Draft) -> Bool {
+        guard let room = store.currentRoom else { return false }
+        return room.id == roomID && room.openDecisionIDs == pending
+            && store.permissionMode == permission && store.currentRoomMembers == recipients
+            && leader == store.activeOrchestrator && ComposerTextView.identical(text, draft.text)
+            && draft.coordinator?.editor?.hasMarkedText() != true
     }
 }

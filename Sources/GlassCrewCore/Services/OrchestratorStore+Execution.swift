@@ -3,46 +3,77 @@ import Foundation
 extension OrchestratorStore {
     // MARK: - Sending Messages, Explicit Review Detection & @Mention / Auto-Relay Routing
 
-    public func sendUserMessage(_ rawText: String) {
+    @discardableResult
+    public func sendUserMessage(_ rawText: String) -> Bool {
         sendUserMessage(rawText, todoAssignment: nil)
     }
 
-    public func sendUserMessage(_ rawText: String, todoAssignment: (UUID, AgentConfig)?) {
-        guard canModifyData else { return }
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let idx = currentRoomIndex else { return }
+    @discardableResult
+    public func sendUserMessage(_ rawText: String, todoAssignment: (UUID, AgentConfig)?) -> Bool {
+        guard canModifyData else { return false }
+        let trimmed = rawText.trimmingCharacters(in: .newlines)
+        guard !trimmed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let idx = currentRoomIndex else { return false }
 
-        // Auto-title fresh rooms from first user message
-        if rooms[idx].title == "新任务" || rooms[idx].title == "欢迎工作台" {
-            let cleanTitle = trimmed
-                .replacingOccurrences(of: #"@\S+"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanTitle.isEmpty {
-                rooms[idx].title = String(cleanTitle.prefix(16))
+        if let hold = inputHoldReason(in: rooms[idx].id) {
+            showToast(hold + "。草稿已保留。")
+            return false
+        }
+        let roster = members(in: rooms[idx])
+        guard !roster.isEmpty else {
+            showToast("本群没有可用成员，请先启用或邀请成员。草稿已保留。")
+            return false
+        }
+        let mentionedAgents: [AgentConfig]
+        if let todoAssignment {
+            mentionedAgents = [todoAssignment.1]
+        } else {
+            let routing = MessageSyntax.route(trimmed, candidates: agents, broadcast: roster, includeDisabled: true)
+            if let warning = routing.warning {
+                showToast(warning)
+                return false
             }
+            mentionedAgents = routing.agents
+        }
+        // A mention does not implicitly change the room's sharing scope.
+        if let outside = mentionedAgents.first(where: { target in !roster.contains { $0.id == target.id } }) {
+            showToast("请先启用 @\(outside.handle) 并确认已加入本群，再发送消息。")
+            return false
         }
 
-        let userMsg = ChatMessage(
+        // Resolve the actual recipients before making any persistent changes.
+        // In a review the second mention is usually the subject, not a recipient.
+        let roomId = rooms[idx].id
+        let proposal = todoAssignment == nil ? WatchdogService.detectWatchdogProposal(
+            in: trimmed, roomId: roomId, agents: roster
+        ) : nil
+        let supervisorTarget = proposal.flatMap { item in roster.first { $0.id == item.targetAgentId } }
+        let review = todoAssignment == nil && supervisorTarget == nil && !MessageSyntax.requestsBroadcast(trimmed)
+            ? WatchdogService.detectExplicitReview(in: trimmed, mentionedAgents: mentionedAgents,
+                                                   allAgents: roster, recentMessages: rooms[idx].messages) : nil
+        let targets = mentionedAgents.isEmpty ? [activeOrchestrator ?? roster[0]] : mentionedAgents
+        let actual = (supervisorTarget ?? review?.supervisor).map { [$0] } ?? targets
+        guard checkCodexRecipients(actual, in: roomId) else { return false }
+
+        var userMsg = ChatMessage(
             senderType: .user,
             agentId: nil,
             senderName: "我",
-            content: trimmed
+            content: trimmed,
+            awaitingDispatch: true
         )
+        if runningJobs[roomId]?.chain.userMessageID != nil || roomJobs.contains(where: {
+            $0.roomId == roomId && $0.chain.userMessageID != nil
+        }) {
+            userMsg.supersededWhenQueued = rooms[idx].openDecisions.map(\.id)
+        }
         rooms[idx].messages.append(userMsg)
         rooms[idx].updatedAt = Date()
-        persistImmediatelyAsync()
 
-        let roomId = rooms[idx].id
-
-        // 1. Implicit Watchdog setup from natural chat (e.g. "@neon 做项目；@gpt 每隔1小时检查死循环")
-        if todoAssignment == nil, let proposal = WatchdogService.detectWatchdogProposal(
-            in: trimmed,
-            roomId: roomId,
-            agents: agents
-        ) {
+        if let proposal {
             watchdogProposals[roomId] = proposal
-            if let target = agents.first(where: { $0.id == proposal.targetAgentId }) {
-                enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
+            if let target = supervisorTarget {
+                enqueueRoomJob(roomId, userMessageID: userMsg.id, recipients: [target],
+                               proposalID: proposal.id) { [self] chain in
                     await executeTurn(
                         roomId: roomId,
                         agent: target,
@@ -53,21 +84,13 @@ extension OrchestratorStore {
                         chain: chain
                     )
                 }
-                return
+                return true
             }
         }
 
-        // 2. Parse explicit @mentions
-        let mentionedAgents = todoAssignment.map { [$0.1] } ?? ControlProtocolParser.mentionedAgents(in: trimmed, candidates: agents, broadcast: currentRoomMembers)
-
-        // 3. Detect explicit review/audit prompt (e.g. "@gpt 审查 @neon" / "@gpt 帮我检查")
+        // 2. Detect explicit review/audit prompt (e.g. "@gpt 审查 @neon" / "@gpt 帮我检查")
         //    Routes to the reviewing supervisor and activates the implicit Dynamic Island review pill!
-        if todoAssignment == nil, let explicitReview = WatchdogService.detectExplicitReview(
-            in: trimmed,
-            mentionedAgents: mentionedAgents,
-            allAgents: agents,
-            recentMessages: rooms[idx].messages
-        ) {
+        if let explicitReview = review {
             let reviewState = ActiveReviewState(
                 roomId: roomId,
                 kind: .explicitReview,
@@ -78,7 +101,7 @@ extension OrchestratorStore {
                 accent: explicitReview.supervisor.accent,
                 stageLabel: "正在审阅改动与输出"
             )
-            enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
+            enqueueRoomJob(roomId, userMessageID: userMsg.id, recipients: [explicitReview.supervisor]) { [self] chain in
                 await executeTurn(
                     roomId: roomId,
                     agent: explicitReview.supervisor,
@@ -89,30 +112,10 @@ extension OrchestratorStore {
                     chain: chain
                 )
             }
-            return
+            return true
         }
 
-        // 4. Explicit assignments stay fixed; a message to the room follows its lead when dispatched.
-        guard !mentionedAgents.isEmpty || orchestrator(in: rooms[idx]) != nil else {
-            showToast("请先启用至少一位 AI 成员")
-            return
-        }
-        if !mentionedAgents.isEmpty {
-            // Ensure explicitly @mentioned agents are registered in this room's visible roster
-            var currentIds = members(in: rooms[idx]).map(\.id)
-            var rosterChanged = false
-            for t in mentionedAgents where !currentIds.contains(t.id) {
-                currentIds.append(t.id)
-                rosterChanged = true
-            }
-            if rosterChanged {
-                rooms[idx].memberIds = currentIds
-                pinRoomOrchestrator(at: idx)
-                persistImmediatelyAsync()
-            }
-        }
-
-        // 5. If user explicitly sent a numbered multi-step assignment with >=2 known @handles,
+        // 3. If user explicitly sent a numbered multi-step assignment with >=2 known @handles,
         //    populate the floating Todo board immediately (instead of waiting for a later orchestrator turn).
         if todoAssignment == nil {
             let existingTodos = rooms[idx].todos ?? []
@@ -121,26 +124,24 @@ extension OrchestratorStore {
                 let rosterHandles = Set(members(in: rooms[idx]).map { $0.handle.lowercased() })
                 let userPlan = ControlProtocolParser.extractNaturalNumberedPlan(from: trimmed, knownHandles: rosterHandles)
                 if userPlan.count >= 2 {
+                    proposedPlans[roomId] = ProposedPlan(request: userMsg.id, previous: rooms[idx].todos, proposed: userPlan)
                     rooms[idx].todos = userPlan
-                    persistImmediatelyAsync()
-                    queueTodoMirror(userPlan, room: rooms[idx])
                 }
             }
         }
 
-        enqueueRoomJob(roomId, userMessageID: userMsg.id) { [self] chain in
-            let targets: [AgentConfig]
-            if mentionedAgents.isEmpty {
-                guard let room = rooms.first(where: { $0.id == roomId }),
-                      let leader = orchestrator(in: room) else {
-                    showToast("请先启用至少一位 AI 成员")
-                    return
-                }
-                targets = [leader]
-            } else {
-                targets = mentionedAgents
+        enqueueRoomJob(roomId, userMessageID: userMsg.id, recipients: targets) { [self] chain in
+            // Only unaddressed requests track a lead change, within the original room and roster.
+            var dispatchTargets = targets
+            if mentionedAgents.isEmpty, let index = rooms.firstIndex(where: { $0.id == roomId }),
+               let leader = orchestrator(in: rooms[index]), leader.id != targets.first?.id,
+               let original = targets.first, canDispatch(to: original.id, in: rooms[index], chain: chain),
+               canDispatch(to: leader.id, in: rooms[index], chain: chain),
+               let user = chain.locateUserMessage(in: rooms[index].messages) {
+                dispatchTargets = [leader]
+                rooms[index].messages[user].deliveries = [DeliveryReceipt(leader)]
             }
-            for target in targets {
+            for target in dispatchTargets {
                 if chain.cancelled { break }
                 // Deduplicate: if an earlier agent already handed off to this target via [[NEXT]] relay,
                 // never re-run the same target a second time for the same user message!
@@ -157,6 +158,7 @@ extension OrchestratorStore {
                 )
             }
         }
+        return true
     }
 
     public func stopCurrentRoomRuns() {
@@ -166,10 +168,14 @@ extension OrchestratorStore {
     }
 
     func cancelAllRuns(in roomId: UUID, includeFileJobs: Bool = false) {
+        let dropped = roomJobs.filter { $0.roomId == roomId && ($0.canStop || includeFileJobs) }
+        for job in dropped { withdraw(job) }
         roomJobs.removeAll { $0.roomId == roomId && ($0.canStop || includeFileJobs) }
+        if !dropped.isEmpty { persistImmediatelyAsync() }
         if let job = runningJobs[roomId], job.canStop || includeFileJobs {
             job.chain.cancelled = true
         }
+        for live in liveMessages.values where live.roomId == roomId { live.stopTyping(cancelled: true) }
         for handle in activeHandles.values where handle.roomId == roomId {
             handle.cancel()
         }
@@ -178,6 +184,51 @@ extension OrchestratorStore {
     }
 
     // MARK: - Core Agent Execution + Explicit [[NEXT: @handle | ...]] Relay
+
+    func canDispatch(to agentID: String, in room: TaskRoom, chain: RunChain) -> Bool {
+        guard Set(room.recallSourceIDs ?? []) == chain.recallSources,
+              let revision = chain.memberRevisions[agentID],
+              revision == configurationRevisions[agentID, default: 0] else { return false }
+        return members(in: room).contains { $0.id == agentID }
+    }
+
+    @discardableResult
+    func finishUnsentJob(_ job: RoomJob) -> Bool {
+        guard job.chain.userMessageID != nil,
+              let index = rooms.firstIndex(where: { $0.id == job.roomId }),
+              let user = job.chain.locateUserMessage(in: rooms[index].messages) else { return false }
+        let request = rooms[index].messages[user]
+        var changed = false
+        if let plan = proposedPlans[job.roomId], plan.request == request.id {
+            proposedPlans[job.roomId] = nil
+            if !request.hasSuccessfulDelivery, rooms[index].todos == plan.proposed {
+                rooms[index].todos = plan.previous
+                changed = true
+            }
+        }
+        if request.awaitingDispatch == true || request.deliveries?.contains(where: { $0.phase == .queued }) == true {
+            rooms[index].messages[user].closeOutstandingDeliveries(reopening: false)
+            changed = true
+        }
+        return changed
+    }
+
+    private func recordDelivery(_ phase: DeliveryReceipt.Phase, for agent: AgentConfig,
+                                at index: Int, chain: RunChain) {
+        guard let user = chain.locateUserMessage(in: rooms[index].messages) else { return }
+        rooms[index].messages[user].updateDelivery(agent, phase)
+        guard phase == .succeeded else { return }
+        if rooms[index].hasAutoTitled != true,
+           let title = Self.localTitle(for: rooms[index].title, input: rooms[index].messages[user].content) {
+            rooms[index].title = title
+            rooms[index].hasAutoTitled = true
+        }
+        let id = rooms[index].id
+        if let plan = proposedPlans[id], plan.request == chain.userMessageID {
+            proposedPlans[id] = nil
+            if rooms[index].todos == plan.proposed { queueTodoMirror(plan.proposed, room: rooms[index]) }
+        }
+    }
 
     func executeTurn(
         roomId: UUID,
@@ -192,13 +243,21 @@ extension OrchestratorStore {
         reviewSourceReplyID: UUID? = nil
     ) async {
         guard canModifyData, !chain.cancelled, await workspace.flushChatBeforeRunning(),
-              canModifyData, !chain.cancelled, let rIdx = rooms.firstIndex(where: { $0.id == roomId }),
-              let agent = agents.first(where: { $0.id == requestedAgent.id && $0.isEnabled }) else { return }
+              canModifyData, !chain.cancelled, let rIdx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
         let queuedRequestIndex = chain.locateUserMessage(in: rooms[rIdx].messages)
         guard chain.userMessageID == nil || queuedRequestIndex != nil else { return }
-        chain.visitedAgentIds.insert(agent.id)
+        let refusal = "未发送给 @\(requestedAgent.handle)。成员、配置或引用范围已变更，请确认后重新发送。"
+        guard canDispatch(to: requestedAgent.id, in: rooms[rIdx], chain: chain),
+              let agent = agents.first(where: { $0.id == requestedAgent.id }) else {
+            recordDelivery(.unsent, for: requestedAgent, at: rIdx, chain: chain)
+            rooms[rIdx].messages.append(ChatMessage(senderType: .system, senderName: "发送提醒",
+                                                    content: refusal, isError: true, sourceUserMessageID: chain.userMessageID))
+            rooms[rIdx].updatedAt = Date()
+            persistImmediatelyAsync()
+            return
+        }
         let configurationRevision = configurationRevisions[agent.id, default: 0]
-        let effectivePermission = permissionMode
+        let effectivePermission = permissionMode.limited(to: chain.permissionCeiling)
 
         // 1. Instant UI feedback (<1ms on MainActor) before any background filesystem/git prep
         let msgId = UUID()
@@ -235,7 +294,10 @@ extension OrchestratorStore {
             if let reviewState, reviewsByRoom[roomId]?.id == reviewState.id { reviewsByRoom.removeValue(forKey: roomId) }
         }
 
-        let roomSnapshot = rooms[rIdx]
+        var roomSnapshot = rooms[rIdx]
+        if let plan = proposedPlans[roomId], plan.request != chain.userMessageID, roomSnapshot.todos == plan.proposed {
+            roomSnapshot.todos = plan.previous
+        }
         let roomRoster = members(in: roomSnapshot)
         let roomDir = await workspace.ensureRoomReady(for: roomSnapshot, agents: roomRoster)
         await workspace.syncRoomInfrastructureAsync(at: roomDir, agents: roomRoster)
@@ -246,10 +308,13 @@ extension OrchestratorStore {
         } catch {
             if let index = rooms.firstIndex(where: { $0.id == roomId }),
                let message = rooms[index].messages.firstIndex(where: { $0.id == msgId }) {
-                let detail = "无法建立本轮恢复点：\(error.localizedDescription)"
-                rooms[index].messages[message].content = detail
-                rooms[index].messages[message].isStreaming = false
-                rooms[index].messages[message].isError = true
+                recordDelivery(.unsent, for: agent, at: index, chain: chain)
+                let detail = "未发送，无法建立本轮恢复点：\(error.localizedDescription)"
+                var failure = rooms[index].messages[message]
+                failure.content = detail
+                failure.isStreaming = false
+                failure.isError = true
+                rooms[index].messages[message] = failure
                 setRuntime(.error(detail), agentId: agent.id, roomId: roomId)
                 persistImmediatelyAsync()
             }
@@ -272,10 +337,7 @@ extension OrchestratorStore {
         } else {
             reviewPrompt = nil
         }
-        let preparationOrchestrator = rooms.first(where: { $0.id == roomId }).flatMap { orchestrator(in: $0) }
-        let preparingAsOrchestrator = preparationOrchestrator?.id == agent.id
-        var recalledHistory = preparingAsOrchestrator && !handle.isCancelled
-            ? await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId) : nil
+        let allowedSources = chain.recallSources.isEmpty ? Set<UUID>() : chain.recallSources.intersection(rooms.map(\.id))
         let canonicalRoomDir = SessionBindingValidator.canonicalDirectory(roomDir)
         let existingBinding = await validatedSessionBinding(
             roomID: roomId, agent: agent, directory: canonicalRoomDir,
@@ -283,13 +345,17 @@ extension OrchestratorStore {
         )
         let existingSessionId = existingBinding?.sessionId
         let globalMemory = existingSessionId == nil ? await workspace.readGlobalMemoryAsync() : ""
-        if existingSessionId == nil && !preparingAsOrchestrator && !handle.isCancelled {
-            recalledHistory = await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId)
-        }
+        let preparingAsLead = rooms.first(where: { $0.id == roomId }).flatMap { orchestrator(in: $0) }?.id == agent.id
+        let recalledHistory = !allowedSources.isEmpty && (preparingAsLead || existingSessionId == nil) && !handle.isCancelled
+            ? await galaxy.recallContextBlockAsync(for: instruction, currentRoomId: roomId, allowedRoomIDs: allowedSources)
+            : nil
         let previousContext = deliveredContext[contextKey].flatMap { $0.sessionID == existingSessionId ? $0 : nil }
         let roomAtDispatch = rooms.first(where: { $0.id == roomId }) ?? roomSnapshot
         let currentOrchestrator = orchestrator(in: roomAtDispatch)
         let isOrchestrator = currentOrchestrator?.id == agent.id
+        // File preparation may have suspended while the user reduced permissions.
+        // Use one effective mode for the instruction and the immediately following dispatch.
+        let dispatchMode = permissionMode.limited(to: effectivePermission)
         let compiledPrompt = PromptContextBuilder.build(
             for: agent,
             room: roomSnapshot,
@@ -303,7 +369,8 @@ extension OrchestratorStore {
             hasExistingSession: existingSessionId != nil,
             queuedRequestIndex: queuedRequestIndex,
             includeRequestInHistory: isRelay,
-            reviewPrompt: reviewPrompt
+            reviewPrompt: reviewPrompt,
+            canWrite: writeAccess && dispatchMode != .safe
         )
 
         let events = PendingChatEvents()
@@ -312,34 +379,66 @@ extension OrchestratorStore {
         }
         let streamUpdate = Task { [weak self, weak live] in
             let clock = ContinuousClock()
-            var saveAt = clock.now.advanced(by: .seconds(2))
-            var dirty = false
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(33))
+            var nextUpdate = clock.now
+            var checkpointTimer: Task<Void, Never>?
+            defer { checkpointTimer?.cancel() }
+            var requestedFirstTextSave = false
+            for await _ in events.notifications {
+                // Present the first event immediately, coalesce bursts, then suspend fully on silence.
+                if clock.now < nextUpdate { try? await clock.sleep(until: nextUpdate) }
                 guard !Task.isCancelled, let live else { return }
                 let batch = events.drain()
-                dirty = dirty || !batch.text.isEmpty || !batch.thinking.isEmpty || !batch.activities.isEmpty
+                guard !batch.isEmpty else { continue }
                 live.append(batch)
-                if dirty && clock.now >= saveAt {
+                nextUpdate = clock.now.advanced(by: .milliseconds(33))
+                let firstText = !requestedFirstTextSave && !batch.text.isEmpty
+                // A corrected snapshot can arrive at the same rate as token deltas.
+                // Save the first text and any withdrawal immediately, then at most every 2s.
+                if firstText || (batch.replacesText && batch.text.isEmpty) || batch.saveRequested {
+                    if firstText { requestedFirstTextSave = true }
+                    checkpointTimer?.cancel()
+                    checkpointTimer = nil
                     self?.persistImmediatelyAsync()
-                    dirty = false
-                    saveAt = clock.now.advanced(by: .seconds(2))
+                } else if batch.hasVisibleChanges && checkpointTimer == nil {
+                    // A last partial update must survive a stalled connection even if no more data arrives.
+                    checkpointTimer = Task {
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        events.requestSave()
+                    }
                 }
             }
         }
-        var result = await runner.run(
-            agent: agent, prompt: compiledPrompt, workingDirectory: canonicalRoomDir, sessionId: existingSessionId,
-            readOnly: reviewState != nil, permissionMode: effectivePermission, handle: handle,
-            onStreamDelta: { events.append(text: $0) },
-            onActivity: { events.append(activity: $0) },
-            onThinkingDelta: { events.append(thinking: $0) },
-            onUsageUpdate: { events.update(usage: $0) }
-        )
-        recordUsageEntry(roomId: roomId, roomTitle: roomSnapshot.title, agent: agent,
-                         resolvedModelId: result.resolvedModel, usage: result.usage,
-                         durationSeconds: result.durationSeconds, purpose: usagePurpose)
+        // Preparation above suspends MainActor for file I/O, indexing and review evidence.
+        // Recheck just before dispatch, and still close any checkpoint on refusal.
+        let latest = rooms.firstIndex { $0.id == roomId }
+        let allowed = latest.map { canDispatch(to: agent.id, in: rooms[$0], chain: chain) } ?? false
+        let interrupted = handle.isCancelled || chain.cancelled || !canModifyData
+        var result: RunnerResult
+        if allowed && !interrupted, let latest {
+            recordDelivery(.running, for: agent, at: latest, chain: chain)
+            persistImmediatelyAsync()
+            chain.visitedAgentIds.insert(agent.id)
+            let dispatchTitle = rooms[latest].title
+            result = await runner.run(
+                agent: agent, prompt: compiledPrompt, workingDirectory: canonicalRoomDir, sessionId: existingSessionId,
+                readOnly: reviewState != nil, permissionMode: dispatchMode, handle: handle,
+                onStreamDelta: { events.append(text: $0) },
+                onActivity: { events.append(activity: $0) },
+                onProgress: { events.append(progress: $0) },
+                onUsageUpdate: { events.update(usage: $0) }
+            )
+            recordUsageEntry(roomId: roomId, roomTitle: dispatchTitle, agent: agent,
+                             resolvedModelId: result.resolvedModel, usage: result.usage,
+                             durationSeconds: result.durationSeconds, purpose: usagePurpose)
+        } else {
+            result = RunnerResult(finalText: "", sessionId: nil, activities: [],
+                                  errorKind: interrupted ? .cancelled : .generic,
+                                  errorMessage: interrupted ? "本次发送已停止" : refusal, durationSeconds: 0)
+        }
         streamUpdate.cancel()
+        events.finish()
         live.append(events.drain())
+        live.stopTyping(cancelled: handle.isCancelled || result.errorKind == .cancelled)
 
         var changedCards: [FileCardItem] = []
         var fileChanges: [WorkspaceHistory.Change] = []
@@ -356,11 +455,15 @@ extension OrchestratorStore {
             }
         }
 
-        let (textWithoutTodo, parsedTodos) = ControlProtocolParser.parseTodoBlock(from: result.finalText)
+        let (textWithoutTodo, proposedTodos) = ControlProtocolParser.parseTodoBlock(from: result.finalText)
         let trailingControls = ControlProtocolParser.parseTrailingControls(from: textWithoutTodo, todoItemID: todoItemID)
+        let decision = trailingControls.decision
+        let parsedTodos = decision == nil ? proposedTodos : nil
         let relayDirective = trailingControls.relayDirective
         let explicitlyCompleted = trailingControls.explicitlyCompleted
-        let cleanText = trailingControls.cleanedText
+        let verbatim = agent.driver == .customCLI && agent.customJSONEvents != true
+        let cleanText = verbatim && decision == nil && parsedTodos == nil && relayDirective == nil && !explicitlyCompleted
+            ? result.finalText : trailingControls.cleanedText
         var diskTodos: [TaskTodoItem]?
         let todoFileChanged = fileChanges.contains { $0.path == "notes/TODO.md" }
         if parsedTodos == nil, result.errorKind == .none,
@@ -371,10 +474,17 @@ extension OrchestratorStore {
         if activeHandles[handleKey] === handle { activeHandles.removeValue(forKey: handleKey) }
         guard let finalRoomIdx = rooms.firstIndex(where: { $0.id == roomId }),
               let finalMsgIdx = rooms[finalRoomIdx].messages.firstIndex(where: { $0.id == msgId }) else { return }
+        if (chain.cancelled || handle.isCancelled) && result.errorKind == .none {
+            result.errorKind = .cancelled
+            result.errorMessage = "已停止，内容可能不完整。"
+        }
         var acceptedRelay: (directive: RelayDirective, target: AgentConfig)?
         var relayRejection: String?
         if let relayDirective, result.errorKind == .none, !chain.cancelled, !handle.isCancelled {
-            if chain.hops >= chain.maxHops {
+            if let user = chain.locateUserMessage(in: rooms[finalRoomIdx].messages),
+               rooms[finalRoomIdx].messages[user].decisionReplyTo != nil {
+                relayRejection = "你选择了只让 @\(agent.handle) 处理本轮任务。没有自动转交给 @\(relayDirective.targetHandle)。"
+            } else if chain.hops >= chain.maxHops {
                 relayRejection = "已达到自动接力上限（\(chain.maxHops) 跳），已暂停派发给 @\(relayDirective.targetHandle)。"
             } else if let target = ControlProtocolParser.findAgent(byHandle: relayDirective.targetHandle, in: members(in: rooms[finalRoomIdx])),
                       target.id != agent.id {
@@ -387,7 +497,10 @@ extension OrchestratorStore {
                 relayRejection = "未派发给 @\(relayDirective.targetHandle)。接力需要由当前房间的另一位启用成员接手。"
             }
         }
-        rooms[finalRoomIdx].messages[finalMsgIdx].activities = live.message.activities
+        // Publish the finished reply once. Mutating individual fields on @Published rooms
+        // repeatedly copies the entire message buffer and exposes partial terminal states.
+        var completed = rooms[finalRoomIdx].messages[finalMsgIdx]
+        completed.activities = live.message.activities
 
         let todosBefore = rooms[finalRoomIdx].todos
         var relayedTodoItemID: UUID?
@@ -396,7 +509,7 @@ extension OrchestratorStore {
             var plan = existing
             if let update = parsedTodos ?? diskTodos, update.count >= 2 || !existing.isEmpty {
                 plan = TaskTodoItem.merging(update, into: existing, replacingPlan: diskTodos != nil || update.count >= 2)
-            } else if isOrchestrator, todoItemID == nil {
+            } else if decision == nil, isOrchestrator, todoItemID == nil {
                 let knownHandles = Set(roomRoster.map { $0.handle.lowercased() })
                 let inferred = ControlProtocolParser.extractNaturalNumberedPlan(from: cleanText, knownHandles: knownHandles)
                 // Passively inferred steps can start a plan. They cannot rewrite an existing plan.
@@ -404,15 +517,17 @@ extension OrchestratorStore {
                     plan = inferred
                 }
             }
-            if explicitlyCompleted, let todoItemID, let item = plan.firstIndex(where: { $0.id == todoItemID }) {
-                plan[item].status = .done
+            if let todoItemID, let item = plan.firstIndex(where: { $0.id == todoItemID }) {
+                if explicitlyCompleted { plan[item].status = .done }
+                else if plan[item].status == .pending && (!cleanText.isEmpty || !fileChanges.isEmpty) {
+                    plan[item].status = .inProgress
+                }
             }
             if let nextHandle = acceptedRelay?.target.handle.lowercased() {
                 let nextSteps = plan.indices.filter {
                     plan[$0].assigneeHandle?.lowercased() == nextHandle && plan[$0].status != .done
                 }
                 if nextSteps.count == 1, let next = nextSteps.first {
-                    plan[next].status = .inProgress
                     relayedTodoItemID = plan[next].id
                 }
             }
@@ -433,42 +548,49 @@ extension OrchestratorStore {
             if currentRoom?.id == roomId { refreshCanUndoForCurrentRoom() }
         }
 
-        rooms[finalRoomIdx].messages[finalMsgIdx].isStreaming = false
-        rooms[finalRoomIdx].messages[finalMsgIdx].durationSeconds = result.durationSeconds
-        rooms[finalRoomIdx].messages[finalMsgIdx].fileCards = changedCards
-        rooms[finalRoomIdx].messages[finalMsgIdx].workspaceChanges = recordedWorkspaceChanges
-        let finalThinking = result.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !finalThinking.isEmpty {
-            rooms[finalRoomIdx].messages[finalMsgIdx].thinkingContent = finalThinking.count > 8000
-                ? String(finalThinking.suffix(8000))
-                : finalThinking
-        } else if let liveThink = live.message.thinkingContent?.trimmingCharacters(in: .whitespacesAndNewlines), !liveThink.isEmpty {
-            rooms[finalRoomIdx].messages[finalMsgIdx].thinkingContent = liveThink
-        }
+        completed.isStreaming = false
+        completed.durationSeconds = result.durationSeconds
+        completed.fileCards = changedCards
+        completed.workspaceChanges = recordedWorkspaceChanges
         if let actualModel = result.resolvedModel, !actualModel.isEmpty {
-            rooms[finalRoomIdx].messages[finalMsgIdx].resolvedModel = actualModel
+            completed.resolvedModel = actualModel
         }
         if let actualEffort = result.resolvedReasoningEffort, !actualEffort.isEmpty {
-            rooms[finalRoomIdx].messages[finalMsgIdx].resolvedReasoningEffort = actualEffort
+            completed.resolvedReasoningEffort = actualEffort
         }
         if let usage = result.usage, usage.hasData {
-            rooms[finalRoomIdx].messages[finalMsgIdx].usage = usage
+            completed.usage = usage
         }
 
         if result.errorKind != .none {
             let finishedAt = Date()
             let wasCancelled = chain.cancelled || handle.isCancelled || result.errorKind == .cancelled
             let retryAt = !wasCancelled && result.errorKind == .rateLimited ? finishedAt.addingTimeInterval(600) : nil
-            if !wasCancelled {
+            if allowed && !wasCancelled && !result.blockedBeforeLaunch {
                 recordAutomaticRelayOutcome(result.errorKind, key: contextKey, at: finishedAt, retryAt: retryAt)
             }
-            rooms[finalRoomIdx].messages[finalMsgIdx].isError = (result.errorKind != .cancelled)
-            let errNote = result.errorMessage ?? "执行中断"
-            if cleanText.isEmpty {
-                rooms[finalRoomIdx].messages[finalMsgIdx].content = errNote
-            } else {
-                rooms[finalRoomIdx].messages[finalMsgIdx].content = cleanText + "\n\n> \(errNote)"
+            if result.blockedBeforeLaunch && agent.driver == .codexCLI && !wasCancelled {
+                codexBlockedTargets[roomId] = agent.id
+                recheckCodex()
             }
+            let dispatched = allowed && !interrupted && !result.blockedBeforeLaunch
+            let phase: DeliveryReceipt.Phase = dispatched ? (wasCancelled ? .stopped : .failed) : .unsent
+            recordDelivery(phase, for: agent, at: finalRoomIdx, chain: chain)
+            completed.isError = true
+            if wasCancelled { completed.wasStopped = true }
+            // A resumed conversation can contain text beyond our last confirmed delivery.
+            if dispatched && (wasCancelled || result.sessionId?.isEmpty != false || result.sessionId == existingSessionId) {
+                rooms[finalRoomIdx].clearSession(for: agent.id)
+                deliveredContext[contextKey] = nil
+            }
+            let errNote = result.errorMessage ?? (wasCancelled ? "已停止，内容可能不完整。" : "执行中断")
+            let partial = result.finalText.isEmpty ? live.message.content : result.finalText
+            if partial.isEmpty {
+                completed.content = errNote
+            } else {
+                completed.content = partial + "\n\n> \(errNote)"
+            }
+            rooms[finalRoomIdx].messages[finalMsgIdx] = completed
             if let retryAt {
                 setRuntime(.rateLimited(retryAt: retryAt, detail: errNote), agentId: agent.id, roomId: roomId)
             } else if result.errorKind == .cancelled {
@@ -483,12 +605,16 @@ extension OrchestratorStore {
 
         let silentEmptyTurn = cleanText.isEmpty && fileChanges.isEmpty && relayDirective == nil && !explicitlyCompleted && parsedTodos == nil
         if silentEmptyTurn {
+            recordDelivery(.failed, for: agent, at: finalRoomIdx, chain: chain)
+            rooms[finalRoomIdx].clearSession(for: agent.id)
+            deliveredContext[contextKey] = nil
             if !chain.cancelled, !handle.isCancelled {
                 recordAutomaticRelayOutcome(.generic, key: contextKey, at: Date())
             }
             let note = "本轮未收到有效回复且工作区无文件变动（可能被工具权限拦截、上下文超限或上游静默中断），建议重试或切换同事。"
-            rooms[finalRoomIdx].messages[finalMsgIdx].isError = true
-            rooms[finalRoomIdx].messages[finalMsgIdx].content = note
+            completed.isError = true
+            completed.content = note
+            rooms[finalRoomIdx].messages[finalMsgIdx] = completed
             rooms[finalRoomIdx].updatedAt = Date()
             setRuntime(.error(note), agentId: agent.id, roomId: roomId)
             persistImmediatelyAsync()
@@ -499,6 +625,7 @@ extension OrchestratorStore {
             recordAutomaticRelayOutcome(.none, key: contextKey, at: Date())
         }
         if configurationRevision == configurationRevisions[agent.id, default: 0], !chain.cancelled, !handle.isCancelled,
+           Set(rooms[finalRoomIdx].recallSourceIDs ?? []) == chain.recallSources,
            !invalidatedSessionRuns.contains(runIdentity), rooms[finalRoomIdx].sessionBindings?[agent.id] == existingBinding,
            members(in: rooms[finalRoomIdx]).contains(where: { $0.id == agent.id }),
            let sessionID = result.sessionId,
@@ -507,12 +634,15 @@ extension OrchestratorStore {
             rooms[finalRoomIdx].setSessionBinding(binding, for: agent.id)
             deliveredContext[contextKey] = PromptContextBuilder.Delivery(sessionID: sessionID, responseID: msgId, values: promptContext)
         }
+        recordDelivery(.succeeded, for: agent, at: finalRoomIdx, chain: chain)
         let storedText = cleanText.isEmpty ? (relayRejection ?? "（已完成操作，未输出额外文本）") : cleanText
-        rooms[finalRoomIdx].messages[finalMsgIdx].content = storedText
+        completed.content = storedText
         if !chain.cancelled, !handle.isCancelled {
-            rooms[finalRoomIdx].messages[finalMsgIdx].reviewReceipt = reviewEvidence?.receipt
+            completed.reviewReceipt = reviewEvidence?.receipt
         }
-        rooms[finalRoomIdx].messages[finalMsgIdx].relayTarget = acceptedRelay?.target.handle
+        completed.relayTarget = acceptedRelay?.target.handle
+        completed.decision = decision
+        rooms[finalRoomIdx].messages[finalMsgIdx] = completed
         if let relayRejection, !cleanText.isEmpty {
             rooms[finalRoomIdx].messages.append(ChatMessage(
                 senderType: .system, agentId: nil, senderName: "接力保护", content: relayRejection
@@ -522,7 +652,6 @@ extension OrchestratorStore {
         setRuntime(.idle, agentId: agent.id, roomId: roomId)
         persistImmediatelyAsync()
         refreshGalaxyIndexInBackground(roomId: roomId)
-        maybeAutoSummarizeRoomTitle(roomId: roomId, fallbackAgent: agent)
 
         if let acceptedRelay, !chain.cancelled, !handle.isCancelled {
             let (relay, nextAgent) = acceptedRelay
@@ -530,7 +659,7 @@ extension OrchestratorStore {
 
             // Keep the review banner and the user's selected write policy for mixed editing requests.
             let relayLower = relay.instruction.lowercased()
-            let hasReviewVerb = ["审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
+            let hasReviewVerb = ["审核", "审查", "审阅", "复核", "审计", "检查", "验收", "review", "audit"].contains(where: { relayLower.contains($0) })
             let hasWriteVerb = ["修订", "修改", "更新", "写入", "合并", "补全", "落盘", "改写", "直接改", "fix", "edit", "update", "write"].contains(where: { relayLower.contains($0) })
             let isRelayReview = hasReviewVerb && !hasWriteVerb
             let relayReviewState: ActiveReviewState? = isRelayReview ? ActiveReviewState(
@@ -558,179 +687,21 @@ extension OrchestratorStore {
         }
     }
 
-    // MARK: - Automatic Background Room Title Summarization (Aligned with ChatGPT / agy)
-
-    private static let placeholderTitleKeywords: [String] = [
-        "待明确", "未明确", "待确认", "具体任务", "打招呼", "问候", "寒暄", "新任务", "欢迎工作台", "暂无"
-    ]
-
-    private static let pureGreetingWords: Set<String> = [
-        "你好", "您好", "哈喽", "嗨", "在吗", "在不在", "测试", "test", "hi", "hello", "hey", "ok", "好的", "嗯", "收到"
-    ]
-
-    private func isPlaceholderTitle(_ title: String) -> Bool {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty || t.count <= 2 { return true }
-        if Self.pureGreetingWords.contains(t.lowercased()) { return true }
-        return Self.placeholderTitleKeywords.contains(where: { t.contains($0) })
-    }
-
-    private func substantiveUserMessages(in messages: [ChatMessage]) -> [String] {
-        messages.compactMap { msg -> String? in
-            guard msg.senderType == .user else { return nil }
-            let stripped = msg.content
-                .replacingOccurrences(of: #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-            guard stripped.count >= 6 else { return nil }
-            if Self.pureGreetingWords.contains(stripped.lowercased()) { return nil }
-            return msg.content
+    // Extract one short line locally. Never send a second request for naming.
+    private static func localTitle(for current: String, input: String) -> String? {
+        let greetings: Set<String> = ["你好", "您好", "哈喽", "嗨", "在吗", "在不在", "测试",
+                                      "test", "hi", "hello", "hey", "ok", "好的", "嗯", "收到"]
+        let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        guard current.isEmpty || ["新任务", "欢迎工作台"].contains(current)
+                || greetings.contains(current.trimmingCharacters(in: trim).lowercased()) else { return nil }
+        for line in input.split(whereSeparator: \.isNewline) {
+            let text = String(line)
+                .replacingOccurrences(of: #"^(?:@[\w-]+(?:[\s,，、]+|$))+"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = text.trimmingCharacters(in: trim).lowercased()
+            if !normalized.isEmpty && !greetings.contains(normalized) { return String(text.prefix(16)) }
         }
-    }
-
-    private func maybeAutoSummarizeRoomTitle(roomId: UUID, fallbackAgent: AgentConfig) {
-        guard canModifyData else { return }
-        guard automaticTitles[roomId] == nil,
-              let idx = rooms.firstIndex(where: { $0.id == roomId }) else { return }
-
-        // Allow re-summarizing if a previous greeting-only turn left a placeholder title like "待明确具体任务"
-        let titleStillNeedsSummary = rooms[idx].hasAutoTitled != true || isPlaceholderTitle(rooms[idx].title)
-        guard titleStillNeedsSummary else { return }
-
-        let meaningfulUsers = substantiveUserMessages(in: rooms[idx].messages)
-        let agentMsgs = rooms[idx].messages.filter { $0.senderType == .agent && !$0.isError && !$0.isStreaming && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        // Don't lock title on pure greeting ("你好" / "@dsfree"); wait until a real task prompt exists!
-        guard !meaningfulUsers.isEmpty, !agentMsgs.isEmpty else { return }
-
-        // Mark optimistically while running; if output is still a placeholder we'll unlock it below
-        rooms[idx].hasAutoTitled = true
-        let roomSnapshot = rooms[idx]
-
-        let userSnippet = meaningfulUsers.suffix(3).map { String($0.prefix(220)) }.joined(separator: "\n")
-        let replySnippet = String((agentMsgs.last?.content ?? "").prefix(360))
-
-        let titlePrompt = """
-        请根据以下对话中的核心任务，总结一个简洁精准的中文任务标题。
-        严格要求：
-        1. 长度控制在 4 到 12 个汉字（英文专有名词可保留）；
-        2. 直指核心任务主题（例如「商铺开业筹备清单」「保安劳动合同起草」），禁止输出“待明确具体任务”“打招呼”“新任务”等空泛词；
-        3. 只输出标题纯文本，不要任何引号、书名号、句号、序号或解释。
-
-        【用户核心需求】
-        \(userSnippet)
-
-        【AI 回复】
-        \(replySnippet)
-        """
-
-        let handle = ActiveRunHandle(agentId: "_auto_titler", roomId: roomId)
-        automaticTitles[roomId] = handle
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-            let roomDir = self.workspace.roomDirectory(for: roomSnapshot)
-
-            // Prefer zero-cost local opencode free model when available so we never burn Neon/GPT quota
-            let summarizer: AgentConfig
-            if EnvironmentResolver.shared.resolveBinary(for: .opencodeCLI, overridePath: "") != nil {
-                summarizer = AgentConfig(
-                    id: "_auto_titler",
-                    name: "AutoTitler",
-                    handle: "titler",
-                    roleSummary: "",
-                    driver: .opencodeCLI,
-                    binaryPath: "",
-                    modelId: "opencode/deepseek-v4.1-flash-free",
-                    reasoningEffort: "low",
-                    apiBaseURL: "",
-                    apiKey: "",
-                    customCommandTemplate: "",
-                    accent: .indigo,
-                    canBeOrchestrator: false,
-                    isEnabled: true
-                )
-            } else {
-                var light = fallbackAgent
-                light.reasoningEffort = "low"
-                summarizer = light
-            }
-
-            let res = await self.runner.run(
-                agent: summarizer,
-                prompt: titlePrompt,
-                workingDirectory: roomDir,
-                sessionId: nil,
-                readOnly: true,
-                permissionMode: .safe,
-                handle: handle,
-                onStreamDelta: { _ in },
-                onActivity: { _ in }
-            )
-
-            await MainActor.run {
-                self.recordUsageEntry(roomId: roomId, roomTitle: roomSnapshot.title, agent: summarizer,
-                                      resolvedModelId: res.resolvedModel, usage: res.usage,
-                                      durationSeconds: res.durationSeconds, purpose: .title)
-                if self.automaticTitles[roomId] === handle { self.automaticTitles.removeValue(forKey: roomId) }
-            }
-            guard res.errorKind == .none, !handle.isCancelled else {
-                await MainActor.run { [weak self] in
-                    if let self, let rIdx = self.rooms.firstIndex(where: { $0.id == roomId }) {
-                        self.rooms[rIdx].hasAutoTitled = false
-                    }
-                }
-                return
-            }
-            let cleaned = Self.sanitizeGeneratedTitle(res.finalText)
-            guard cleaned.count >= 2 else {
-                await MainActor.run { [weak self] in
-                    if let self, let rIdx = self.rooms.firstIndex(where: { $0.id == roomId }) {
-                        self.rooms[rIdx].hasAutoTitled = false
-                    }
-                }
-                return
-            }
-
-            await MainActor.run { [weak self] in
-                guard let self, let rIdx = self.rooms.firstIndex(where: { $0.id == roomId }) else { return }
-                if self.isPlaceholderTitle(cleaned) {
-                    self.rooms[rIdx].hasAutoTitled = false
-                    return
-                }
-                self.rooms[rIdx].title = cleaned
-                self.rooms[rIdx].hasAutoTitled = true
-                var updatedLedger = false
-                for uIdx in self.usageEntries.indices where self.usageEntries[uIdx].roomId == roomId {
-                    self.usageEntries[uIdx].roomTitle = cleaned
-                    updatedLedger = true
-                }
-                if updatedLedger {
-                    self.workspace.saveUsageLedgerAsync(self.usageEntries)
-                }
-                self.persistImmediatelyAsync()
-                self.refreshGalaxyIndexInBackground(roomId: roomId)
-            }
-        }
-    }
-
-    private nonisolated static func sanitizeGeneratedTitle(_ raw: String) -> String {
-        let firstLine = raw
-            .split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty }) ?? ""
-
-        var cleaned = firstLine
-        for prefix in ["标题：", "标题:", "任务标题：", "任务标题:", "# ", "## ", "- ", "• "] {
-            if cleaned.hasPrefix(prefix) {
-                cleaned = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            }
-        }
-
-        let trimChars = CharacterSet(charactersIn: "\"'“”‘’《》「」【】*`。.!！?？:：;； ")
-        cleaned = cleaned.trimmingCharacters(in: trimChars)
-
-        if cleaned.count > 18 {
-            cleaned = String(cleaned.prefix(18))
-        }
-        return cleaned
+        return nil
     }
 
     private func validatedSessionBinding(

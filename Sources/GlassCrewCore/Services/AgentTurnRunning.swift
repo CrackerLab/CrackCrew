@@ -6,7 +6,7 @@ protocol AgentTurnRunning: Sendable {
         readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult
 }
@@ -22,6 +22,6 @@ extension AgentTurnRunning {
     ) async -> RunnerResult {
         await run(agent: agent, prompt: prompt, workingDirectory: workingDirectory, sessionId: sessionId,
                   readOnly: readOnly, permissionMode: permissionMode, handle: handle, onStreamDelta: onStreamDelta,
-                  onActivity: onActivity, onThinkingDelta: { _ in }, onUsageUpdate: { _ in })
+                  onActivity: onActivity, onProgress: { _ in }, onUsageUpdate: { _ in })
     }
 }

@@ -30,20 +30,25 @@ struct StreamParserChecks {
         #expect(parser.finalAccumulatedText() == "家庭 👨\u{200D}👩")
     }
 
-    @Test func nonPrefixSnapshotStartsNewParagraph() {
+    @Test func distinctUnphasedCodexMessagePromotesPreviousUpdate() {
         let parser = StreamEventParser(driver: .codexCLI)
         _ = parser.consume(line: line(["type": "item.completed", "item": ["id": "a", "type": "agent_message", "text": "第一段"]]))
-        let delta = parser.consume(line: line(["type": "item.completed", "item": ["id": "b", "type": "agent_message", "text": "第二段"]])).textDelta
-        #expect(delta == "\n\n第二段")
+        let event = parser.consume(line: line(["type": "item.completed", "item": ["id": "b", "type": "agent_message", "text": "第二段"]]))
+        #expect(event.textDelta == "第二段")
+        if case let .step(step, clearsDraft) = event.progress {
+            #expect(step.label == "第一段")
+            #expect(clearsDraft)
+        } else { Issue.record("Missing public progress step") }
+        #expect(parser.finalAccumulatedText() == "第二段")
     }
 
-    @Test func reasoningSnapshotsYieldSuffixes() {
+    @Test func onlyAdvancingReasoningSnapshotsSignalProgress() {
         let parser = StreamEventParser(driver: .opencodeCLI)
-        let a = parser.consume(line: line(["type": "reasoning", "part": ["type": "reasoning", "id": "r1", "text": "思考🧠"]])).thinkingDelta
-        let b = parser.consume(line: line(["type": "reasoning", "part": ["type": "reasoning", "id": "r1", "text": "思考🧠中"]])).thinkingDelta
-        let c = parser.consume(line: line(["type": "reasoning", "part": ["type": "reasoning", "id": "r1", "text": "思考🧠中"]])).thinkingDelta
-        #expect(a == "思考🧠")
-        #expect(b == "中")
+        let a = parser.consume(line: line(["type": "reasoning", "part": ["type": "reasoning", "id": "r1", "text": "思考🧠"]])).progress
+        let b = parser.consume(line: line(["type": "reasoning", "part": ["type": "reasoning", "id": "r1", "text": "思考🧠中"]])).progress
+        let c = parser.consume(line: line(["type": "reasoning", "part": ["type": "reasoning", "id": "r1", "text": "思考🧠中"]])).progress
+        #expect(a == .thinking)
+        #expect(b == .thinking)
         #expect(c == nil)
     }
 
@@ -63,12 +68,12 @@ struct StreamParserChecks {
         #expect(String(decoding: buffer, as: UTF8.self) == "tail")
     }
 
-    @Test func toolNarrationDetectionMatchesOriginalRule() {
-        #expect(StreamEventParser.looksLikeEnglishToolNarration("  \n Let me check the files."))
-        #expect(!StreamEventParser.looksLikeEnglishToolNarration("Let me " + String(repeating: "x", count: 300)))
-        #expect(StreamEventParser.looksLikeEnglishToolNarration("Let me " + String(repeating: "x", count: 252)))
-        #expect(!StreamEventParser.looksLikeEnglishToolNarration("Let me " + String(repeating: "x", count: 253)))
-        #expect(!StreamEventParser.looksLikeEnglishToolNarration("这里是最终答案"))
-        #expect(!StreamEventParser.looksLikeEnglishToolNarration("   "))
+    @Test func englishPhrasingAloneDoesNotInventToolActivity() {
+        let parser = StreamEventParser(driver: .opencodeCLI)
+        let text = "Let me know if this helps."
+        let event = parser.consume(line: openCodeText(text))
+        #expect(event.activity == nil)
+        #expect(event.textDelta == text)
+        #expect(parser.finalAccumulatedText() == text)
     }
 }

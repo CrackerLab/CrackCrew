@@ -96,7 +96,7 @@ final class WatchdogService {
         roomId: UUID,
         agents: [AgentConfig]
     ) -> PendingWatchdogProposal? {
-        let lower = text.lowercased()
+        let lower = MessageSyntax.prose(text).lowercased()
         let watchdogKeywords = ["每隔", "每小时", "每1小时", "每 1 小时", "定时", "盯着", "监工", "巡检", "死循环", "检查当前状况", "卡死"]
         let matchedKeywordCount = watchdogKeywords.filter { lower.contains($0) }.count
         guard matchedKeywordCount >= 2 else { return nil }
@@ -109,23 +109,7 @@ final class WatchdogService {
             intervalMinutes = min(m, maximumIntervalMinutes)
         }
 
-        // Find mentioned agents in order of appearance
-        var mentionedInOrder: [AgentConfig] = []
-        let nsText = text as NSString
-        if let regex = try? NSRegularExpression(pattern: #"@([A-Za-z0-9_\-\u4e00-\u9fa5]+)"#) {
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-            for m in matches {
-                let rawHandle = nsText.substring(with: m.range(at: 1)).lowercased()
-                if let agent = agents.first(where: {
-                    $0.isEnabled && ($0.handle.lowercased() == rawHandle || $0.name.lowercased().replacingOccurrences(of: " ", with: "") == rawHandle)
-                }) {
-                    if !mentionedInOrder.contains(where: { $0.id == agent.id }) {
-                        mentionedInOrder.append(agent)
-                    }
-                }
-            }
-        }
-
+        let mentionedInOrder = ControlProtocolParser.mentionedAgents(in: text, candidates: agents, broadcast: [])
         guard mentionedInOrder.count >= 2 else { return nil }
         // Convention: first @agent is the doer (e.g. @neon), second @agent is the supervisor (e.g. @gpt)
         let target = mentionedInOrder[0]
@@ -154,13 +138,14 @@ final class WatchdogService {
     ) -> (supervisor: AgentConfig, target: AgentConfig?)? {
         let lower = text.lowercased()
         // Handles name the participants. A handle such as @checkpoint-author is not a review request.
-        let request = lower.replacingOccurrences(of: #"@[\p{L}\p{N}_-]+"#, with: "", options: .regularExpression)
+        let request = MessageSyntax.reviewText(text, participants: mentionedAgents)
         let reviewKeywords = [
-            "审查", "审阅", "复核", "审计", "帮我检查", "检查一下", "检查下",
+            "审核", "审查", "审阅", "复核", "审计", "帮我检查", "检查一下", "检查下",
             "评审", "挑刺", "找问题", "验收", "把关"
         ]
+        let checksMember = request.range(of: #"检查\s*@"#, options: .regularExpression) != nil
         let englishReview = request.range(of: #"\b(?:review|audit|inspect|check)\b"#, options: .regularExpression) != nil
-        guard englishReview || reviewKeywords.contains(where: { request.contains($0) }) else { return nil }
+        guard englishReview || checksMember || reviewKeywords.contains(where: { request.contains($0) }) else { return nil }
 
         // Never hijack a multi-step collaboration / creation / editing workflow into a read-only single-turn review!
         guard mentionedAgents.count <= 2 else { return nil }
@@ -173,7 +158,11 @@ final class WatchdogService {
             "更新", "创建", "新建", "写一份", "做一份", "分两步", "分三步", "分步",
             "删除", "移除", "重命名", "移动", "替换", "重构", "切换分支"
         ]
-        let englishWrite = request.range(
+        let englishActions = request.replacingOccurrences(
+            of: #"\b(?:do not|don['’]t|never|without)\s+(?:write|edit|fix|create|update|delete|remove|move|rename|replace|refactor)\b"#,
+            with: "", options: .regularExpression
+        )
+        let englishWrite = englishActions.range(
             of: #"\b(?:write|edit|fix|create|update|delete|remove|move|rename|replace|refactor)\b"#,
             options: .regularExpression
         ) != nil
@@ -183,7 +172,18 @@ final class WatchdogService {
             of: #"(?m)(?:^\s*|[，,。;；]\s*|\b(?:then|and)\s+|(?:然后|接着|随后|再|并)\s*)(?:请\s*)?(?:(?:执行|运行)\s*|(?:run|execute)\s+)?`?git[ \t]+(?:checkout|switch)\b(?![ \t]+(?:-h|--help)\b)"#,
             options: .regularExpression
         ) != nil
-        if englishWrite || branchSwitch || writeOrCreateKeywords.contains(where: { request.contains($0) }) {
+        // “审核 @甲 的修改 / 只复核，不要修改” refers to prior work or a prohibition.
+        // A separate edit instruction in the same message still prevents read-only routing.
+        let actions = request.replacingOccurrences(
+            of: #"(?:@\s*的\s*|(?:不要|请勿|无需|禁止|不能|不得|不必|不需要|暂不|先不)\s*(?:直接|实际|再|你)?\s*)(?:修改|更新|修订|写入|落盘|合并|删除|改写|重构|生成|新建|创建|替换)"#,
+            with: "", options: .regularExpression
+        ).replacingOccurrences(
+            // “刚生成的表格” and “给出修改意见” describe the material and the
+            // review deliverable. A separate “并修改表格” still survives this pass.
+            of: #"(?:刚刚|刚才|刚|已经|之前|此前)?(?:生成|新建|修改|更新|修订|改写|合并|写入|起草|创建)(?:过|好)?的|(?:修改|修订|改写)(?:建议|意见|痕迹|记录|历史)"#,
+            with: "", options: .regularExpression
+        )
+        if englishWrite || branchSwitch || writeOrCreateKeywords.contains(where: { actions.contains($0) }) {
             return nil
         }
 
@@ -193,6 +193,10 @@ final class WatchdogService {
         // Target is either the second mentioned agent (e.g. "@gpt 审查 @neon"),
         // an agent referenced by name/handle in the text, or the most recent other agent who spoke in the room.
         if mentionedAgents.count >= 2 {
+            if request.range(of: #"@[^@]*(?:交给|交由|由|让|请|给)\s*@\s*(?:来|负责|帮忙|再|进行|做)?\s*(?:审核|审查|审阅|复核|检查|评审|把关|验收|review\b)"#,
+                             options: .regularExpression) != nil {
+                return (mentionedAgents[1], supervisor)
+            }
             return (supervisor, mentionedAgents[1])
         }
 

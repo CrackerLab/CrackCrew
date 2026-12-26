@@ -97,9 +97,20 @@ enum GlassTheme {
     }
 
     static func userBubbleBlue(_ scheme: ColorScheme) -> Color {
+        // White selected text and small glyphs need contrast in either appearance.
         scheme == .dark
-            ? Color(red: 0.039, green: 0.518, blue: 1.000)   // #0A84FF
-            : Color(red: 0.000, green: 0.478, blue: 1.000)   // #007AFF (classic Apple Messages)
+            ? Color(red: 0, green: 0.431, blue: 0.863)
+            : Color(red: 0, green: 0.412, blue: 0.867)
+    }
+
+    static func actionText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.475, green: 0.745, blue: 1)
+            : Color(red: 0, green: 0.325, blue: 0.710)
+    }
+
+    static func detailText(_ scheme: ColorScheme) -> Color {
+        Color(white: scheme == .dark ? 0.75 : 0.365)
     }
 
     static func errorTextColor(_ scheme: ColorScheme) -> Color {
@@ -208,7 +219,6 @@ struct LiquidGlassCardModifier: ViewModifier {
                     shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
-                .shadow(color: GlassTheme.glassShadow(scheme), radius: 14, x: 0, y: 5)
         } else {
             content
                 .background(
@@ -260,7 +270,6 @@ struct LiquidGlassCapsuleModifier: ViewModifier {
                     shape.strokeBorder(GlassTheme.glassRim(scheme), lineWidth: 0.5)
                         .allowsHitTesting(false)
                 }
-                .shadow(color: GlassTheme.glassShadow(scheme), radius: 10, x: 0, y: 4)
         } else {
             content
                 .background(
@@ -321,17 +330,24 @@ extension View {
     func adaptiveChatSurface(cornerRadius: CGFloat = 18, isError: Bool = false) -> some View {
         modifier(AdaptiveChatSurfaceModifier(cornerRadius: cornerRadius, isError: isError))
     }
+
+    @ViewBuilder
+    func disableNativeScrollEdgeEffect() -> some View {
+        if #available(macOS 26.0, *) {
+            self.scrollEdgeEffectHidden(true, for: .all)
+        } else {
+            self
+        }
+    }
 }
 
 // MARK: - Refined Apple Indicators & Optical Accents
 
-/// Calm 6pt Apple semantic dot with gentle pulse ring when active.
+/// Status has a fixed footprint even while review labels change.
 struct AppleStatusDot: View {
     var color: Color
     var isActive: Bool
     var size: CGFloat = 6
-
-    @State private var pulse = false
 
     var body: some View {
         ZStack {
@@ -339,51 +355,13 @@ struct AppleStatusDot: View {
                 Circle()
                     .stroke(color.opacity(0.45), lineWidth: 1.1)
                     .frame(width: size + 2, height: size + 2)
-                    .scaleEffect(pulse ? 1.85 : 1.0)
-                    .opacity(pulse ? 0.0 : 0.75)
-                    .onAppear {
-                        pulse = false
-                        withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
-                            pulse = true
-                        }
-                    }
-                    .onDisappear { pulse = false }
+                    .opacity(0.65)
             }
             Circle()
                 .fill(color)
                 .frame(width: size, height: size)
         }
         .frame(width: size + 6, height: size + 6)
-    }
-}
-
-/// Delicate optical shimmer sweep for the implicit Dynamic Island Review Pill.
-struct AppleShimmerOverlay: View {
-    @Environment(\.colorScheme) private var scheme
-    @State private var phase: CGFloat = -0.8
-
-    var body: some View {
-        GeometryReader { geo in
-            LinearGradient(
-                colors: [
-                    Color.clear,
-                    scheme == .dark ? Color(white: 1.0, opacity: 0.14) : Color(white: 1.0, opacity: 0.55),
-                    Color.clear
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: max(60, geo.size.width * 0.45))
-            .offset(x: phase * geo.size.width)
-            .onAppear {
-                phase = -0.7
-                withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) {
-                    phase = 1.4
-                }
-            }
-        }
-        .allowsHitTesting(false)
-        .clipShape(Capsule())
     }
 }
 

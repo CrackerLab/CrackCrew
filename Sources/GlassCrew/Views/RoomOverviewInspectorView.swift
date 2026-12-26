@@ -28,20 +28,11 @@ struct RoomOverviewInspectorView: View {
         let agent: AgentConfig?
         let name: String
         let modelLabel: String
-        let turns: Int
-        let durationSeconds: Double
-        let totalTokens: Int
-        let cacheHitRate: Double
+        let activity: RoomMemberActivity
+        let usage: RoomTokenTotals?
+        let isPresent: Bool
         let isOrchestrator: Bool
         let isBusy: Bool
-    }
-
-    private struct ArtifactSummary: Identifiable {
-        var id: String { relativePath }
-        let fileName: String
-        let relativePath: String
-        let authorName: String?
-        let sizeBytes: Int64?
     }
 
     private struct RelatedRoomLink: Identifiable {
@@ -51,101 +42,42 @@ struct RoomOverviewInspectorView: View {
     }
 
     private var colleagueStats: [ColleagueStat] {
-        let roomMessages = room.messages.lazy.filter { $0.senderType == .agent }
-        let roomUsage = store.usageEntries.lazy.filter { $0.roomId == room.id }
-        let messagesByAgent = Dictionary(grouping: roomMessages, by: \.agentId)
-        let usageByAgent = Dictionary(grouping: roomUsage, by: \.agentId)
+        let history = store.overviewHistory(in: room)
+        let usage = store.overviewUsage(in: room.id)
         let activeOrchId = store.activeOrchestrator?.id
         let roster = store.members(in: room)
+        let present = Set(roster.map(\.id))
+        var ids = history.speakerIDs
+        var seen = Set(ids)
+        for agent in roster where seen.insert(agent.id).inserted { ids.append(agent.id) }
 
-        var seen: Set<String> = []
-        var seenIds: [String] = []
-        for m in roomMessages {
-            if let aid = m.agentId, seen.insert(aid).inserted { seenIds.append(aid) }
-        }
-        for member in roster where seen.insert(member.id).inserted {
-            seenIds.append(member.id)
-        }
-
-        return seenIds.map { aid in
+        return ids.map { aid in
             let agent = store.agents.first(where: { $0.id == aid })
-            let msgs = messagesByAgent[aid] ?? []
-            let entries = usageByAgent[aid] ?? []
-            let dur = msgs.compactMap(\.durationSeconds).reduce(0, +)
-            let tokens = entries.map { $0.usage.effectiveTotalTokens }.reduce(0, +)
-            let inp = entries.map { $0.usage.inputTokens }.reduce(0, +)
-            let cached = entries.map { $0.usage.cacheReadTokens }.reduce(0, +)
-            let hitRate = inp > 0 ? Double(cached) / Double(inp) : 0
-
-            let lastResolved = msgs.last?.resolvedModel
-            let lastEffort = msgs.last?.resolvedReasoningEffort
-            let modelLabel: String = {
-                if let resolved = lastResolved, !resolved.isEmpty {
-                    let base = ModelCatalogService.shared.friendlyLabel(for: resolved, driver: agent?.driver)
-                    if let effort = lastEffort, !effort.isEmpty {
-                        return "\(base) · \(ModelCatalogService.effortShortBadge(effort))"
-                    }
-                    return base
-                }
-                if let agent {
-                    return store.effectiveModelDisplay(for: agent).shortLabel
-                }
-                return "默认模型"
-            }()
-
+            let activity = history.activity[aid] ?? RoomMemberActivity()
+            let modelLabel: String
+            if present.contains(aid), let agent {
+                // Show the next dispatch target immediately, even if the last request failed.
+                let configured = store.effectiveModelDisplay(for: agent).shortLabel
+                let effort = (agent.reasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                modelLabel = effort.isEmpty ? configured : configured + " · " + ModelCatalogService.effortShortBadge(effort)
+            } else if let model = activity.lastModel {
+                modelLabel = "历史 · " + store.friendlyModelLabel(for: model, driver: agent?.driver)
+            } else {
+                modelLabel = "历史成员"
+            }
             return ColleagueStat(
-                id: aid,
-                agent: agent,
-                name: agent?.name ?? msgs.last?.senderName ?? aid,
-                modelLabel: modelLabel,
-                turns: msgs.count,
-                durationSeconds: dur,
-                totalTokens: tokens,
-                cacheHitRate: hitRate,
-                isOrchestrator: aid == activeOrchId,
+                id: aid, agent: agent, name: agent?.name ?? activity.lastSender ?? aid,
+                modelLabel: modelLabel, activity: activity, usage: usage.members[aid],
+                isPresent: present.contains(aid), isOrchestrator: aid == activeOrchId,
                 isBusy: store.runtimeStates[aid]?.isBusy == true
             )
         }
     }
 
-    private var attachedSources: [FileCardItem] {
-        var seen = Set<String>()
-        var out: [FileCardItem] = []
-        for msg in room.messages where msg.senderType == .system {
-            for card in msg.fileCards where seen.insert(card.relativePath).inserted {
-                out.append(card)
-            }
-        }
-        return out
-    }
+    private var attachedSources: [FileCardItem] { store.overviewHistory(in: room).sources }
 
-    private var artifacts: [ArtifactSummary] {
-        let sources = Set(attachedSources.map(\.relativePath))
-        var byPath: [String: (author: String?, size: Int64?)] = [:]
-        var orderedPaths: [String] = []
-        for msg in room.messages.reversed() where msg.senderType == .agent {
-            for card in msg.fileCards {
-                if byPath[card.relativePath] == nil {
-                    byPath[card.relativePath] = (msg.senderName, card.sizeBytes)
-                    orderedPaths.append(card.relativePath)
-                }
-            }
-        }
-        for path in visibleFiles where byPath[path] == nil {
-            if !sources.contains(path) {
-                byPath[path] = (nil, nil)
-                orderedPaths.append(path)
-            }
-        }
-        return orderedPaths.map { path in
-            let meta = byPath[path]
-            return ArtifactSummary(
-                fileName: (path as NSString).lastPathComponent,
-                relativePath: path,
-                authorName: meta?.author,
-                sizeBytes: meta?.size
-            )
-        }
+    private var artifacts: [RoomArtifact] {
+        store.overviewHistory(in: room).artifacts(including: visibleFiles)
     }
 
     private var relatedGalaxyRooms: [RelatedRoomLink] {
@@ -194,13 +126,15 @@ struct RoomOverviewInspectorView: View {
                     overviewSection
                     colleaguesSection
                     artifactsSection
+                    recallSection
                     sourcesSection
                 }
                 .padding(12)
             }
+            .disableNativeScrollEdgeEffect()
         }
         .frame(width: 300)
-        .background(GlassTheme.detailCanvasBackground(scheme))
+        .background(GlassTheme.detailCanvasBackground(scheme).ignoresSafeArea())
         .overlay(
             Rectangle()
                 .fill(GlassTheme.hairline(scheme))
@@ -211,7 +145,7 @@ struct RoomOverviewInspectorView: View {
             await reloadWorkspaceSummary()
         }
         .task(id: "\(room.id.uuidString)-\(store.galaxySnapshot.indexedAt.timeIntervalSince1970)") {
-            let links = await GalaxyRAGEngine.shared.relatedRoomsAsync(to: room.id)
+            let links = await store.overviewRelatedRooms(to: room.id)
             guard !Task.isCancelled else { return }
             relatedData = (room.id, links)
         }
@@ -237,11 +171,15 @@ struct RoomOverviewInspectorView: View {
                     .foregroundColor(GlassTheme.textPrimary)
                     .lineLimit(2)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     badgePill(store.permissionMode.shortTitle + "沙盒", tint: GlassTheme.appleBlue)
+                    badgePill("上下文 \(ctx.activeMessageCount) 条", tint: GlassTheme.textSecondary)
+                        .help("可用的对话消息，未送达、失败、停止或已归入简报的内容不计入条数。")
                     badgePill("约 \(ctx.formattedTokens) tok", tint: GlassTheme.textSecondary)
-                    badgePill("\(ctx.activeMessageCount) 轮", tint: GlassTheme.textSecondary)
+                        .help("估算当前上下文大小，包含已有简报的预留量。")
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.86)
 
                 if !todos.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
@@ -315,6 +253,7 @@ struct RoomOverviewInspectorView: View {
                             size: 22,
                             isBusy: stat.isBusy
                         )
+                        .equatable()
 
                         VStack(alignment: .leading, spacing: 1.5) {
                             HStack(spacing: 5) {
@@ -333,29 +272,29 @@ struct RoomOverviewInspectorView: View {
                             }
                             Text(stat.modelLabel)
                                 .font(.system(size: 10))
-                                .foregroundColor(GlassTheme.textTertiary)
+                                .foregroundColor(GlassTheme.textSecondary)
+                                .help((stat.isPresent ? "当前配置 " : "") + stat.modelLabel + "\n" + stat.activity.detail)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
                         VStack(alignment: .trailing, spacing: 1.5) {
-                            if stat.turns > 0 {
-                                Text("\(stat.turns) 轮 · \(String(format: "%.0fs", stat.durationSeconds))")
-                                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            Text(stat.isBusy ? "进行中" : stat.activity.status)
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .foregroundColor(stat.activity.failures > 0 && stat.activity.replies == 0
+                                                 && !stat.isBusy ? GlassTheme.errorTextColor(scheme) : GlassTheme.textSecondary)
+                            if let usage = stat.usage, usage.tokens > 0 {
+                                let hit = usage.hitRate.map { " · 缓 \(Int(round($0 * 100)))%" } ?? ""
+                                let mark = usage.unreported > 0 ? "*" : ""
+                                Text("\(UsageDashboardView.formatCompactTokens(usage.tokens))\(mark)\(hit)")
+                                    .font(.system(size: 9.5).monospacedDigit())
                                     .foregroundColor(GlassTheme.textSecondary)
-                                if stat.totalTokens > 0 {
-                                    Text("\(UsageDashboardView.formatCompactTokens(stat.totalTokens)) · 缓\(Int(round(stat.cacheHitRate * 100)))%")
-                                        .font(.system(size: 9.5).monospacedDigit())
-                                        .foregroundColor(GlassTheme.textTertiary)
-                                }
-                            } else {
-                                Text("待命")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(GlassTheme.textTertiary)
+                                    .help("本任务已记录的处理量。另有 \(usage.unreported) 次未上报用量。")
                             }
                         }
                         .fixedSize(horizontal: true, vertical: false)
+                        .help(stat.activity.detail)
                     }
                 }
 
@@ -389,36 +328,70 @@ struct RoomOverviewInspectorView: View {
             } else {
                 VStack(spacing: 5) {
                     ForEach(visibleArtifacts) { item in
-                        Button {
-                            store.openRoomRelativePath(item.relativePath, in: room)
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "doc.text")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(GlassTheme.appleBlue)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.fileName)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(GlassTheme.textPrimary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if let author = item.authorName {
-                                        Text("由 \(author) 更新")
-                                            .font(.system(size: 9.5))
-                                            .foregroundColor(GlassTheme.textTertiary)
+                        HStack(spacing: 4) {
+                            Button {
+                                store.openRoomRelativePath(item.relativePath, in: room)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "doc.text")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(GlassTheme.appleBlue)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(item.fileName)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundColor(GlassTheme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if let author = item.authorName {
+                                            Text("由 \(author) 更新")
+                                                .font(.system(size: 9.5))
+                                                .foregroundColor(GlassTheme.textTertiary)
+                                        }
                                     }
+                                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                                 }
-                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                Image(systemName: "arrow.up.right")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundColor(GlassTheme.textTertiary)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(GlassTheme.subtlePillFill(scheme).opacity(0.65)))
-                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .buttonStyle(.plain)
+
+                            Menu {
+                                Button {
+                                    store.openRoomRelativePath(item.relativePath, in: room)
+                                } label: {
+                                    Label("打开文件", systemImage: "doc")
+                                }
+                                Button {
+                                    store.revealRoomRelativePath(item.relativePath, in: room)
+                                } label: {
+                                    Label("打开所在位置", systemImage: "folder")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(GlassTheme.textTertiary)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Circle())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
                         }
-                        .buttonStyle(.plain)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(GlassTheme.subtlePillFill(scheme).opacity(0.65)))
+                        .contextMenu {
+                            Button {
+                                store.openRoomRelativePath(item.relativePath, in: room)
+                            } label: {
+                                Label("打开文件", systemImage: "doc")
+                            }
+                            Button {
+                                store.revealRoomRelativePath(item.relativePath, in: room)
+                            } label: {
+                                Label("打开所在位置", systemImage: "folder")
+                            }
+                        }
                     }
 
                     if hiddenCount > 0 {
@@ -466,6 +439,28 @@ struct RoomOverviewInspectorView: View {
 
     // MARK: - 4. Input Sources & Galaxy RAG Links
 
+    private var recallSection: some View {
+        let selected = Set(room.recallSourceIDs ?? [])
+        let available = store.rooms.filter { $0.id != room.id }
+        return inspectorCard(title: "跨群引用", icon: "text.quote") {
+            Menu {
+                ForEach(available) { source in
+                    Toggle(source.title, isOn: Binding(
+                        get: { selected.contains(source.id) },
+                        set: { store.setRecallSource(source.id, for: room.id, enabled: $0) }
+                    ))
+                }
+            } label: {
+                Text(selected.isEmpty ? "关闭 · 选择可引用的任务" : "允许引用 \(selected.count) 个任务")
+            }
+            .disabled(!store.canModifyData || available.isEmpty || store.isRoomBusy(room.id))
+            Text(store.isRoomBusy(room.id) ? "请在本群任务结束后调整。" :
+                 "仅勾选的任务可向本群成员提供标题与摘要。调整后会新建模型会话，已发送的内容无法撤回。")
+                .font(.caption)
+                .foregroundColor(GlassTheme.textSecondary)
+        }
+    }
+
     private var sourcesSection: some View {
         let allSources = attachedSources
         let related = relatedGalaxyRooms
@@ -475,7 +470,7 @@ struct RoomOverviewInspectorView: View {
         return inspectorCard(title: "来源与关联记忆", icon: "link") {
             VStack(alignment: .leading, spacing: 8) {
                 if allSources.isEmpty && related.isEmpty {
-                    Text("拖入参考文件或跨群召回历史记忆后，来源会集中展示在这里。")
+                    Text("拖入参考文件后可在这里查看。关联任务仅供本地浏览。")
                         .font(.system(size: 11))
                         .foregroundColor(GlassTheme.textTertiary)
                 } else {
@@ -484,22 +479,59 @@ struct RoomOverviewInspectorView: View {
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(GlassTheme.textSecondary)
                         ForEach(visibleSources) { card in
-                            Button {
-                                store.openFileCard(card)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "paperclip")
-                                        .font(.system(size: 10))
+                            HStack(spacing: 4) {
+                                Button {
+                                    store.openFileCard(card)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "paperclip")
+                                            .font(.system(size: 10))
+                                            .foregroundColor(GlassTheme.textTertiary)
+                                        Text(card.fileName)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(GlassTheme.textPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Menu {
+                                    Button {
+                                        store.openFileCard(card)
+                                    } label: {
+                                        Label("打开文件", systemImage: "doc")
+                                    }
+                                    Button {
+                                        store.revealFileCard(card)
+                                    } label: {
+                                        Label("打开所在位置", systemImage: "folder")
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 10, weight: .semibold))
                                         .foregroundColor(GlassTheme.textTertiary)
-                                    Text(card.fileName)
-                                        .font(.system(size: 11))
-                                        .foregroundColor(GlassTheme.textPrimary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer()
+                                        .frame(width: 20, height: 20)
+                                        .contentShape(Circle())
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                            }
+                            .contextMenu {
+                                Button {
+                                    store.openFileCard(card)
+                                } label: {
+                                    Label("打开文件", systemImage: "doc")
+                                }
+                                Button {
+                                    store.revealFileCard(card)
+                                } label: {
+                                    Label("打开所在位置", systemImage: "folder")
                                 }
                             }
-                            .buttonStyle(.plain)
                         }
                         if hiddenSourceCount > 0 {
                             expandToggleButton(
@@ -601,8 +633,7 @@ struct RoomOverviewInspectorView: View {
     }
 
     private func reloadWorkspaceSummary() async {
-        let brief = await WorkspaceManager.shared.readWorkspaceBriefAsync(in: room, limit: 1200)
-        let files = await WorkspaceManager.shared.listVisibleFilesAsync(in: room)
+        let (brief, files) = await store.overviewWorkspace(in: room)
         guard !Task.isCancelled else { return }
         workspaceData = (room.id, brief, files)
     }

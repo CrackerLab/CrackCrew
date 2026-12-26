@@ -18,6 +18,15 @@ public enum ExecutionPermissionMode: String, Codable, CaseIterable, Identifiable
         }
     }
 
+    /// A queued turn may lose privileges but never gain them from a later selection.
+    func limited(to ceiling: Self) -> Self {
+        switch (self, ceiling) {
+        case (.safe, _), (_, .safe): return .safe
+        case (.auto, _), (_, .auto): return .auto
+        case (.turbo, .turbo): return .turbo
+        }
+    }
+
     public var badgeSubtitle: String {
         switch self {
         case .safe: return "Default · 只读沙盒"
@@ -127,6 +136,7 @@ public struct AgentConfig: Identifiable, Codable, Equatable, Sendable {
     public var reasoningEffort: String? = nil // Optional override: "low", "medium", "high", "xhigh", "max", "ultra"
     public var apiBaseURL: String        // Only for openAIAPI
     public var apiKey: String            // Only for openAIAPI
+    public var customJSONEvents: Bool? = nil
     public var customCommandTemplate: String // Only for customCLI, supports {{prompt}}
     public var accent: AgentAccent
     public var canBeOrchestrator: Bool
@@ -156,11 +166,56 @@ public struct AgentConfig: Identifiable, Codable, Equatable, Sendable {
         self.userDisabled = userDisabled
     }
 
-    /// Identifies built-in zero-cost OpenCode free-tier members so UI selectors can fold them neatly by default.
+    /// The OpenCode provider lists both standard and limited-time free models.
+    /// An old "free-" agent ID, a display name or an unset model does not establish pricing.
+    public static func isOpenCodeFreeModel(_ identifier: String) -> Bool {
+        guard identifier.hasPrefix("opencode/") else { return false }
+        if identifier == "opencode/big-pickle" { return true }
+        guard identifier.hasSuffix("-free") else { return false }
+        let name = identifier.dropFirst("opencode/".count).dropLast(5)
+        return name.utf8.contains(where: asciiAlphanumeric) &&
+            name.utf8.allSatisfy { asciiAlphanumeric($0) || $0 == 45 || $0 == 46 || $0 == 95 }
+    }
+
+    private static func asciiAlphanumeric(_ c: UInt8) -> Bool {
+        (48...57).contains(c) || (65...90).contains(c) || (97...122).contains(c)
+    }
+
     public var isFreePoolAgent: Bool {
-        if isFreeBuiltin == true { return true }
-        if id.hasPrefix("free-") { return true }
-        return driver == .opencodeCLI && modelId.lowercased().hasPrefix("opencode/")
+        driver == .opencodeCLI && Self.isOpenCodeFreeModel(modelId)
+    }
+
+    public var needsOpenCodeReview: Bool {
+        isFreeBuiltin == true && driver == .opencodeCLI && !isFreePoolAgent
+    }
+
+    static let catalogRole = "OpenCode 同步成员 · 免费期与限额以服务方为准"
+
+    var generatedFreeLabel: Bool {
+        guard name.hasSuffix(" Free") else { return false }
+        if Self.builtInFreeRoster().contains(where: { $0.id == id && $0.name == name }) { return true }
+        let slug = (modelId.split(separator: "/", maxSplits: 1).last.map(String.init) ?? "")
+            .replacingOccurrences(of: "-free", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_ "))
+        return name == Self.freeDisplayName(slug)
+    }
+
+    static func freeDisplayName(_ slug: String) -> String {
+        slug.split(separator: "-").map { token -> String in
+            let s = String(token)
+            return s.count <= 3 ? s.uppercased() : s.prefix(1).uppercased() + s.dropFirst()
+        }.joined(separator: " ") + " Free"
+    }
+
+    /// Correct generated labels only. Preserve user edits, history, IDs and membership.
+    mutating func reconcileLegacyFreeMember() {
+        guard isFreeBuiltin == true else { return }
+        if roleSummary == "OpenCode 实时同步免费模型 · 零费用" {
+            if !isFreePoolAgent && generatedFreeLabel { name.removeLast(5) }
+            roleSummary = isFreePoolAgent ? Self.catalogRole : "请核对模型及计费方式"
+        }
+        if driver != .opencodeCLI { isFreeBuiltin = nil }
+        if needsOpenCodeReview { isEnabled = false }
     }
 
     public static func defaultRoster() -> [AgentConfig] {
@@ -213,7 +268,7 @@ public struct AgentConfig: Identifiable, Codable, Equatable, Sendable {
         ] + builtInFreeRoster()
     }
 
-    /// All 12 verified zero-cost built-in OpenCode Zen free models (zero extra login or API key needed).
+    /// Initial suggestions. The local catalog and user opt-outs determine availability.
     public static func builtInFreeRoster() -> [AgentConfig] {
         let specs: [(id: String, name: String, handle: String, modelId: String, role: String, accent: AgentAccent)] = [
             ("free-ds-41", "DeepSeek 4.1 Free", "dsfree", "opencode/deepseek-v4.1-flash-free", "免费极速 · 综合问答与初稿", .indigo),
@@ -309,6 +364,8 @@ public struct ToolActivity: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID = UUID()
     public var label: String
     public var timestamp: Date = Date()
+    /// Optional so older histories remain decodable without a database migration.
+    public var isProgressSummary: Bool? = nil
 }
 
 public struct FileCardItem: Identifiable, Codable, Equatable, Sendable {
@@ -397,8 +454,24 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
     public var resolvedReasoningEffort: String? = nil
     public var usage: TokenUsageSnapshot? = nil
     public var sourceUserMessageID: UUID? = nil
+    // Absent in legacy histories. Only set between submission and first driver handoff.
+    public var awaitingDispatch: Bool? = nil
+    var deliveries: [DeliveryReceipt]? = nil
+    public internal(set) var wasStopped: Bool? = nil
     var workspaceChanges: [ReviewFileChange]? = nil
     var reviewReceipt: ReviewReceipt? = nil
+    public internal(set) var decision: ReplyDecision? = nil
+    public internal(set) var decisionReplyTo: UUID? = nil
+    // Only the questions already presented when this request joined the queue
+    // may be closed by its eventual success. Nil retains the normal turn boundary.
+    var supersededWhenQueued: [UUID]? = nil
+
+    // Undelivered user requests stay visible in the transcript but are not model context.
+    var canIncludeInContext: Bool {
+        guard senderType.isConversationContent, !isStreaming, !isError,
+              wasStopped != true, awaitingDispatch != true else { return false }
+        return senderType != .user || deliveries == nil || hasSuccessfulDelivery
+    }
 }
 
 // MARK: - Watchdog Configuration & State
@@ -523,6 +596,8 @@ public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
     public var createdAt: Date = Date()
     public var updatedAt: Date = Date()
     public var messages: [ChatMessage] = []
+    /// Only explicitly selected source rooms may contribute automatic excerpts to this room.
+    public internal(set) var recallSourceIDs: [UUID]? = nil
     // Kept for older app versions. Only a validated binding can authorize a resume.
     public var agentSessions: [String: String] = [:]
     public internal(set) var sessionBindings: [String: AgentSessionBinding]? = nil
@@ -531,9 +606,10 @@ public struct TaskRoom: Identifiable, Codable, Equatable, Sendable {
     public var compressedUpToCount: Int? = nil
     public var verifiedCompressionThrough: Int? = nil
     public var verifiedCompressionBrief: String? = nil
+    var compressionResume: CompressionResume? = nil
     public var memberIds: [String]? = nil // Per-room group roster (nil = all enabled agents for backwards compatibility)
     public var orchestratorId: String? = nil
-    public var hasAutoTitled: Bool? = nil // True once background auto-title summarization has run
+    public var hasAutoTitled: Bool? = nil // Keeps existing titles stable across upgrades and local title generation
     public var todos: [TaskTodoItem]? = nil // Implicit multi-step task checklist (nil/empty = completely hidden)
     var checkpointTurns: [UUID: CheckpointChatTurn]? = nil
     var lastAppliedUndo: String? = nil
@@ -589,7 +665,8 @@ struct RunnerResult {
     var resolvedModel: String? = nil
     var resolvedReasoningEffort: String? = nil
     var usage: TokenUsageSnapshot? = nil
-    var thinkingText: String = ""
+    var receivedThinkingSignal: Bool = false
+    var blockedBeforeLaunch: Bool = false
 }
 
 // MARK: - Resilient Forward/Backward-Compatible Decoders (Never Fail Old Databases on Schema Evolution)
@@ -607,6 +684,7 @@ extension AgentConfig {
         reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
         apiBaseURL = try c.decodeIfPresent(String.self, forKey: .apiBaseURL) ?? ""
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        customJSONEvents = try c.decodeIfPresent(Bool.self, forKey: .customJSONEvents)
         customCommandTemplate = try c.decodeIfPresent(String.self, forKey: .customCommandTemplate) ?? ""
         accent = try c.decodeIfPresent(AgentAccent.self, forKey: .accent) ?? .cyan
         canBeOrchestrator = try c.decodeIfPresent(Bool.self, forKey: .canBeOrchestrator) ?? false
@@ -668,8 +746,14 @@ extension ChatMessage {
         resolvedReasoningEffort = try c.decodeIfPresent(String.self, forKey: .resolvedReasoningEffort)
         usage = try c.decodeIfPresent(TokenUsageSnapshot.self, forKey: .usage)
         sourceUserMessageID = try c.decodeIfPresent(UUID.self, forKey: .sourceUserMessageID)
+        awaitingDispatch = try c.decodeIfPresent(Bool.self, forKey: .awaitingDispatch)
+        deliveries = try c.decodeIfPresent([DeliveryReceipt].self, forKey: .deliveries)
+        wasStopped = try c.decodeIfPresent(Bool.self, forKey: .wasStopped)
         workspaceChanges = try c.decodeIfPresent([ReviewFileChange].self, forKey: .workspaceChanges)
         reviewReceipt = try c.decodeIfPresent(ReviewReceipt.self, forKey: .reviewReceipt)
+        decision = try c.decodeIfPresent(ReplyDecision.self, forKey: .decision)
+        decisionReplyTo = try c.decodeIfPresent(UUID.self, forKey: .decisionReplyTo)
+        supersededWhenQueued = try c.decodeIfPresent([UUID].self, forKey: .supersededWhenQueued)
     }
 }
 
@@ -699,6 +783,7 @@ extension TaskRoom {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
         messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        recallSourceIDs = try c.decodeIfPresent([UUID].self, forKey: .recallSourceIDs)
         agentSessions = try c.decodeIfPresent([String: String].self, forKey: .agentSessions) ?? [:]
         // Damaged or newer optional session metadata must not prevent a room and its chat from loading.
         sessionBindings = try? c.decodeIfPresent([String: AgentSessionBinding].self, forKey: .sessionBindings)
@@ -707,6 +792,7 @@ extension TaskRoom {
         compressedUpToCount = try c.decodeIfPresent(Int.self, forKey: .compressedUpToCount)
         verifiedCompressionThrough = try c.decodeIfPresent(Int.self, forKey: .verifiedCompressionThrough)
         verifiedCompressionBrief = try c.decodeIfPresent(String.self, forKey: .verifiedCompressionBrief)
+        compressionResume = try c.decodeIfPresent(CompressionResume.self, forKey: .compressionResume)
         memberIds = try c.decodeIfPresent([String].self, forKey: .memberIds)
         orchestratorId = try c.decodeIfPresent(String.self, forKey: .orchestratorId)
         hasAutoTitled = try c.decodeIfPresent(Bool.self, forKey: .hasAutoTitled)

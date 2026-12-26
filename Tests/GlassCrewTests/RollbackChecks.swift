@@ -219,6 +219,46 @@ extension StabilityTests {
         await store.prepareToQuit()
     }
 
+    @Test func testNoChangeDoesNotConsumeThePreviousUndo() throws {
+        let root = try fixture()
+        let history = WorkspaceHistory(directory: root)
+        let file = root.appendingPathComponent("draft.txt")
+        try Data("version A".utf8).write(to: file)
+        let first = try history.begin()
+        try Data("version B".utf8).write(to: file)
+        let diff = try history.finish(first)
+        checkEqual(diff.map(\.path), ["draft.txt"])
+        let preview = try require(history.undoPreview())
+        for _ in 0..<3 {
+            let idle = try history.begin()
+            check(try history.finish(idle).isEmpty)
+        }
+        checkEqual(try history.undoPreview(), preview)
+        checkEqual(try checkpointGit(["for-each-ref", "refs/crackcrew/pending"], in: root), "")
+        _ = try history.undo()
+        checkEqual(try String(contentsOf: file, encoding: .utf8), "version A")
+        checkFalse(history.hasUndo())
+    }
+
+    @Test func testAChangedPendingCheckpointCannotPartlyPublish() throws {
+        let root = try fixture()
+        let history = WorkspaceHistory(directory: root)
+        let file = root.appendingPathComponent("status.txt")
+        try Data("before".utf8).write(to: file)
+        let round = try history.begin()
+        try Data("after".utf8).write(to: file)
+        // Simulate a competing update between the before and after snapshots.
+        let ref = "refs/crackcrew/pending/\(round.id.uuidString)"
+        _ = try checkpointGit(["update-ref", ref, "HEAD", round.before], in: root)
+        do {
+            _ = try history.finish(round)
+            check(false)
+        } catch WorkspaceHistory.Failure.git {}
+        checkEqual(try checkpointGit(["for-each-ref", "refs/crackcrew/latest"], in: root), "")
+        checkEqual(try checkpointGit(["rev-parse", ref], in: root), try checkpointGit(["rev-parse", "HEAD"], in: root))
+        checkEqual(try String(contentsOf: file, encoding: .utf8), "after")
+    }
+
     private func checkpointGit(_ args: [String], in directory: URL) throws -> String {
         var output = Data()
         let result = try Subprocess.run(executable: URL(fileURLWithPath: "/usr/bin/git"),

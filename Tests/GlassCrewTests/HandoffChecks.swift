@@ -106,6 +106,8 @@ struct HandoffRegressionChecks {
         let root = try testDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, workspace, one, _) = try await makeStore(in: root)
+        // This fixture emits structured session events and exercises native resume.
+        store.agents[0].customJSONEvents = true
         let resume = store.createNewRoom(title: "Resume context", customMemberIds: [one.id])
         store.rooms[0].hasAutoTitled = true
         let directory = await workspace.ensureRoomReady(for: resume, agents: [one])

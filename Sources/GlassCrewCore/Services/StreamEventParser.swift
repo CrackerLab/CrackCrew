@@ -1,12 +1,12 @@
 import Foundation
 
-// MARK: - Unified NDJSON Stream Parser (Verified for agy 1.5.26, codex 0.174.0, opencode 1.19.6)
+// MARK: - Unified NDJSON Stream Parser (Verified for agy 1.5.30, codex 0.174.0, opencode 1.19.6)
 
 final class StreamEventParser {
     let driver: DriverType
     private let lock = NSLock()
     private var accumulatedText = ""
-    private var accumulatedThinking = ""
+    private var agyResponseStep: Int?
     private var lastFullMessage = ""
     /// UTF-16 length of `lastFullMessage`. Snapshot streams (OpenCode/Codex) resend the full text on every
     /// event; JSONSerialization hands us bridged NSStrings, so Character-level `hasPrefix`/`count` on them is
@@ -16,16 +16,33 @@ final class StreamEventParser {
     private var seenReasoningPartLengths: [String: Int] = [:]
     private var _capturedSessionId: String?
     private var _capturedError: String?
+    private var sawCodexReconnect = false
     private var _capturedToolError: String?
     private var _capturedModel: String?
     private var _capturedUsage: TokenUsageSnapshot?
     private var _agyAccumulatedUsage = TokenUsageSnapshot()
     private var _openCodeAccumulatedUsage = TokenUsageSnapshot()
-    private var _openCodeCurrentStepText = ""
+    private let customJSONEvents: Bool
+    private var customLineSeen = false
+    private var plainStream = PlainTextStream()
+    private var partOrder: [String] = []
+    private var parts: [String: String] = [:]
+    private var _openCodeCurrentStepText: String {
+        partOrder.compactMap { parts[$0] }.joined(separator: "\n\n")
+    }
+
+    private func resetOpenCodeStep() {
+        parts.removeAll(keepingCapacity: true)
+        partOrder.removeAll(keepingCapacity: true)
+        setLastFullMessage("", length: 0)
+    }
     private var _openCodeFinalStopText = ""
     private var _confirmedCompletion = false
 
     var confirmedCompletion: Bool { lock.withLock { _confirmedCompletion } }
+    var endedDuringReconnect: Bool {
+        lock.withLock { sawCodexReconnect && !_confirmedCompletion && _capturedError == nil }
+    }
 
     var capturedSessionId: String? {
         lock.lock()
@@ -63,30 +80,126 @@ final class StreamEventParser {
         return _openCodeAccumulatedUsage.hasData ? _openCodeAccumulatedUsage : nil
     }
 
-    func accumulatedThinkingText() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return accumulatedThinking.trimmingCharacters(in: .whitespacesAndNewlines)
+    private var progressSnapshots: [String: ToolActivity] = [:]
+    private var snapshotOrder: [String] = []
+    private var trailingSpaces: Set<String> = []
+    private var finishedCodexIDs: [String] = []
+    private var _receivedThinkingSignal = false
+    var receivedThinkingSignal: Bool { lock.withLock { _receivedThinkingSignal } }
+    private var codexLastAnswerID: String?
+    private var codexDraftMayBeProgress = false
+
+    /// Only strings explicitly addressed to the user enter this lane. Do not use tool inputs,
+    /// command output, internal thoughts, provider IDs or reasoning payloads as bubble text.
+    private func publicStep(_ value: String, key: String? = nil, clearsDraft: Bool = false) -> ReplyProgressEvent? {
+        let label = ToolActivity.shortLabel(value)
+        guard !label.isEmpty else { return clearsDraft ? .replaceDraft("") : nil }
+        var step = ToolActivity(label: label, isProgressSummary: true)
+        if let key, !key.isEmpty {
+            if let old = progressSnapshots[key] {
+                if !clearsDraft && label == old.label { return nil }
+                step.id = old.id
+                step.timestamp = old.timestamp
+            } else {
+                snapshotOrder.append(key)
+                if snapshotOrder.count > ToolActivity.historyLimit {
+                    let first = snapshotOrder.removeFirst()
+                    progressSnapshots[first] = nil
+                    trailingSpaces.remove(first)
+                }
+            }
+            progressSnapshots[key] = step
+        }
+        return .step(step, clearsDraft: clearsDraft)
     }
 
-    init(driver: DriverType) {
+    private func publicDelta(_ delta: String, key: String) -> ReplyProgressEvent? {
+        let previous = progressSnapshots[key]?.label ?? ""
+        guard !delta.isEmpty, previous.count < ToolActivity.labelLimit else { return nil }
+        let separator = trailingSpaces.remove(key) != nil ? " " : ""
+        let progress = publicStep(previous + separator + delta, key: key)
+        if progressSnapshots[key] != nil && delta.last?.isWhitespace == true {
+            trailingSpaces.insert(key)
+        }
+        return progress
+    }
+
+    private func thinkingSignal(_ text: String?, snapshotID: String? = nil) -> ReplyProgressEvent? {
+        guard let text, !text.isEmpty else { return nil }
+        if let snapshotID, !snapshotID.isEmpty {
+            let length = text.utf16.count
+            guard length > seenReasoningPartLengths[snapshotID, default: 0] else { return nil }
+            seenReasoningPartLengths[snapshotID] = length
+        }
+        _receivedThinkingSignal = true
+        return .thinking
+    }
+
+    private func moveDraftToProgress() -> ReplyProgressEvent? {
+        guard !accumulatedText.isEmpty else { return nil }
+        let text = accumulatedText
+        accumulatedText = ""
+        setLastFullMessage("", length: 0)
+        if let id = codexLastAnswerID, !id.isEmpty {
+            finishedCodexIDs.append(id)
+            if finishedCodexIDs.count > ToolActivity.historyLimit { finishedCodexIDs.removeFirst() }
+        }
+        codexLastAnswerID = nil
+        codexDraftMayBeProgress = false
+        return publicStep(text, clearsDraft: true)
+    }
+
+    private func toolLabel(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.contains("read") || lower.contains("view") || lower == "list_dir" { return "读取文件" }
+        if lower.contains("write") || lower.contains("edit") || lower.contains("replace") { return "编辑文件" }
+        if lower.contains("web_search") || lower.contains("search_web") { return "搜索网页" }
+        if lower.contains("grep") || lower.contains("find") || lower.contains("search") { return "查找资料" }
+        if lower == "bash" || lower.contains("command") || lower == "shell" { return "执行命令" }
+        return "调用工具"
+    }
+
+    init(driver: DriverType, customJSONEvents: Bool = false) {
         self.driver = driver
+        self.customJSONEvents = customJSONEvents
     }
 
-    func consume(line: String) -> (textDelta: String?, thinkingDelta: String?, activity: String?,
-                                   usageUpdated: Bool, observedEvent: Bool) {
+    struct ParsedEvent {
+        var textDelta: String?
+        var progress: ReplyProgressEvent?
+        var activity: String?
+        var usageUpdated = false
+        var observedEvent = false
+        var outputEnded = false
+    }
+
+    private func plainLine(_ line: String) -> ParsedEvent {
+        let chunk = customLineSeen ? "\n" + line : line
+        customLineSeen = true
+        accumulatedText += chunk
+        return ParsedEvent(textDelta: chunk)
+    }
+
+    func consumePlainBytes(_ data: Data, final: Bool = false) -> String? {
+        guard driver == .customCLI && !customJSONEvents else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let delta = plainStream.consume(data, final: final)
+        guard !delta.isEmpty else { return nil }
+        accumulatedText += delta
+        return delta
+    }
+
+    func consume(line: String) -> ParsedEvent {
         lock.lock()
         defer { lock.unlock() }
 
+        if driver == .customCLI && !customJSONEvents { return plainLine(line) }
         guard line.first == "{",
               let data = line.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            if driver == .customCLI {
-                let chunk = accumulatedText.isEmpty ? line : "\n\(line)"
-                accumulatedText += chunk
-                return (chunk, nil, nil, false, false)
-            }
-            return (nil, nil, nil, false, false)
+            if driver == .customCLI { return plainLine(line) }
+            return ParsedEvent()
         }
 
         // Capture session / conversation / thread ID, actual runtime model & exact token/cache telemetry
@@ -94,7 +207,8 @@ final class StreamEventParser {
         captureRuntimeModel(from: json)
         let usageUpdated = captureTokenUsage(from: json)
 
-        let res: (textDelta: String?, thinkingDelta: String?, activity: String?)
+        let previouslyFinished = _confirmedCompletion || _capturedError != nil
+        let res: (textDelta: String?, progress: ReplyProgressEvent?, activity: String?)
         switch driver {
         case .agyCLI:
             res = consumeAgyEvent(json)
@@ -103,11 +217,31 @@ final class StreamEventParser {
         case .opencodeCLI:
             res = consumeOpenCodeEvent(json)
         case .customCLI, .openAIAPI:
-            let g = consumeGenericEvent(json)
-            res = (g.textDelta, nil, g.activity)
+            let type = (json["type"] as? String ?? "").lowercased()
+            if type == "progress" || type == "commentary" {
+                let key = json["id"] as? String
+                let progress: ReplyProgressEvent?
+                if let delta = json["delta"] as? String {
+                    progress = publicDelta(delta, key: key ?? "custom-progress")
+                } else {
+                    progress = publicStep(json["text"] as? String ?? "", key: key)
+                }
+                res = (nil, progress, nil)
+            } else if Self.isThinkingEvent(type) ||
+                        Self.isThinkingEvent((json["delta"] as? [String: Any])?["type"] as? String) {
+                _receivedThinkingSignal = true
+                res = (nil, .thinking, nil)
+            } else {
+                let g = consumeGenericEvent(json)
+                res = (g.textDelta, nil, g.activity)
+            }
         }
         let observedEvent = (json["type"] as? String)?.isEmpty == false
-        return (res.textDelta, res.thinkingDelta, res.activity, usageUpdated, observedEvent)
+        // A terminal frame often arrives long before process cleanup or a usage trailer.
+        // Only controls the typing indicator. Exit status still decides whether the turn succeeded.
+        return ParsedEvent(textDelta: res.textDelta, progress: res.progress, activity: res.activity,
+                           usageUpdated: usageUpdated, observedEvent: observedEvent,
+                           outputEnded: !previouslyFinished && (_confirmedCompletion || _capturedError != nil))
     }
 
     func finalAccumulatedText() -> String {
@@ -126,9 +260,9 @@ final class StreamEventParser {
         return lastFullMessage.count > accumulatedText.count ? lastFullMessage : accumulatedText
     }
 
-    // MARK: - 1. Antigravity CLI (`agy 1.5.26` --output-format stream-json)
+    // MARK: - 1. Antigravity CLI (`agy 1.5.30` --output-format stream-json)
 
-    private func consumeAgyEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
+    private func consumeAgyEvent(_ json: [String: Any]) -> (textDelta: String?, progress: ReplyProgressEvent?, activity: String?) {
         let agyEvent = (json["event"] as? String ?? "").lowercased()
 
         if agyEvent == "step_update", let step = json["step_update"] as? [String: Any] {
@@ -138,25 +272,28 @@ final class StreamEventParser {
             let stepType = (step["step_type"] as? String ?? "").lowercased()
             let state = (step["state"] as? String ?? "").uppercased()
 
+            let stepIndex = step["step_index"] as? Int
+            let thought = (step["thinking_delta"] as? String) ?? (step["thought_delta"] as? String)
             if stepType == "thinking" || stepType == "thought" || stepType == "reasoning" {
-                if let delta = (step["thinking_delta"] as? String) ?? (step["thought_delta"] as? String) ?? (step["text_delta"] as? String),
-                   !delta.isEmpty {
-                    accumulatedThinking += delta
-                    return (nil, delta, nil)
-                }
+                return (nil, thinkingSignal(thought ?? step["text_delta"] as? String), nil)
+            }
+            if stepType == "progress" || stepType == "commentary" {
+                let key = "agy-step-\(stepIndex ?? -1)"
+                if let delta = step["text_delta"] as? String { return (nil, publicDelta(delta, key: key), nil) }
+                if let text = step["text"] as? String { return (nil, publicStep(text, key: key), nil) }
                 return (nil, nil, nil)
             }
-
             if stepType == "agent_response" {
-                if let tDelta = (step["thinking_delta"] as? String) ?? (step["thought_delta"] as? String), !tDelta.isEmpty {
-                    accumulatedThinking += tDelta
-                    return (nil, tDelta, nil)
+                let text = step["text_delta"] as? String
+                var progress = thinkingSignal(thought)
+                if let text, !text.isEmpty {
+                    if let stepIndex, let previous = agyResponseStep, previous != stepIndex {
+                        progress = moveDraftToProgress() ?? progress
+                    }
+                    agyResponseStep = stepIndex
+                    accumulatedText += text
                 }
-                if let delta = step["text_delta"] as? String, !delta.isEmpty {
-                    accumulatedText += delta
-                    return (delta, nil, nil)
-                }
-                return (nil, nil, nil)
+                return (text, progress, nil)
             }
 
             if stepType == "tool" {
@@ -175,16 +312,7 @@ final class StreamEventParser {
                     guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
                     seenActivityKeys.insert(dedupeKey)
 
-                    if let params = toolInfo?["parameters"] as? [String: Any] {
-                        if let cmd = (params["CommandLine"] as? String) ?? (params["command"] as? String), !cmd.isEmpty {
-                            return (nil, nil, "执行：\(compactCommand(cmd))")
-                        }
-                        if let path = (params["Path"] as? String) ?? (params["TargetFile"] as? String) ?? (params["AbsolutePath"] as? String), !path.isEmpty {
-                            let base = (path as NSString).lastPathComponent
-                            return (nil, nil, "\(friendlyToolVerb(toolName)) \(base)")
-                        }
-                    }
-                    return (nil, nil, "调用 \(toolName)")
+                    return (nil, moveDraftToProgress(), toolLabel(toolName))
                 }
             }
 
@@ -211,10 +339,15 @@ final class StreamEventParser {
                 let names = denied.compactMap { ($0["display_name"] as? String) ?? ($0["action"] as? String) }.joined(separator: "、")
                 _capturedError = "无头模式下权限被拒（\(names.isEmpty ? "工具调用" : names)），当前只读/受限模式不允许执行该操作。"
             }
-            if accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !response.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               (_confirmedCompletion || accumulatedText.isEmpty), response != accumulatedText {
+                let old = accumulatedText
                 accumulatedText = response
-                return (response, nil, nil)
+                if old.isEmpty { return (response, nil, nil) }
+                if (response as NSString).hasPrefix(old) {
+                    return ((response as NSString).substring(from: old.utf16.count), nil, nil)
+                }
+                return (nil, .replaceDraft(response), nil)
             }
             return (nil, nil, nil)
         }
@@ -224,13 +357,17 @@ final class StreamEventParser {
             return (nil, nil, nil)
         }
 
+        guard !Self.isThinkingEvent(agyEvent), !Self.isThinkingEvent(json["type"] as? String) else {
+            _receivedThinkingSignal = true
+            return (nil, .thinking, nil)
+        }
         let g = consumeGenericEvent(json)
         return (g.textDelta, nil, g.activity)
     }
 
     // MARK: - 2. Codex CLI (`codex-cli 0.174.0` exec --json)
 
-    private func consumeCodexEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
+    private func consumeCodexEvent(_ json: [String: Any]) -> (textDelta: String?, progress: ReplyProgressEvent?, activity: String?) {
         let eventType = (json["type"] as? String ?? "").lowercased()
 
         if eventType == "turn.completed" {
@@ -242,7 +379,22 @@ final class StreamEventParser {
             let msg = (json["message"] as? String)
                 ?? (errObj?["message"] as? String)
                 ?? (json["error"] as? String)
-            _capturedError = msg ?? "Codex 报告本轮失败。"
+            // The CLI owns reconnection. A numbered notice alone is not a
+            // terminal frame. A genuine error or a missing turn.completed still fails.
+            if eventType == "error", _capturedError == nil, !_confirmedCompletion, let msg,
+               msg.utf8.count <= 96,
+               msg.range(of: #"(?i)^\s*reconnecting(?:\.{3}|…)?\s+[0-9]{1,3}/[0-9]{1,3}\s*$"#,
+                         options: .regularExpression) != nil {
+                sawCodexReconnect = true
+                return (nil, nil, "Codex 正在重新连接…")
+            }
+            // Some versions emit a detailed error followed by a generic turn.failed.
+            // Keep the diagnostic that explains how the user can recover.
+            if let msg, !msg.isEmpty, _capturedError.flatMap(CodexRejection.model(in:)) == nil {
+                _capturedError = msg
+            } else if _capturedError == nil {
+                _capturedError = "Codex 报告本轮失败。"
+            }
             return (nil, nil, nil)
         }
 
@@ -254,61 +406,79 @@ final class StreamEventParser {
         let itemId = (item["id"] as? String) ?? ""
 
         if itemType == "agent_message" || itemType == "message" {
-            if let text = item["text"] as? String, !text.isEmpty {
-                return (computeDelta(newText: text), nil, nil)
+            let phase = (item["phase"] as? String ?? json["phase"] as? String ?? "").lowercased()
+            let blocks = item["content"] as? [[String: Any]] ?? []
+            let text = item["text"] as? String ?? blocks.compactMap { block -> String? in
+                let channel = block["type"] as? String ?? "text"
+                return ["text", "output_text"].contains(channel) ? block["text"] as? String : nil
+            }.joined()
+            guard !text.isEmpty else { return (nil, nil, nil) }
+            if phase == "commentary" || phase == "progress" {
+                return (nil, publicStep(text, key: itemId), nil)
             }
-            if let contentArr = item["content"] as? [[String: Any]] {
-                let joined = contentArr.compactMap { $0["text"] as? String }.joined()
-                if !joined.isEmpty {
-                    return (computeDelta(newText: joined), nil, nil)
-                }
+            guard phase.isEmpty || phase == "final_answer" || phase == "final" else { return (nil, nil, nil) }
+            guard !finishedCodexIDs.contains(itemId) else { return (nil, nil, nil) }
+            let fresh = !itemId.isEmpty && codexLastAnswerID != nil && codexLastAnswerID != itemId
+            var promotion: ReplyProgressEvent?
+            if fresh && codexDraftMayBeProgress {
+                promotion = moveDraftToProgress()
+            } else if fresh {
+                setLastFullMessage("", length: 0)
             }
-            return (nil, nil, nil)
-        }
-
-        // Deduplicate started/completed activity items by item.id
-        let dedupeKey = itemId.isEmpty ? "codex-\(itemType)-\(eventType)" : "codex-\(itemId)"
-        if itemType == "command_execution" {
-            let status = (item["status"] as? String ?? "").lowercased()
-            let exitCode = item["exit_code"] as? Int
-            if status == "failed" || (exitCode != nil && exitCode != 0) {
-                let cmd = (item["command"] as? String) ?? "终端命令"
-                let errOut = (item["aggregated_output"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                _capturedToolError = "命令执行失败（\(compactCommand(cmd))）：\(errOut.isEmpty ? "退出码 \(exitCode ?? -1)" : String(errOut.prefix(180)))"
+            codexDraftMayBeProgress = phase.isEmpty
+            // A new snapshot for the same item can revise a previous word instead of extending it.
+            if !itemId.isEmpty, codexLastAnswerID == itemId, !lastFullMessage.isEmpty,
+               !(text as NSString).hasPrefix(lastFullMessage) {
+                let previous = accumulatedText as NSString
+                accumulatedText = previous.substring(to: max(0, previous.length - lastFullMessageUTF16Count)) + text
+                setLastFullMessage(text, length: (text as NSString).length)
+                return (nil, .replaceDraft(accumulatedText), nil)
             }
-            guard eventType == "item.started" || !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
-            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
-            seenActivityKeys.insert(dedupeKey)
-            let cmd = (item["command"] as? String) ?? "终端命令"
-            return (nil, nil, "执行：\(compactCommand(cmd))")
-        }
-
-        if itemType == "file_change" {
-            guard !seenActivityKeys.contains(dedupeKey) else { return (nil, nil, nil) }
-            seenActivityKeys.insert(dedupeKey)
-            return (nil, nil, "更新了工作区文件")
+            codexLastAnswerID = itemId
+            return (computeDelta(newText: text), promotion, nil)
         }
 
         if itemType == "reasoning" {
-            let key = itemId.isEmpty ? "codex-reasoning-\(seenReasoningPartLengths.count)" : "codex-reasoning-\(itemId)"
-            if let text = item["text"] as? String, !text.isEmpty {
-                let delta = appendReasoningChunk(partKey: key, fullText: text)
-                return (nil, delta, nil)
+            let summary = (item["summary"] as? [[String: Any]])?.compactMap { block -> String? in
+                guard block["type"] as? String == "summary_text" else { return nil }
+                return block["text"] as? String
+            }.joined(separator: " ") ?? item["summary"] as? String
+            if let summary, !summary.isEmpty {
+                return (nil, publicStep(summary, key: itemId), nil)
             }
-            return (nil, nil, nil)
+            return (nil, thinkingSignal(item["text"] as? String, snapshotID: itemId), nil)
         }
 
-        return (nil, nil, nil)
+        let label: String
+        switch itemType {
+        case "command_execution":
+            let status = (item["status"] as? String ?? "").lowercased()
+            let exitCode = item["exit_code"] as? Int
+            if status == "failed" || (exitCode != nil && exitCode != 0) {
+                _capturedToolError = "命令执行失败（退出码 \(exitCode ?? -1)）。"
+            }
+            label = "执行命令"
+        case "file_change": label = "编辑工作区文件"
+        case "web_search": label = "搜索网页"
+        case "mcp_tool_call", "dynamic_tool_call": label = "调用工具"
+        case "collab_tool_call": label = "协调成员"
+        case "todo_list": label = "更新任务清单"
+        default: return (nil, nil, nil)
+        }
+        guard itemId.isEmpty || seenActivityKeys.insert("codex-\(itemId)").inserted else { return (nil, nil, nil) }
+        // Older exec --json omits phase. A tool call closes the preceding public work update.
+        return (nil, codexDraftMayBeProgress ? moveDraftToProgress() : nil, label)
     }
 
-    // MARK: - 3. OpenCode CLI (`opencode 1.19.6` run --format json --thinking)
+    // MARK: - 3. OpenCode CLI (`opencode 1.19.6` run --format json)
 
-    private func consumeOpenCodeEvent(_ json: [String: Any]) -> (textDelta: String?, thinkingDelta: String?, activity: String?) {
+    private func consumeOpenCodeEvent(_ json: [String: Any]) -> (textDelta: String?, progress: ReplyProgressEvent?, activity: String?) {
         let eventType = (json["type"] as? String ?? "").lowercased()
 
         if eventType == "step_start" {
             _confirmedCompletion = false
-            _openCodeCurrentStepText = ""
+            _openCodeFinalStopText = ""
+            resetOpenCodeStep()
             return (nil, nil, nil)
         }
 
@@ -322,10 +492,9 @@ final class StreamEventParser {
             } else if ["length", "error", "content-filter", "content_filter"].contains(reason) {
                 _capturedError = "OpenCode 提前结束本轮（\(reason)），已保留收到的内容。"
             }
-            // If reason == "tool-calls", any short English narration emitted before calling tools
-            // stays out of `_openCodeFinalStopText` so the final bubble contains ONLY the clean final answer!
-            _openCodeCurrentStepText = ""
-            return (nil, nil, nil)
+            let progress = reason == "tool-calls" ? moveDraftToProgress() : nil
+            resetOpenCodeStep()
+            return (nil, progress, nil)
         }
 
         if eventType == "error" {
@@ -336,17 +505,23 @@ final class StreamEventParser {
 
         if let part = json["part"] as? [String: Any] {
             let partType = (part["type"] as? String ?? eventType).lowercased()
-            if partType == "reasoning" || eventType == "reasoning",
-               let text = part["text"] as? String, !text.isEmpty {
-                let partId = (part["id"] as? String) ?? "oc-reasoning-\(seenReasoningPartLengths.count)"
-                let delta = appendReasoningChunk(partKey: partId, fullText: text)
-                return (nil, delta, nil)
+            if ["reasoning", "thought", "thinking"].contains(partType) || eventType == "reasoning" {
+                return (nil, thinkingSignal(part["text"] as? String, snapshotID: part["id"] as? String), nil)
             }
             if partType == "text", let text = part["text"] as? String, !text.isEmpty {
-                _openCodeCurrentStepText = text
-                // Only stream non-English-narration text live, or stream normally and let finalAccumulatedText replace with clean stop text
-                if Self.looksLikeEnglishToolNarration(text) {
-                    return (nil, nil, "正在检索工作区与技能…")
+                let key = part["id"] as? String ?? ""
+                let previous = parts[key]
+                if previous == nil {
+                    partOrder.append(key)
+                    setLastFullMessage("", length: 0)
+                }
+                parts[key] = text
+                if partOrder.last != key || previous.map({ !(text as NSString).hasPrefix($0) }) == true {
+                    accumulatedText = _openCodeCurrentStepText
+                    if let latest = partOrder.last, let snapshot = parts[latest] {
+                        setLastFullMessage(snapshot, length: snapshot.utf16.count)
+                    }
+                    return (nil, .replaceDraft(accumulatedText), nil)
                 }
                 return (computeDelta(newText: text), nil, nil)
             }
@@ -363,17 +538,17 @@ final class StreamEventParser {
                         _capturedError = "工具 \(toolName) 被权限拦截：\(toolErr)"
                     }
                 }
-                let title = (state?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let label: String
-                if let title, !title.isEmpty {
-                    label = "调用 \(toolName) · \(String(title.prefix(36)))"
-                } else {
-                    label = "调用 \(toolName)"
-                }
-                return (nil, nil, label)
+                if let id = part["id"] as? String, !id.isEmpty,
+                   !seenActivityKeys.insert("oc-tool-\(id)").inserted { return (nil, nil, nil) }
+                let progress = moveDraftToProgress()
+                if progress != nil { resetOpenCodeStep() }
+                return (nil, progress, toolLabel(toolName))
             }
         }
 
+        if ["thinking", "thought", "reasoning"].contains(eventType) {
+            return (nil, thinkingSignal(json["text"] as? String), nil)
+        }
         if let text = json["text"] as? String, !text.isEmpty {
             return (computeDelta(newText: text), nil, nil)
         }
@@ -381,42 +556,29 @@ final class StreamEventParser {
         return (nil, nil, nil)
     }
 
-    static let toolNarrationPrefixes = ["I'll ", "Let me ", "Now I'll ", "I have the full picture", "Skills reviewed"]
-
-    /// Same result as trimming the whole snapshot and checking `count < 260 && hasPrefix(...)`, but only looks at
-    /// the head of the text unless a narration prefix actually matches.
-    static func looksLikeEnglishToolNarration(_ text: String) -> Bool {
-        let ns = text as NSString
-        let start = ns.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted)
-        guard start.location != NSNotFound else { return false }
-        let head = ns.substring(with: NSRange(location: start.location, length: min(64, ns.length - start.location)))
-        guard toolNarrationPrefixes.contains(where: head.hasPrefix) else { return false }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.index(trimmed.startIndex, offsetBy: 260, limitedBy: trimmed.endIndex) == nil
-    }
-
-    private func appendReasoningChunk(partKey: String, fullText: String) -> String? {
-        let prevLen = seenReasoningPartLengths[partKey] ?? 0  // UTF-16 units
-        let full = fullText as NSString
-        guard full.length > prevLen else { return nil }
-        let suffix = full.substring(from: prevLen)
-        seenReasoningPartLengths[partKey] = full.length
-        let prefix = (prevLen == 0 && !accumulatedThinking.isEmpty && !accumulatedThinking.hasSuffix("\n")) ? "\n" : ""
-        let chunk = prefix + suffix
-        accumulatedThinking += chunk
-        return chunk
-    }
-
     // MARK: - Generic Fallback
 
-    private func consumeGenericEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
-        let eventType = (json["type"] as? String ?? "").lowercased()
+    private static func isThinkingEvent(_ name: String?) -> Bool {
+        guard let name else { return false }
+        return switch name.lowercased() {
+        case "thinking", "thought", "reasoning", "thinking_delta", "thought_delta", "reasoning_delta",
+             "reasoning_content", "reasoning_content_delta", "response.reasoning_text.delta": true
+        default: false
+        }
+    }
 
-        if let deltaObj = json["delta"] as? [String: Any], let text = deltaObj["text"] as? String, !text.isEmpty {
+    private func consumeGenericEvent(_ json: [String: Any]) -> (textDelta: String?, activity: String?) {
+        let eventType = (json["type"] as? String ?? json["event"] as? String ?? "").lowercased()
+        // Untyped streams remain compatible. Typed deltas have to identify an answer channel.
+        let answer = ["", "delta", "assistant", "message", "message_delta", "content_delta", "content_block_delta",
+                      "text", "text_delta", "output_text", "response.output_text.delta", "result"].contains(eventType)
+        if answer, let deltaObj = json["delta"] as? [String: Any],
+           ["", "text", "text_delta", "output_text"].contains((deltaObj["type"] as? String ?? "").lowercased()),
+           let text = deltaObj["text"] as? String, !text.isEmpty {
             accumulatedText += text
             return (text, nil)
         }
-        if let deltaStr = json["delta"] as? String, !deltaStr.isEmpty {
+        if answer, let deltaStr = json["delta"] as? String, !deltaStr.isEmpty {
             accumulatedText += deltaStr
             return (deltaStr, nil)
         }
@@ -440,7 +602,7 @@ final class StreamEventParser {
                         if btype == "text", let t = block["text"] as? String {
                             extractedText += t
                         } else if btype == "tool_use", let n = block["name"] as? String {
-                            toolLabel = "调用 \(n)"
+                            toolLabel = self.toolLabel(n)
                         }
                     }
                     let d = extractedText.isEmpty ? nil : computeDelta(newText: extractedText)
@@ -615,29 +777,6 @@ final class StreamEventParser {
             }
             return false
         }
-    }
-
-    private func compactCommand(_ raw: String) -> String {
-        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "/bin/sh -c "] {
-            if cleaned.hasPrefix(prefix) {
-                cleaned = String(cleaned.dropFirst(prefix.count))
-                if cleaned.hasPrefix("'") && cleaned.hasSuffix("'") && cleaned.count >= 2 {
-                    cleaned = String(cleaned.dropFirst().dropLast())
-                }
-                break
-            }
-        }
-        cleaned = cleaned.replacingOccurrences(of: "\n", with: " ")
-        return String(cleaned.prefix(46))
-    }
-
-    private func friendlyToolVerb(_ toolName: String) -> String {
-        let lower = toolName.lowercased()
-        if lower.contains("read") || lower.contains("view") { return "读取" }
-        if lower.contains("write") || lower.contains("edit") || lower.contains("replace") { return "编辑" }
-        if lower.contains("grep") || lower.contains("find") || lower.contains("search") { return "搜索" }
-        return "调用 \(toolName)"
     }
 
     private func computeDelta(newText: String) -> String? {

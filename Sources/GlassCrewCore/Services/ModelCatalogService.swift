@@ -14,6 +14,7 @@ struct DriverModelCatalog: Equatable, Sendable {
     var defaultReasoningEffort: String? = nil
     var lastUpdated: Date? = nil
     var isLoading: Bool = false
+    var codexInventory: CodexInventory? = nil
 }
 
 /// Discovers real available models & default configurations from local CLIs
@@ -33,9 +34,10 @@ public final class ModelCatalogService: Sendable {
     func fetchCatalog(
         for driver: DriverType,
         binaryOverride: String = "",
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        codexPaths: [String] = []
     ) async -> DriverModelCatalog {
-        if !forceRefresh {
+        if !forceRefresh && driver != .codexCLI {
             let existing = cachedCatalog(for: driver)
             if !existing.options.isEmpty,
                let updated = existing.lastUpdated,
@@ -44,6 +46,7 @@ public final class ModelCatalogService: Sendable {
             }
         }
 
+        let inventory = driver == .codexCLI ? await CodexRuntime.shared.inventory(refresh: forceRefresh, pinnedPaths: codexPaths + [binaryOverride]) : nil
         let catalog: DriverModelCatalog = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async { [self] in
                 let result: DriverModelCatalog
@@ -51,7 +54,7 @@ public final class ModelCatalogService: Sendable {
                 case .agyCLI:
                     result = discoverAgyModels(binaryOverride: binaryOverride)
                 case .codexCLI:
-                    result = discoverCodexModels()
+                    result = discoverCodexModels(inventory: inventory)
                 case .opencodeCLI:
                     result = discoverOpenCodeModels(binaryOverride: binaryOverride)
                 case .openAIAPI:
@@ -111,7 +114,7 @@ public final class ModelCatalogService: Sendable {
             return allOptions
 
         case .opencodeCLI:
-            if agent.isFreeBuiltin == true {
+            if agent.isFreeBuiltin == true && agent.isFreePoolAgent {
                 let explicit = agent.modelId.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !explicit.isEmpty {
                     let label = friendlyLabel(for: explicit, driver: .opencodeCLI)
@@ -184,21 +187,10 @@ public final class ModelCatalogService: Sendable {
         if !explicit.isEmpty {
             return (explicit, false)
         }
-        if agent.driver == .opencodeCLI {
-            let scoped = filteredModelOptions(for: agent, from: cachedCatalog(for: .opencodeCLI).options)
-            if let def = cachedCatalog(for: .opencodeCLI).defaultModelId,
-               scoped.contains(where: { $0.id == def }) {
-                return (def, true)
-            }
-            if let firstScoped = scoped.first {
-                return (firstScoped.id, true)
-            }
-        }
+        // OpenCode receives no --model for an inherited choice. Catalog order
+        // and a member's scoped menu cannot tell us what the CLI will use.
         if let def = cachedCatalog(for: agent.driver).defaultModelId, !def.isEmpty {
             return (def, true)
-        }
-        if agent.driver == .codexCLI, let tomlModel = readCodexDefaultModelFromConfig() {
-            return (tomlModel, true)
         }
         return ("", true)
     }
@@ -211,7 +203,7 @@ public final class ModelCatalogService: Sendable {
             return ["low", "medium", "high", "xhigh", "max"]
         case .codexCLI:
             let cat = cachedCatalog(for: .codexCLI)
-            let targetId = trimmed.isEmpty ? (cat.defaultModelId ?? readCodexDefaultModelFromConfig() ?? "") : trimmed
+            let targetId = trimmed.isEmpty ? (cat.defaultModelId ?? "") : trimmed
             if let opt = cat.options.first(where: { $0.id == targetId }),
                let levels = opt.supportedEfforts, !levels.isEmpty {
                 return levels
@@ -242,9 +234,6 @@ public final class ModelCatalogService: Sendable {
         case .codexCLI:
             if let def = cachedCatalog(for: .codexCLI).defaultReasoningEffort, !def.isEmpty {
                 return (def, true)
-            }
-            if let tomlDef = readCodexDefaultReasoningEffortFromConfig(), !tomlDef.isEmpty {
-                return (tomlDef, true)
             }
             return ("", true)
         case .opencodeCLI, .openAIAPI, .customCLI:
@@ -329,14 +318,13 @@ public final class ModelCatalogService: Sendable {
 
     // MARK: - 2. Codex CLI (`~/.codex/config.toml` + `~/.codex/models_cache.json`)
 
-    private func discoverCodexModels() -> DriverModelCatalog {
-        let defaultModel = readCodexDefaultModelFromConfig()
-        let defaultEffort = readCodexDefaultReasoningEffortFromConfig()
+    private func discoverCodexModels(inventory: CodexInventory?) -> DriverModelCatalog {
+        let defaultModel = inventory?.defaultModel
+        let defaultEffort = inventory?.defaultEffort
         var options: [ModelOption] = []
         var seen: Set<String> = []
 
-        let cacheURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/models_cache.json")
+        let cacheURL = CodexRuntime.home().appendingPathComponent("models_cache.json")
         if let data = try? Data(contentsOf: cacheURL),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let models = json["models"] as? [[String: Any]] {
@@ -378,79 +366,56 @@ public final class ModelCatalogService: Sendable {
             defaultModelId: defaultModel,
             defaultReasoningEffort: defaultEffort,
             lastUpdated: Date(),
-            isLoading: false
+            isLoading: false, codexInventory: inventory
         )
     }
 
-    func readCodexDefaultModelFromConfig() -> String? {
-        readCodexTopLevelConfigValue(forKey: "model")
-    }
-
-    func readCodexDefaultReasoningEffortFromConfig() -> String? {
-        readCodexTopLevelConfigValue(forKey: "model_reasoning_effort")
-    }
-
-    private func readCodexTopLevelConfigValue(forKey targetKey: String) -> String? {
-        let configURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex/config.toml")
-        guard let text = try? String(contentsOf: configURL, encoding: .utf8) else { return nil }
-        for rawLine in text.split(separator: "\n") {
+    static func codexSettings(in root: URL) -> [String: String] {
+        guard let text = try? String(contentsOf: root.appendingPathComponent("config.toml"), encoding: .utf8) else { return [:] }
+        var settings: [String: String] = [:]
+        for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
-            // Stop at first [section] header so we only read top-level keys
             if line.hasPrefix("[") { break }
-            if line.hasPrefix("#") || line.isEmpty { continue }
-            if line.hasPrefix(targetKey) {
-                let parts = line.split(separator: "=", maxSplits: 1)
-                guard parts.count == 2 else { continue }
-                let key = parts[0].trimmingCharacters(in: .whitespaces)
-                guard key == targetKey else { continue }
-                var val = parts[1].trimmingCharacters(in: .whitespaces)
-                if let commentIdx = val.firstIndex(of: "#") {
-                    val = String(val[..<commentIdx]).trimmingCharacters(in: .whitespaces)
-                }
-                val = val.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                if !val.isEmpty { return val }
-            }
+            guard !line.hasPrefix("#"), let equals = line.firstIndex(of: "=") else { continue }
+            let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+            guard ["model", "model_reasoning_effort", "model_provider"].contains(key) else { continue }
+            let value = line[line.index(after: equals)...].drop(while: \.isWhitespace)
+            guard let quote = value.first, quote == "\"" || quote == "'",
+                  let end = value.dropFirst().firstIndex(of: quote) else { continue }
+            let parsed = String(value.dropFirst()[..<end])
+            if !parsed.isEmpty { settings[key] = parsed }
         }
-        return nil
+        return settings
     }
 
     // MARK: - 3. OpenCode CLI (`opencode models` + config default)
 
     private func discoverOpenCodeModels(binaryOverride: String) -> DriverModelCatalog {
         let defaultModel = readOpenCodeDefaultModel()
-        var primaryOptions: [ModelOption] = []
-        var builtinOptions: [ModelOption] = []
-        var seen: Set<String> = []
-
+        var options: [ModelOption] = []
         if let bin = EnvironmentResolver.shared.resolveBinary(for: .opencodeCLI, overridePath: binaryOverride),
            let output = runQuickCLI(executable: bin, arguments: ["models"], timeoutSeconds: 6.0) {
-            for rawLine in output.split(separator: "\n") {
-                let id = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !id.isEmpty, id.contains("/"), !id.contains(" "), !seen.contains(id) else { continue }
-                seen.insert(id)
-
-                let parts = id.split(separator: "/", maxSplits: 1).map(String.init)
-                let provider = parts[0]
-                let modelSlug = parts.count > 1 ? parts[1] : id
-                let opt = ModelOption(id: id, displayName: "\(modelSlug) (\(provider))", group: provider)
-
-                // Prioritize user-authenticated providers (e.g. deepseek/*, anthropic/*) above built-in free pool
-                if provider.lowercased() == "opencode" {
-                    builtinOptions.append(opt)
-                } else {
-                    primaryOptions.append(opt)
-                }
-            }
+            options = Self.openCodeOptions(from: output)
         }
+        return DriverModelCatalog(options: options, defaultModelId: defaultModel, lastUpdated: Date())
+    }
 
-        let combined = primaryOptions + builtinOptions
-        return DriverModelCatalog(
-            options: combined,
-            defaultModelId: defaultModel ?? primaryOptions.first?.id ?? builtinOptions.first?.id,
-            lastUpdated: Date(),
-            isLoading: false
-        )
+    static func openCodeOptions(from output: String) -> [ModelOption] {
+        var primary = [ModelOption](), builtin = [ModelOption]()
+        var seen = Set<String>()
+        for row in output.split(whereSeparator: \.isNewline) {
+            let id = row.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parts = id.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty,
+                  parts[0].allSatisfy({ $0.isLetter || $0.isNumber || "._-".contains($0) }),
+                  !id.contains("//"), !id.hasSuffix("/"),
+                  !id.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+                  seen.insert(id).inserted else { continue }
+            let provider = String(parts[0])
+            let option = ModelOption(id: id, displayName: "\(parts[1]) (\(provider))", group: provider)
+            if provider.lowercased() == "opencode" { builtin.append(option) } else { primary.append(option) }
+        }
+        return primary + builtin
     }
 
     private func readOpenCodeDefaultModel() -> String? {

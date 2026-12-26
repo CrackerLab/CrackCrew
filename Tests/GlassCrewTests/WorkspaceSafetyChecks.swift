@@ -50,6 +50,40 @@ extension StabilityTests {
         #expect(decision(executable) == .reveal(try canonical(executable)))
     }
 
+    @Test @MainActor
+    func revealRoomRelativePathBlocksEscapeAndMissingTargets() async throws {
+        let workspace = WorkspaceManager(rootOverride: try fixture())
+        let store = OrchestratorStore(workspace: workspace, skipAutomaticDiscovery: true)
+        defer {
+            store.watchdog.stopAll()
+            try? FileManager.default.removeItem(at: workspace.rootURL)
+        }
+        let deadline = ContinuousClock.now + .seconds(15)
+        while store.isLoadingData {
+            if ContinuousClock.now >= deadline { Issue.record("Timed out waiting for store load"); break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let room = store.createNewRoom(title: "Reveal Safety")
+        let roomDir = workspace.roomDirectory(for: room)
+        try FileManager.default.createDirectory(at: roomDir, withIntermediateDirectories: true)
+
+        let external = workspace.rootURL.appendingPathComponent("outside.txt")
+        try Data("secret".utf8).write(to: external)
+        let escapeLink = roomDir.appendingPathComponent("escape-link")
+        try FileManager.default.createSymbolicLink(at: escapeLink, withDestinationURL: external)
+
+        store.revealRoomRelativePath("../outside.txt", in: room)
+        #expect(store.toastMessage == "已阻止定位工作区外路径")
+
+        store.revealRoomRelativePath("escape-link", in: room)
+        #expect(store.toastMessage == "已阻止定位工作区外路径：escape-link")
+
+        store.revealRoomRelativePath("does-not-exist.md", in: room)
+        #expect(store.toastMessage == "文件不存在或无法验证：does-not-exist.md")
+
+        await store.prepareToQuit()
+    }
+
     @Test func memoryEditorDoesNotOverwriteUnreadableOrStaleSnapshots() async throws {
         let workspace = WorkspaceManager(rootOverride: try fixture())
         let memory = workspace.globalMemoryURL

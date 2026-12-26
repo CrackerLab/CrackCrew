@@ -46,18 +46,23 @@ public final class GalaxyRAGEngine: Sendable {
         return await indexStore.search(query: trimmed, limit: limit, excludingRoomId: excludingRoomId)
     }
 
-    /// Automatic orchestrator RAG recall: returns concise historical cross-task bullets (nil if no high-confidence match).
-    public func recallContextBlockAsync(for query: String, currentRoomId: UUID) async -> String? {
+    /// Global search remains a local UI operation. Automatic recall always requires an allowlist.
+    public func recallContextBlockAsync(for query: String, currentRoomId: UUID,
+                                        allowedRoomIDs: Set<UUID> = []) async -> String? {
+        let permitted = Set(allowedRoomIDs.subtracting([currentRoomId]).map(\.uuidString))
+        guard !permitted.isEmpty else { return nil }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 4 else { return nil }
-        let hits = await searchAsync(query: trimmed, limit: 4, excludingRoomId: currentRoomId.uuidString)
-        // Filter out weak noise and global memory (already injected separately)
-        let useful = hits.filter { $0.score >= 0.014 && $0.node.kind != .memory }.prefix(3)
+        let hits = await indexStore.search(query: trimmed, limit: 4, excludingRoomId: currentRoomId.uuidString,
+                                           allowedRoomIDs: permitted)
+        let useful = hits.filter {
+            guard let id = $0.node.roomId, permitted.contains(id) else { return false }
+            return $0.score >= 0.014 && ($0.node.kind == .task || $0.node.kind == .doc)
+        }.prefix(3)
         guard !useful.isEmpty else { return nil }
         let lines = useful.map { hit in
-            let tag = hit.node.kind.displayName
-            let pathHint = hit.node.filePath.map { "（路径：\($0)）" } ?? ""
-            return "- [\(tag)·\(hit.matchSource)] \(hit.node.title)\(pathHint)：\(String(hit.node.summary.prefix(140)))"
+            // The local filePath is for user navigation only.
+            "- [\(hit.node.kind.displayName)·\(hit.matchSource)] \(hit.node.title)：\(String(hit.node.summary.prefix(140)))"
         }
         return lines.joined(separator: "\n")
     }

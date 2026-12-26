@@ -38,6 +38,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 /// Native macOS 2-column Settings sheet (ready for open-source distribution).
 struct SettingsSheetView: View {
     @ObservedObject var store: OrchestratorStore
+    @AppStorage("glasscrew.smoothReplies") private var smoothReplies = true
+    @AppStorage("glasscrew.expandLiveProgress") private var expandLiveProgress = true
     @AppStorage("glasscrew.appearance") private var appearanceRaw: String = AppAppearanceMode.system.rawValue
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
@@ -194,6 +196,14 @@ struct SettingsSheetView: View {
                 }
             }
 
+            Section("回复进度") {
+                Toggle("自动展开进行中的步骤气泡", isOn: $expandLiveProgress)
+                Toggle("分段显示一次收到的长回复", isOn: $smoothReplies)
+                Text("有公开进度时显示最近三步，正文出现后收起。点“显示全文”可跳过过渡。减弱动态效果或使用旁白时直接显示全文。")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(GlassTheme.textSecondary)
+            }
+
             Section("新建任务默认班底") {
                 let enabledAgents = store.agents.filter(\.isEnabled)
                 let primaryAgents = enabledAgents.filter { !$0.isFreePoolAgent }
@@ -279,19 +289,16 @@ struct SettingsSheetView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("当前群估算：约 \(metrics.formattedTokens) tokens · \(metrics.activeMessageCount) 条有效对话")
                             .font(.system(size: 13))
-                        Text("超过 12K tokens 或 16 条对话时，输入框上方会自动浮现隐式压缩提示。")
+                        Text("超过 12K tokens 或 16 条对话时，输入框上方会显示压缩预览入口，确认后才会调用模型。")
                             .font(.system(size: 11))
                             .foregroundColor(GlassTheme.textSecondary)
                     }
                     Spacer()
-                    Button {
-                        store.compressCurrentRoomContext()
-                        dismiss()
-                    } label: {
+                    CompressionButton(store: store, onCommit: { dismiss() }) {
                         if store.isCompressingContext {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("立即压缩")
+                            Text("预览压缩")
                         }
                     }
                     .disabled(metrics.activeMessageCount == 0 || store.isCompressingContext)
@@ -359,12 +366,12 @@ struct SettingsSheetView: View {
                                     Text("内置免费模型成员（\(freeAgents.count)）")
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundColor(GlassTheme.textPrimary)
-                                    Text("OpenCode 零费用直连 · 平时折叠按需邀请")
+                                    Text("OpenCode · 按需邀请")
                                         .font(.system(size: 11))
                                         .foregroundColor(GlassTheme.textSecondary)
                                         .lineLimit(1)
                                     Spacer()
-                                    Text(showFreeAgentsSection ? "收起" : "0 费用")
+                                    Text(showFreeAgentsSection ? "收起" : "展开")
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundColor(showFreeAgentsSection ? GlassTheme.textSecondary : GlassTheme.appleGreen)
                                         .padding(.horizontal, 7)
@@ -387,7 +394,7 @@ struct SettingsSheetView: View {
 
                             if showFreeAgentsSection {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text("实时同步自本机 OpenCode 免费池 · 限流与数据政策以官方当时为准，涉密内容请使用主力模型")
+                                    Text("按模型标识分组，免费期、费用、限额和数据政策请以 OpenCode 为准。请勿发送敏感信息。")
                                         .font(.system(size: 10.5))
                                         .foregroundColor(GlassTheme.textTertiary)
                                         .padding(.horizontal, 4)
@@ -506,6 +513,15 @@ struct SettingsSheetView: View {
                     Spacer(minLength: 0)
                 }
 
+                if agent.driver == .codexCLI {
+                    CodexStatusView(store: store, agent: agent)
+                } else if agent.needsOpenCodeReview {
+                    Label("旧版把此模型归入免费组，现已暂停。请编辑并核对计费方式后再启用。", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if !agent.roleSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(agent.roleSummary)
                         .font(.system(size: 11))
@@ -564,9 +580,9 @@ struct SettingsSheetView: View {
                             store.switchAgentModel(agentId: agent.id, to: opt.id)
                         } label: {
                             if agent.modelId == opt.id {
-                                Label(opt.displayName, systemImage: "checkmark")
+                                Label(store.modelMenuLabel(opt, for: agent), systemImage: "checkmark")
                             } else {
-                                Text(opt.displayName)
+                                Text(store.modelMenuLabel(opt, for: agent))
                             }
                         }
                     }
@@ -756,6 +772,7 @@ struct SettingsSheetView: View {
 
     private var storageTab: some View {
         Form {
+            CredentialCleanupSection(store: store)
             Section("本地优先工作区") {
                 LabeledContent("总数据目录") {
                     Text("~/CrackCrew/")
@@ -1148,4 +1165,61 @@ struct SettingsSheetView: View {
         Task { skillNames = await store.loadSharedSkillNames() }
     }
 
+}
+
+private struct CredentialCleanupSection: View {
+    @ObservedObject var store: OrchestratorStore
+    @State private var plan: CredentialPreview?
+    @State private var notice: String?
+    @State private var busy = false
+    @State private var confirm = false
+
+    var body: some View {
+        Section("旧版成员凭据") {
+            HStack {
+                Button("检查旧配置") { perform(nil) }
+                if busy { ProgressView().controlSize(.small) }
+                if let plan {
+                    Text("state.json 中有 \(plan.count) 个非空密钥字段")
+                    Spacer()
+                    if plan.count > 0 || plan.canRestore {
+                        Button(plan.canRestore ? "撤销清理…" : "清理旧字段…") { confirm = true }
+                            .disabled(!store.canModifyData)
+                    }
+                }
+            }
+            .disabled(busy)
+            Text(notice ?? "检查只显示数量。清理前会验证当前配置并加密备份旧文件，恢复密钥保存在本机钥匙串。不会清理其他备份。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .alert(plan?.canRestore == true ? "恢复旧版配置？" : "清理旧版密钥字段？", isPresented: $confirm) {
+            Button("取消", role: .cancel) {}
+            if let plan {
+                Button(plan.canRestore ? "恢复旧文件" : "备份并清理", role: .destructive) { perform(plan) }
+            }
+        } message: {
+            Text(plan?.canRestore == true
+                 ? "旧版 state.json 将重新包含明文密钥。当前成员和聊天记录保持不变。"
+                 : "将清空旧版 state.json 中的 \(plan?.count ?? 0) 个非空密钥字段。工作区会保留加密副本，撤销需要本机钥匙串。")
+        }
+    }
+
+    private func perform(_ confirmed: CredentialPreview?) {
+        guard !busy else { return }
+        busy = true
+        notice = nil
+        plan = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                if let confirmed {
+                    try await store.updateLegacyCredentials(confirmed, restore: confirmed.canRestore)
+                    notice = confirmed.canRestore ? "旧版配置已恢复，其中包含明文密钥。" : "旧版密钥字段已清空，工作区内保留了加密副本。"
+                }
+                plan = try await store.previewLegacyCredentials()
+            } catch {
+                notice = error.localizedDescription
+            }
+        }
+    }
 }

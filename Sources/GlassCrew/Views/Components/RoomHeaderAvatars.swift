@@ -163,7 +163,6 @@ struct IMessageGroupHeaderCluster: View {
                             .padding(1.5)
                             .background(Circle().fill(haloColor))
                             .contentShape(Circle())
-                            .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.12), radius: 3.5, x: 0, y: 1.5)
                     }
                     .buttonStyle(.plain)
                     .offset(x: pt.x + shiftX, y: pt.y + shiftY)
@@ -192,7 +191,6 @@ struct IMessageGroupHeaderCluster: View {
                 .allowsHitTesting(false)
             }
             .contentShape(Circle())
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.38 : 0.13), radius: 6, x: 0, y: 2)
         }
         .buttonStyle(.plain)
         .help("总控：\(orchestratorName)（点击切换总控）")
@@ -209,7 +207,6 @@ struct IMessageGroupHeaderCluster: View {
             .padding(1.5)
             .background(Circle().fill(haloColor))
             .contentShape(Circle())
-            .shadow(color: Color.black.opacity(scheme == .dark ? 0.36 : 0.12), radius: 3.5, x: 0, y: 1.5)
         }
         .buttonStyle(.plain)
         .help("\(member.name)（点击管理群成员）")

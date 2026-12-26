@@ -242,7 +242,7 @@ private actor HandoffTestRunner: AgentTurnRunning {
         readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         if agent.id == "author" {
@@ -264,7 +264,7 @@ private actor FourStepRelayTestRunner: AgentTurnRunning {
         readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         callOrder.append(agent.handle)

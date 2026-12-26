@@ -2,9 +2,10 @@ import SwiftUI
 import GlassCrewCore
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     var finishSaving: (() async -> [String])?
     var cancelQuit: (() -> Void)?
+    let draftReview = WindowDraftReview.shared
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         configureMainWindow()
@@ -15,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard draftReview.allowQuit() else { return .terminateCancel }
         guard let finishSaving else { return .terminateNow }
         Task { @MainActor in
             let errors = await finishSaving()
@@ -40,7 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible)
             window?.titleVisibility = .hidden
             window?.titlebarAppearsTransparent = true
-            window?.minSize = NSSize(width: 820, height: 560)
+            window?.contentMinSize = MainWindowView.minimumContentSize
             window?.isMovableByWindowBackground = false
             NSApp.activate()
             window?.makeKeyAndOrderFront(nil)
@@ -56,8 +58,9 @@ struct GlassCrewApp: App {
 
     var body: some Scene {
         WindowGroup("CrackCrew") {
-            MainWindowView(store: store)
-                .frame(minWidth: 880, idealWidth: 1080, minHeight: 600, idealHeight: 740)
+            MainWindowView(store: store, draftReview: appDelegate.draftReview)
+                .frame(minWidth: MainWindowView.minimumContentSize.width, idealWidth: 1080,
+                       minHeight: MainWindowView.minimumContentSize.height, idealHeight: 740)
                 .disabled(store.isLoadingData)
                 .overlay {
                     if store.isLoadingData { ProgressView("正在打开任务记录") }
@@ -80,6 +83,10 @@ struct GlassCrewApp: App {
                     }
                 }
                 .onAppear {
+                    appDelegate.draftReview.currentWork = { [weak store] in store?.workAtQuit }
+                    appDelegate.draftReview.requestTermination = {
+                        DispatchQueue.main.async { NSApp.terminate(nil) }
+                    }
                     appDelegate.finishSaving = { [weak store] in await store?.prepareToQuit() ?? [] }
                     appDelegate.cancelQuit = { [weak store] in store?.cancelQuit() }
                 }
@@ -92,23 +99,24 @@ struct GlassCrewApp: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("新建任务群") {
-                    store.createNewRoom(title: "新任务", seedWelcome: false)
-                }
+                WorkspaceCommandButton("新建任务群", .create)
                 .keyboardShortcut("n", modifiers: .command)
                 .disabled(store.isLoadingData || !store.canModifyData)
             }
 
             CommandMenu("协作") {
-                Button("定时监工设置…") {
-                    NotificationCenter.default.post(name: .glassCrewOpenWatchdogSheet, object: nil)
-                }
+                WorkspaceCommandButton("切换任务…", .switchRoom)
+                    .keyboardShortcut("k", modifiers: .command)
+                    .disabled(store.isLoadingData)
+                WorkspaceCommandButton("重命名当前任务…", .rename)
+                    .disabled(store.currentRoom == nil || !store.canModifyData)
+                Divider()
+
+                WorkspaceCommandButton("定时监工设置…", .watchdog)
                 .keyboardShortcut("w", modifiers: [.command, .shift])
                 .disabled(!store.canModifyData)
 
-                Button("添加 AI 成员…") {
-                    NotificationCenter.default.post(name: .glassCrewOpenAddAgentSheet, object: nil)
-                }
+                WorkspaceCommandButton("添加 AI 成员…", .add)
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(!store.canModifyData)
 
@@ -125,40 +133,83 @@ struct GlassCrewApp: App {
 
                 Divider()
 
-                Button("用量统计与缓存命中率") {
-                    NotificationCenter.default.post(name: .glassCrewToggleUsageView, object: nil)
-                }
+                WorkspaceCommandButton("用量统计与缓存命中率", .usage)
                 .keyboardShortcut("u", modifiers: .command)
 
-                Button("记忆星图（银河 RAG）") {
-                    NotificationCenter.default.post(name: .glassCrewToggleGalaxyView, object: nil)
-                }
+                WorkspaceCommandButton("记忆星图（银河 RAG）", .galaxy)
                 .keyboardShortcut("g", modifiers: .command)
 
-                Button("任务摘要面板") {
-                    NotificationCenter.default.post(name: .glassCrewToggleOverviewInspector, object: nil)
-                }
+                WorkspaceCommandButton("任务摘要面板", .inspector)
                 .keyboardShortcut("i", modifiers: .command)
 
-                Button("压缩当前对话上下文") {
-                    store.compressCurrentRoomContext()
-                }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
-                .disabled(!store.canModifyData)
+                RoomMenuButtons()
 
-                Button("设置…") {
-                    NotificationCenter.default.post(name: .glassCrewOpenSettingsSheet, object: nil)
-                }
+                WorkspaceCommandButton("设置…", .settings)
                 .keyboardShortcut(",", modifiers: .command)
 
                 if store.canUndoCurrentRoom {
                     Divider()
-                    Button("预览上一轮文件回退…") {
-                        NotificationCenter.default.post(name: .glassCrewOpenCheckpointPreview, object: nil)
-                    }
-                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    WorkspaceCommandButton("预览上一轮文件回退…", .undo)
+                    .keyboardShortcut("z", modifiers: [.command, .option])
                 }
             }
         }
+    }
+}
+
+enum WorkspaceCommand {
+    case create, switchRoom, rename, watchdog, add, usage, galaxy, inspector, settings, undo
+}
+
+struct WorkspaceMenuActions {
+    let perform: @MainActor (WorkspaceCommand) -> Void
+}
+
+private struct WorkspaceCommandButton: View {
+    @FocusedValue(\.workspaceMenu) private var window
+    let title: String
+    let command: WorkspaceCommand
+
+    init(_ title: String, _ command: WorkspaceCommand) {
+        self.title = title
+        self.command = command
+    }
+
+    var body: some View {
+        Button(title) { window?.perform(command) }
+            .disabled(window == nil)
+    }
+}
+
+struct RoomMenuActions {
+    let find: (@MainActor () -> Void)?
+    let preview: (@MainActor () -> Void)?
+}
+
+extension FocusedValues {
+    private struct WorkspaceKey: FocusedValueKey { typealias Value = WorkspaceMenuActions }
+    var workspaceMenu: WorkspaceMenuActions? {
+        get { self[WorkspaceKey.self] }
+        set { self[WorkspaceKey.self] = newValue }
+    }
+
+    private struct RoomKey: FocusedValueKey { typealias Value = RoomMenuActions }
+
+    var roomMenu: RoomMenuActions? {
+        get { self[RoomKey.self] }
+        set { self[RoomKey.self] = newValue }
+    }
+}
+
+private struct RoomMenuButtons: View {
+    @FocusedValue(\.roomMenu) private var actions
+
+    var body: some View {
+        Button("在当前群中查找…") { actions?.find?() }
+            .keyboardShortcut("f", modifiers: .command)
+            .disabled(actions?.find == nil)
+        Button("预览压缩当前对话…") { actions?.preview?() }
+            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .disabled(actions?.preview == nil)
     }
 }

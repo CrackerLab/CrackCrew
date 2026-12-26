@@ -7,7 +7,14 @@ actor GalaxyIndexStore {
     private var db: OpaquePointer? { connection?.handle }
     private var latestPublicationAttempt: UInt64 = 0
     private var publishedRows: [String: PreparedGraph.Row]?
-    private var cachedNodeById: [String: GalaxyNode] = [:]
+    private var titleIDs: [String: [String]] = [:]
+    private var cachedNodeById: [String: GalaxyNode] = [:] {
+        didSet {
+            var ids = [String: [String]]()
+            for (id, node) in cachedNodeById { ids[node.title.lowercased(), default: []].append(id) }
+            titleIDs = ids
+        }
+    }
     private var cachedSnapshot = GalaxySnapshot(nodes: [], edges: [], clusters: [], indexedAt: .distantPast)
     private var cachedVectors: [String: [Float]] = [:]
     private var cachedAdjacency: [String: [(String, Double)]] = [:]
@@ -37,10 +44,10 @@ actor GalaxyIndexStore {
         return related
     }
 
-    func search(query: String, limit: Int, excludingRoomId: String?) -> [GalaxySearchHit] {
+    func search(query: String, limit: Int, excludingRoomId: String?, allowedRoomIDs: Set<String>? = nil) -> [GalaxySearchHit] {
         guard limit > 0 else { return [] }
         ensureDatabaseOpen()
-        return performHybridPPRSearch(query: query, limit: limit, excludingRoomId: excludingRoomId)
+        return performHybridPPRSearch(query: query, limit: limit, excludingRoomId: excludingRoomId, allowedRoomIDs: allowedRoomIDs)
     }
 
     func publish(_ graph: PreparedGraph) -> GalaxySnapshot {
@@ -372,9 +379,19 @@ actor GalaxyIndexStore {
 
     // MARK: - Hybrid RRF + HippoRAG 2 Personalized PageRank Search
 
-    private func performHybridPPRSearch(query: String, limit: Int, excludingRoomId: String?) -> [GalaxySearchHit] {
+    private func performHybridPPRSearch(query: String, limit: Int, excludingRoomId: String?, allowedRoomIDs: Set<String>?) -> [GalaxySearchHit] {
         guard !cachedSnapshot.nodes.isEmpty else { return [] }
         let nodeById = cachedNodeById
+        let scope = allowedRoomIDs?.sorted()
+        if scope?.isEmpty == true { return [] }
+        func permitted(_ id: String) -> Bool {
+            if allowedRoomIDs == nil && excludingRoomId == nil { return true }
+            guard let node = nodeById[id] else { return false }
+            if let excludingRoomId, node.roomId == excludingRoomId { return false }
+            guard let allowedRoomIDs else { return true }
+            guard let room = node.roomId else { return false }
+            return allowedRoomIDs.contains(room)
+        }
 
         let queryTokens = GalaxySearchText.extractTokens(query)
         let queryVec = GalaxySearchText.computeSemanticVector(text: query, tokens: queryTokens)
@@ -385,13 +402,24 @@ actor GalaxyIndexStore {
             let ftsTerms = GalaxySearchText.firstDistinctTerms(queryTokens, limit: 8)
                 .map { "\"\($0.replacingOccurrences(of: "\"", with: ""))\"" }
                 .joined(separator: " OR ")
-            let sql = "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY bm25(nodes_fts) LIMIT 30;"
+            // Apply the room filter before the top-30 cutoff, including for frequent terms.
+            let sql: String
+            if let scope {
+                let slots = Array(repeating: "?", count: scope.count).joined(separator: ",")
+                sql = "SELECT f.id FROM nodes_fts AS f JOIN nodes AS n ON n.id=f.id WHERE nodes_fts MATCH ? AND n.room_id IN (\(slots)) ORDER BY bm25(nodes_fts) LIMIT 30;"
+            } else {
+                sql = "SELECT id FROM nodes_fts WHERE nodes_fts MATCH ? ORDER BY bm25(nodes_fts) LIMIT 30;"
+            }
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 bindText(stmt, 1, ftsTerms)
+                if let scope {
+                    for (offset, room) in scope.enumerated() { bindText(stmt, Int32(offset + 2), room) }
+                }
                 var rank = 1
                 while sqlite3_step(stmt) == SQLITE_ROW {
                     let id = readText(stmt, 0)
+                    guard permitted(id) else { continue }
                     bm25Ranks[id] = rank
                     rank += 1
                 }
@@ -402,7 +430,7 @@ actor GalaxyIndexStore {
         // 2. Dense Vector SIMD Cosine Top-30
         var vecScores: [(String, Float)] = []
         vecScores.reserveCapacity(cachedVectors.count)
-        for (id, vec) in cachedVectors {
+        for (id, vec) in cachedVectors where permitted(id) {
             let sim = GalaxySearchText.dotProductSIMD(queryVec, vec)
             if sim > 0.14 {
                 vecScores.append((id, sim))
@@ -432,22 +460,48 @@ actor GalaxyIndexStore {
             var nextScores = rrfScores
             for (src, score) in pprScores where score > 0.002 {
                 guard let neighbors = cachedAdjacency[src], !neighbors.isEmpty else { continue }
-                let totalWeight = neighbors.reduce(0.0) { $0 + $1.1 }
+                let visible = allowedRoomIDs == nil && excludingRoomId == nil ? neighbors : neighbors.filter { permitted($0.0) }
+                let totalWeight = visible.reduce(0.0) { $0 + $1.1 }
                 guard totalWeight > 0 else { continue }
-                for (dst, w) in neighbors {
+                for (dst, w) in visible {
                     nextScores[dst, default: 0.0] += damping * score * (w / totalWeight)
                 }
             }
             pprScores = nextScores
         }
 
-        // 5. Rank & filter
+        // 5. A full title can be outside both candidate windows. Add it directly.
+        // Only boost complete, independently delimited identifiers, never substrings.
+        let titleHits = Set((titleIDs[query.lowercased()] ?? []).filter { permitted($0) })
+        let identifier = query.count >= 4 && query.count <= 128 && query.contains(where: \.isNumber)
+            && query.contains(where: \.isLetter)
+            && query.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        var numberHits = Set<String>()
+        if identifier, let match = try? NSRegularExpression(
+            pattern: "(?<![A-Za-z0-9_-])" + NSRegularExpression.escapedPattern(for: query) + "(?![A-Za-z0-9_-])",
+            options: .caseInsensitive
+        ) {
+            for id in bm25Ranks.keys {
+                guard let node = nodeById[id] else { continue }
+                let value = node.title + "\n" + node.summary
+                if match.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil {
+                    numberHits.insert(id)
+                }
+            }
+        }
+        for id in titleHits { pprScores[id, default: 0] += 2.0 }
+        for id in numberHits { pprScores[id, default: 0] += 1.0 }
+
         var hits: [GalaxySearchHit] = []
         for (id, score) in pprScores {
             guard let node = nodeById[id] else { continue }
             if let ex = excludingRoomId, node.roomId == ex { continue }
             let sourceTag: String
-            if bm25Ranks[id] != nil && vecRanks[id] != nil {
+            if titleHits.contains(id) {
+                sourceTag = "精准标题"
+            } else if numberHits.contains(id) {
+                sourceTag = "精准编号"
+            } else if bm25Ranks[id] != nil && vecRanks[id] != nil {
                 sourceTag = "精准+语义"
             } else if bm25Ranks[id] != nil {
                 sourceTag = "关键词命中"

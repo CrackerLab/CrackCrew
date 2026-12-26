@@ -220,7 +220,7 @@ private actor WatchdogFixtureRunner: AgentTurnRunning {
         readOnly: Bool, permissionMode: ExecutionPermissionMode, handle: ActiveRunHandle,
         onStreamDelta: @escaping @Sendable (String) -> Void,
         onActivity: @escaping @Sendable (String) -> Void,
-        onThinkingDelta: @escaping @Sendable (String) -> Void,
+        onProgress: @escaping @Sendable (ReplyProgressEvent) -> Void,
         onUsageUpdate: @escaping @Sendable (TokenUsageSnapshot) -> Void
     ) async -> RunnerResult {
         prompts.append(prompt)

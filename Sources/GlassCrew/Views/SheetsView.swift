@@ -9,6 +9,12 @@ struct AgentEditorSheet: View {
     @Environment(\.colorScheme) private var scheme
 
     @State private var draft: AgentConfig
+    @State private var confirmRemoval = false
+    @State private var deletingMember = false
+
+    private var hasSavedCredential: Bool {
+        store.agents.contains { $0.id == draft.id && $0.driver == .openAIAPI && !$0.apiKey.isEmpty }
+    }
     let isNew: Bool
 
     init(store: OrchestratorStore, editing: AgentConfig? = nil) {
@@ -106,8 +112,8 @@ struct AgentEditorSheet: View {
                                 }
 
                                 if !options.isEmpty {
-                                    let regularOpts = options.filter { !$0.id.lowercased().hasPrefix("opencode/") }
-                                    let freeOpts = options.filter { $0.id.lowercased().hasPrefix("opencode/") }
+                                    let regularOpts = options.filter { draft.driver != .opencodeCLI || !AgentConfig.isOpenCodeFreeModel($0.id) }
+                                    let freeOpts = options.filter { draft.driver == .opencodeCLI && AgentConfig.isOpenCodeFreeModel($0.id) }
 
                                     if !regularOpts.isEmpty {
                                         Divider()
@@ -116,9 +122,9 @@ struct AgentEditorSheet: View {
                                                 draft.modelId = opt.id
                                             } label: {
                                                 if draft.modelId == opt.id {
-                                                    Label(opt.displayName, systemImage: "checkmark")
+                                                    Label(store.modelMenuLabel(opt, for: draft), systemImage: "checkmark")
                                                 } else {
-                                                    Text(opt.displayName)
+                                                    Text(store.modelMenuLabel(opt, for: draft))
                                                 }
                                             }
                                         }
@@ -132,9 +138,9 @@ struct AgentEditorSheet: View {
                                                     draft.modelId = opt.id
                                                 } label: {
                                                     if draft.modelId == opt.id {
-                                                        Label(opt.displayName, systemImage: "checkmark")
+                                                        Label(store.modelMenuLabel(opt, for: draft), systemImage: "checkmark")
                                                     } else {
-                                                        Text(opt.displayName)
+                                                        Text(store.modelMenuLabel(opt, for: draft))
                                                     }
                                                 }
                                             }
@@ -173,6 +179,19 @@ struct AgentEditorSheet: View {
                     }
 
                     TextField(modelPlaceholder, text: $draft.modelId)
+                    if draft.isFreeBuiltin == true && !draft.isFreePoolAgent {
+                        Label(draft.driver == .opencodeCLI && draft.modelId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              ? "CLI 默认模型可能计费。启用前请核对默认模型，保存后改为手动管理。"
+                              : "此模型可能计费。请确认后再启用，变更模型或启用后改为手动管理。",
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if draft.driver == .opencodeCLI && draft.modelId.hasPrefix("opencode/") {
+                        Text(draft.isFreePoolAgent ? "按模型标识归入免费组，免费期和限额请以 OpenCode 为准。" : "此模型可能计费，请核对 OpenCode 的价格和账户设置。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
 
                     let supportedEfforts = store.supportedReasoningEfforts(for: draft.driver, modelId: draft.modelId)
                     if !supportedEfforts.isEmpty {
@@ -232,10 +251,23 @@ struct AgentEditorSheet: View {
                     if draft.driver == .openAIAPI {
                         TextField("API Base URL（如 https://api.deepseek.com/v1）", text: $draft.apiBaseURL)
                         SecureField("API Key（sk-...）", text: $draft.apiKey)
+                        Text("更换接口地址后请重新填写密钥。切换到其他驱动并保存会移除此成员的钥匙串凭据。")
+                            .font(.caption).foregroundStyle(.secondary)
                     } else if draft.driver == .customCLI {
                         TextField("命令模板（使用 {{prompt}} 占位）", text: $draft.customCommandTemplate)
+                        Toggle("将逐行 JSON 解析为事件", isOn: Binding(
+                            get: { draft.customJSONEvents == true },
+                            set: { draft.customJSONEvents = $0 }
+                        ))
+                        .help("默认随输出显示正文，保留空行、缩进和普通 JSON。只在命令输出逐行事件时开启。")
                     } else {
                         TextField("自定义 CLI 路径（留空自动探测）", text: $draft.binaryPath)
+                        if draft.driver == .codexCLI {
+                            CodexStatusView(store: store, agent: draft, editing: true)
+                            if !draft.binaryPath.isEmpty {
+                                Button("清空路径，改用自动探测") { draft.binaryPath = "" }
+                            }
+                        }
                     }
                 }
             }
@@ -245,24 +277,21 @@ struct AgentEditorSheet: View {
             HStack {
                 if !isNew {
                     Button("移除成员", role: .destructive) {
-                        store.deleteAgent(draft.id)
-                        dismiss()
+                        if hasSavedCredential {
+                            deletingMember = true
+                            confirmRemoval = true
+                        } else {
+                            store.deleteAgent(draft.id)
+                            dismiss()
+                        }
                     }
                 }
                 Spacer()
                 Button {
-                    var clean = draft
-                    clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    clean.handle = clean.handle
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                        .replacingOccurrences(of: "@", with: "")
-                        .lowercased()
-                    if clean.handle.isEmpty {
-                        clean.handle = clean.name.lowercased().replacingOccurrences(of: " ", with: "")
-                    }
-                    guard !clean.name.isEmpty else { return }
-                    store.saveAgent(clean)
-                    dismiss()
+                    if hasSavedCredential && (draft.driver != .openAIAPI || draft.apiKey.isEmpty) {
+                        deletingMember = false
+                        confirmRemoval = true
+                    } else { saveDraft() }
                 } label: {
                     Text(isNew ? "加入群聊" : "保存")
                         .font(.system(size: 13, weight: .medium))
@@ -282,9 +311,39 @@ struct AgentEditorSheet: View {
         .onAppear {
             store.refreshModelCatalog(for: draft.driver, binaryOverride: draft.binaryPath)
         }
+        .alert("移除此成员的钥匙串凭据？", isPresented: $confirmRemoval) {
+            Button("取消", role: .cancel) {}
+            Button(deletingMember ? "移除成员和凭据" : "保存并移除凭据", role: .destructive) {
+                if deletingMember {
+                    store.deleteAgent(draft.id)
+                    dismiss()
+                } else { saveDraft() }
+            }
+        } message: {
+            Text("此操作会移除本机保存的 API 密钥。再次使用该接口需要重新填写。")
+        }
+        .onChange(of: draft.apiBaseURL) { _, _ in
+            if draft.driver == .openAIAPI { draft.apiKey = "" }
+        }
         .onChange(of: draft.driver) { _, newDriver in
+            if newDriver != .openAIAPI { draft.apiKey = "" }
             store.refreshModelCatalog(for: newDriver, binaryOverride: draft.binaryPath)
         }
+    }
+
+    private func saveDraft() {
+        var clean = draft
+        clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.handle = clean.handle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .lowercased()
+        if clean.handle.isEmpty {
+            clean.handle = clean.name.lowercased().replacingOccurrences(of: " ", with: "")
+        }
+        guard !clean.name.isEmpty else { return }
+        store.saveAgent(clean)
+        dismiss()
     }
 
     private var modelPlaceholder: String {
