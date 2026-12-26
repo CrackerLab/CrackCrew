@@ -182,11 +182,20 @@ private actor DecisionRunner: AgentTurnRunning {
     }
 }
 
-@MainActor struct DecisionFlowTests {
-    private func wait(_ ready: () -> Bool) async throws {
+// Each scenario starts a store on the main actor and uses the shared workspace workers.
+// Serialize scenarios in this suite but retain concurrency within each scenario.
+@Suite(.serialized)
+@MainActor
+struct DecisionFlowTests {
+    private struct WaitTimedOut: Error {
+        let file: String
+        let line: Int
+    }
+
+    private func wait(file: String = #fileID, line: Int = #line, _ ready: () -> Bool) async throws {
         let until = ContinuousClock.now + .seconds(12)
         while !ready() {
-            guard ContinuousClock.now < until else { throw CancellationError() }
+            guard ContinuousClock.now < until else { throw WaitTimedOut(file: file, line: line) }
             try await Task.sleep(for:.milliseconds(10))
         }
     }

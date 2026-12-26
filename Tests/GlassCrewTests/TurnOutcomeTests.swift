@@ -30,12 +30,20 @@ private actor OutcomeRunner: AgentTurnRunning {
     }
 }
 
+// Each scenario starts a store on the main actor and uses the shared workspace workers.
+// Serialize scenarios in this suite but retain concurrency within each scenario.
+@Suite(.serialized)
 @MainActor
 struct TurnOutcomeTests {
-    private func wait(_ ready: () async -> Bool) async throws {
+    private struct WaitTimedOut: Error {
+        let file: String
+        let line: Int
+    }
+
+    private func wait(file: String = #fileID, line: Int = #line, _ ready: () async -> Bool) async throws {
         let limit = ContinuousClock.now + .seconds(15)
         while !(await ready()) {
-            guard ContinuousClock.now < limit else { throw CancellationError() }
+            guard ContinuousClock.now < limit else { throw WaitTimedOut(file: file, line: line) }
             try await Task.sleep(for: .milliseconds(10))
         }
     }
